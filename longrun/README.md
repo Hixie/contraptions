@@ -416,7 +416,12 @@ that no stalled run is forgotten:
   means to work while it waits. It changes nothing else and grants no
   permission: Claude Code 2.1.308 applies a hook's `updatedInput`
   given without a permission decision and then asks for permission as
-  it would have. In a subagent, it also puts `LONGRUN_AGENT=ID` before
+  it would have. In auto mode, when a hook changes a call, Claude Code
+  2.1.331 refuses the later calls in the same response that are not
+  read-only, with a message that it "gave no verdict". The text under
+  "Instructions for agents" below therefore tells agents to set the
+  timeout themselves, and the hook leaves such a call in a main session
+  as it is. In a subagent, it also puts `LONGRUN_AGENT=ID` before
   `longrun run`, with the subagent's id, which the run records. Claude
   Code ignores leading assignments when it matches a command against
   permission rules. It also starts a subagent's call with `sleep 0;`,
@@ -533,9 +538,14 @@ longrun, in one call:
 
     longrun run 'COMMAND'
 
-The call blocks until the command ends. A hook gives it the longest
-timeout Claude Code allows, so do not set `timeout` yourself, and do not
-poll, sleep or read the log while it runs.
+Set `timeout: 2147483647`, the longest timeout Claude Code allows, on
+that Bash call and on every `longrun wait` and `longrun stop` call,
+unless it sets `run_in_background`. The call then blocks until the
+command ends. Do not poll, sleep or read the log while it runs.
+
+A hook adds that timeout to a longrun call that lacks it. When a hook
+changes a call, auto mode refuses later calls in the same response that
+are not read-only, with a message that it "gave no verdict".
 
 When the command ends, longrun prints its exit status, how long it took,
 the log's path, and the part of the log that matters, numbered as in the
@@ -609,16 +619,16 @@ In a main session, use `run_in_background: true` on a `longrun run` call
 only when you have other work to do while the command runs. If you would
 end your turn right after starting it, block instead. If you do run it
 in the background, you are notified when it ends or stalls, and its
-output is the same short report. In a subagent, always block, and do not
-end your turn, read the log or sleep while a run is going.
+output is the same short report. In a subagent, always block, and make a
+longrun call the last call in its response, because the hook changes it
+whatever its timeout. Do not end your turn, read the log or sleep while
+a run is going.
 ````
 
-Without the hooks, the text should also tell agents to give each
-`longrun` call `timeout: 2147483647`, since otherwise Claude Code moves a
-call that outlives its timeout to the background. In a subagent, the
-call should then also start with `sleep 0;`, for the reason given under
-"Calls from subagents". That `sleep` returns at once, so it is not the
-kind of waiting that the text tells agents not to do.
+Without the hooks, the text should leave out what it says about them.
+In a subagent, the call should then also start with `sleep 0;`, for the
+reason given under "Calls from subagents". That `sleep` returns at once,
+so it is not the kind of waiting that the text tells agents not to do.
 
 ## Where runs live
 
