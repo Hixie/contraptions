@@ -1200,10 +1200,50 @@ do {
     }
 }
 
+do {
+    let url = temporaryFolder().appendingPathComponent("config.ini")
+    var settings = Settings()
+    settings.address = "relay.example.com:8081"
+    settings.codex?.prompt = "Fix {job}."
+    settings.maximums = ["autoscaled": "300"]
+    try settings.text.write(to: url, atomically: true, encoding: .utf8)
+    let window = SettingsWindow(url: url, startsSessions: { false }, setStartsSessions: { _ in })
+    var saves = 0
+    window.onSave = { saves += 1 }
+    window.fillIn()
+    window.prompt.string = "Fix {job} now."
+    window.save()
+    settings.codex?.prompt = "Fix {job} now."
+    expect(try Settings(text: String(contentsOf: url, encoding: .utf8)) == settings,
+           "saving the settings window changes what it shows, and keeps the maximums, which it does not")
+    let misspelt = settings.text.replacingOccurrences(of: "prompt", with: "promt")
+    try misspelt.write(to: url, atomically: true, encoding: .utf8)
+    window.save()
+    expect(try String(contentsOf: url, encoding: .utf8) == misspelt && saves == 1,
+           "saving the settings window leaves a file that cannot be read as it is")
+    window.fillIn()
+    try settings.text.write(to: url, atomically: true, encoding: .utf8)
+    window.save()
+    expect(try String(contentsOf: url, encoding: .utf8) == settings.text && saves == 1,
+           "a window filled in from no file it could read is not saved over one mended since")
+    window.fillIn()
+    window.save()
+    expect(try Settings(text: String(contentsOf: url, encoding: .utf8)) == settings && saves == 2,
+           "a window filled in from the mended file saves it")
+    let fresh = temporaryFolder().appendingPathComponent("new/config.ini")
+    let first = SettingsWindow(url: fresh, startsSessions: { false }, setStartsSessions: { _ in })
+    first.fillIn()
+    first.save()
+    expect(!FileManager.default.fileExists(atPath: fresh.path), "settings without a relay are not saved")
+} catch {
+    expect(false, "the settings window saves: \(error)")
+}
+
 // MARK: - The settings file
 
 do {
     var settings = Settings()
+    settings.maximums = ["GitHub-hosted": "500", "autoscaled": "300", "macos-*": "50"]
     settings.address = "relay.example.com:8081"
     settings.owners = "octo, other"
     settings.codex = Settings.Codex(folder: "~/work", prompt: "Fix {job}.\n\nC:\\path\\n is not a break")
@@ -1213,6 +1253,25 @@ do {
     expect(configuration.codex?.prompt == "Fix {job}.\n\nC:\\path\\n is not a break"
            && configuration.owners == ["octo", "other"],
            "a request with line breaks and backslashes survives the file")
+    expect(configuration.maximums == ["github-hosted": 500, "autoscaled": 300, "macos-*": 50],
+           "how many jobs runners can run survives the file, under names whatever their case: \(configuration.maximums)")
+    expect(try Configuration(text: "[relay]\naddress = relay:1\n").maximums.isEmpty
+           && !Settings().text.contains("[maximums]"),
+           "settings without maximums have none, and leave the section out of the file")
+    for (text, why) in [("a = 0", "above zero"), ("a = -1", "above zero"), ("a = many", "above zero"),
+                        ("a =", "above zero"), ("a = 1\nA = 2", "twice"), ("a = 1\na = 2", "twice"),
+                        (" = 1", "no setting")] {
+        do {
+            _ = try Configuration(text: "[relay]\naddress = relay:1\n[maximums]\n\(text)\n")
+            expect(false, "a maximum that is not one number above zero for a name is refused: \(text)")
+        } catch {
+            expect("\(error)".contains(why), "a maximum that is refused says why: \(text): \(error)")
+        }
+    }
+    let example = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("config.example.ini")
+    expect(try Configuration(contentsOf: example).maximums["github-hosted"] == 500,
+           "the example configuration can be used, and has maximums")
     settings.codex?.prompt = ""
     expect(try Settings(text: settings.text).codex?.prompt == "" && (try Configuration(settings)).codex?.prompt == "",
            "an empty request stays empty, in the file and as cibar uses it")
@@ -2466,7 +2525,7 @@ do {
     ]
     let largeBoard = RunnerBoard(jobs: large, runners: [], larger: largeRunners, outcomes: [:])
     expect(largeBoard.pools.map(\.title) == ["ubuntu-24.04-32-core", "ubuntu-24.04-32-core-internal"]
-           && largeBoard.pools[0].boxes[0].capacity == 3 && largeBoard.pools[0].boxes[0].jobs.map(\.id) == [1, 2]
+           && largeBoard.pools[0].capacity == 3 && largeBoard.pools[0].boxes[0].jobs.map(\.id) == [1, 2]
            && largeBoard.pools[0].queue.map(\.id) == [4] && largeBoard.pools[1].boxes[0].jobs.map(\.id) == [3]
            && largeBoard.pools[0].detail == "GitHub-hosted · 32 cores, 128 GB",
            "a job on, or asking for, a larger runner is in its pool, the runner with the longest name it matches: "
@@ -2480,16 +2539,65 @@ do {
     expect(!BoardLayout(board: seatedBoard, size: CGSize(width: 780, height: 588)).texts
                .contains { $0.string.contains("runners idle") },
            "places for jobs on runners known only by their number are not counted as runners")
+    steadiness = RunnerBoard.Steadiness()
     let huge = RunnerBoard(jobs: [1: large[1]!], runners: [],
-                           larger: [LargerRunner(owner: "octo", name: "ubuntu-24.04-32-core", maximum: 500, cores: nil,
+                           larger: [LargerRunner(owner: "octo", name: "ubuntu-24.04-32-core", maximum: 1000, cores: nil,
                                                  memory: nil),
                                     LargerRunner(owner: "octo", name: "unbounded", maximum: nil, cores: nil,
                                                  memory: nil)],
                            outcomes: [:]).steadied(&steadiness)
     expect(huge.pools.first { $0.title == "ubuntu-24.04-32-core" }?.boxes[0].slots?.map { $0.job?.id } == [1]
            && BoardLayout(board: huge, size: CGSize(width: 780, height: 588)).texts
-               .contains { $0.string == "0 queued · 1 of 500 running" },
+               .contains { $0.string == "0 queued · 1 of 1000 running" },
            "a larger runner that can run more jobs at once than there is room for grows with its jobs")
+    // The maximums the configuration names, for runners whose number GitHub
+    // does not give.
+    let mixed: [Int64: ActiveJob] = [
+        1: active("spot", labels: ["self-hosted", "CF-Spot"], runner: "spot-a", group: "cf-spot"),
+        2: active("lint", labels: ["ubuntu-latest"], runner: "GitHub Actions 1", group: gitHubHostedGroup),
+        3: active("mac", labels: ["ARM64", "macos-26"], runner: "GitHub Actions 2", group: gitHubHostedGroup),
+        4: active("new", labels: ["self-hosted", "unheard-of"], runner: "new-1", group: "Default"),
+        5: active("large", labels: ["ubuntu-24.04-32-core"], runner: "ubuntu-24.04-32-core-1", group: "labs"),
+    ]
+    func limited(_ maximums: [String: Int], maximum: Int? = 3) -> RunnerBoard {
+        var memory = RunnerBoard.Steadiness()
+        return RunnerBoard(jobs: mixed, runners: [],
+                           larger: [LargerRunner(owner: "octo", name: "ubuntu-24.04-32-core", maximum: maximum,
+                                                 cores: nil, memory: nil)],
+                           maximums: maximums, outcomes: [:]).steadied(&memory)
+    }
+    func headings(_ board: RunnerBoard) -> [String] {
+        BoardLayout(board: board, size: CGSize(width: 780, height: 588)).texts.map(\.string)
+    }
+    let known = limited(["cf-spot": 300, "github-hosted": 500, "macos-*": 50, "windows-*": 9,
+                         "ubuntu-24.04-32-core": 9])
+    func pool(_ title: String, of board: RunnerBoard) -> RunnerBoard.Pool? { board.pools.first { $0.title == title } }
+    expect(headings(known).contains("0 queued · 1 of 300 running")
+           && headings(known).contains("0 queued · 2 of 500 running, including 1 of 50 on macos-*")
+           && headings(known).contains("0 queued · 1 of 3 running")
+           && pool("ubuntu-24.04-32-core", of: limited(["ubuntu-24.04-32-core": 9], maximum: nil))?.capacity == 9,
+           "a pool says how many of how many jobs it runs, as GitHub gives it or else the configuration names it, "
+           + "and as some of GitHub's own runners share: \(headings(known))")
+    expect(pool("CF-Spot", of: known)?.boxes[0].slots?.map { $0.job?.id } == [1] + Array(repeating: nil, count: 299)
+           && pool("GitHub-hosted", of: known)?.boxes.map { $0.slots?.count } == [1, 1]
+           && pool("GitHub-hosted", of: limited(["github-hosted": 4]))?.boxes.map { $0.slots?.count } == [1, 1],
+           "runners of their own pool have a place for each job it can run, and those that share one as many as "
+           + "they have needed")
+    expect(pool("unheard-of", of: known)?.capacity == nil && pool("unheard-of", of: known)?.shared == []
+           && pool("unheard-of", of: known)?.boxes[0].slots?.map { $0.job?.id } == [4]
+           && known.pools.map(\.title) == limited([:]).pools.map(\.title)
+           && headings(limited([:])).contains("0 queued · 2 running"),
+           "runners the configuration does not name are on the board as if there were no maximums")
+    let macOnly = RunnerBoard(jobs: [:], runners: runners, maximums: ["ci-mac": 9], outcomes: [:])
+    expect(macOnly.pools[0].title == "ci-mac" && macOnly.pools[0].capacity == nil,
+           "machines, whose runners are known, have no maximum")
+    let seats = RunnerBoard.mostSeats
+    expect(pool("ubuntu-24.04-32-core", of: limited(["cf-spot": seats - 3]))?.boxes[0].slots?.count == 3
+           && pool("ubuntu-24.04-32-core", of: limited(["cf-spot": seats - 2]))?.boxes[0].slots?.count == 1
+           && pool("CF-Spot", of: limited(["cf-spot": seats + 1]))?.boxes[0].slots?.count == 1,
+           "a pool's box grows with its jobs when the places of the pools before it leave too few for its own")
+    let limitedLayout = BoardLayout(board: known, size: CGSize(width: 780, height: 588))
+    expect(limitedLayout.hidden == 0 && limitedLayout.size >= 10, "300 places leave room for the other pools: \(limitedLayout.size)")
     let gpu = RunnerBoard(jobs: [1: active("render", labels: ["self-hosted", "gpu"], runner: "gpu-1", group: "Default")],
                           runners: [Runner(owner: "octo", name: "gpu-1", labels: ["self-hosted", "gpu", "cuda"],
                                            online: true)],
@@ -2505,10 +2613,10 @@ do {
     large[6] = active("bench 4", labels: [], runner: "ubuntu-24.04-32-core-1001427103", group: "labs", since: 6)
     large[7] = active("bench 5", labels: [], runner: "ubuntu-24.04-32-core-1001427104", group: "labs", since: 7)
     let reseated = RunnerBoard(jobs: large, runners: [], larger: largeRunners, outcomes: [:]).steadied(&steadiness)
-    expect(reseated.pools[0].boxes[0].slots?.map { $0.job?.id } == [5, 2, 6]
-           && reseated.pools[0].boxes[0].jobs.map(\.id) == [7],
-           "a job keeps its place while others come and go, a new one takes the first free place, and one that "
-           + "does not fit is beside them: \(String(describing: reseated.pools[0].boxes[0].slots?.map { $0.job?.id }))")
+    expect(reseated.pools[0].boxes[0].slots?.map { $0.job?.id } == [5, 2, 6, 7]
+           && reseated.pools[0].boxes[0].jobs.isEmpty,
+           "a job keeps its place while others come and go, a new one takes the first free place, and one beyond "
+           + "what they can run gets a place more: \(String(describing: reseated.pools[0].boxes[0].slots?.map { $0.job?.id }))")
     // A job's place in its queue says nothing of its place in its box.
     var memory = RunnerBoard.Steadiness()
     var moving: [Int64: ActiveJob] = [

@@ -101,9 +101,6 @@ struct RunnerBoard: Equatable {
         /// and idle.
         var jobs: [Token] = []
         var idle = 0
-        /// How many jobs the box's runners can run at once, when that is
-        /// known though the runners are not, as for a larger runner.
-        var capacity: Int? = nil
 
         var tokens: [Token] { (slots ?? []).compactMap(\.job) + jobs }
         /// The box with no jobs in it.
@@ -121,6 +118,13 @@ struct RunnerBoard: Equatable {
         var offline: Int { slots?.filter { !$0.online }.count ?? 0 }
     }
 
+    /// How many jobs the boxes of a pool that are for runners with a label
+    /// that starts with `prefix` can run at once between them.
+    struct SharedCapacity: Equatable {
+        var prefix: String
+        var capacity: Int
+    }
+
     struct Pool: Equatable, Identifiable {
         /// In the order the board lists them.
         enum Kind: Int, Comparable {
@@ -132,6 +136,11 @@ struct RunnerBoard: Equatable {
         var kind: Kind
         var title: String
         var detail: String
+        /// How many jobs the pool's runners can run at once, when that is
+        /// known though the runners are not, as for a larger runner.
+        var capacity: Int? = nil
+        /// How many of those some of the pool's boxes can run between them.
+        var shared: [SharedCapacity] = []
         var boxes: [Box]
         /// The oldest first.
         var queue: [Token] = []
@@ -170,7 +179,12 @@ struct RunnerBoard: Equatable {
 extension RunnerBoard {
     /// The board for the jobs queued and running, on `runners`, the
     /// self-hosted runners GitHub lists, and on those the jobs say they run
-    /// on, which it may not have listed.
+    /// on, which it may not have listed. `maximums` says how many jobs a
+    /// pool's runners can run at once, by the pool's title, for a pool of
+    /// runners that are neither machines' nor larger runners whose number
+    /// GitHub's API gives; and how many GitHub's own runners with a label that
+    /// starts a given way can run between them, by that start followed by
+    /// `*`; all in lowercase.
     ///
     /// A runner whose name is one of its labels, or one of its labels, a
     /// dash and a word, as `ci-mac-01-3` is, is on the machine that label
@@ -184,7 +198,7 @@ extension RunnerBoard {
     /// online, of the first that has; failing that, in the pool of runners
     /// with the labels it asks for, made for it if it asks for a self-hosted
     /// runner; and failing that, for one of GitHub's.
-    init(jobs: [Int64: ActiveJob], runners listed: [Runner], larger: [LargerRunner] = [],
+    init(jobs: [Int64: ActiveJob], runners listed: [Runner], larger: [LargerRunner] = [], maximums: [String: Int] = [:],
          outcomes: [Int64: Outcome], pullRequests: (WorkflowBranch) -> PullRequestInfo? = { _ in nil }) {
         self.outcomes = outcomes
         func token(_ id: Int64, _ job: ActiveJob) -> Token {
@@ -261,8 +275,8 @@ extension RunnerBoard {
                     .compactMap { $0 }.joined(separator: ", ")
                 pools[id] = Pool(id: id, kind: .larger, title: runner.name,
                                  detail: joined(["GitHub-hosted", size]),
-                                 boxes: [Box(id: runner.name.lowercased(), title: "", slots: nil,
-                                             capacity: runner.maximum)])
+                                 capacity: runner.maximum ?? maximums[runner.name.lowercased()],
+                                 boxes: [Box(id: runner.name.lowercased(), title: "", slots: nil)])
             }
             return id
         }
@@ -330,9 +344,11 @@ extension RunnerBoard {
             let key = key(labels)
             let id = "labelled \(key)"
             if pools[id] == nil {
-                let title = distinctive(labels).joined(separator: ", ")
-                pools[id] = Pool(id: id, kind: .comeAndGo, title: title.isEmpty ? "unlabelled" : title,
-                                 detail: system(labels), boxes: [Box(id: key, title: "", slots: nil)])
+                let named = distinctive(labels).joined(separator: ", ")
+                let title = named.isEmpty ? "unlabelled" : named
+                pools[id] = Pool(id: id, kind: .comeAndGo, title: title,
+                                 detail: system(labels), capacity: maximums[title.lowercased()],
+                                 boxes: [Box(id: key, title: "", slots: nil)])
             }
             return id
         }
@@ -349,7 +365,11 @@ extension RunnerBoard {
             let title = job.labels.isEmpty ? "any runner" : job.labels.joined(separator: ", ")
             if pools[hosted] == nil {
                 pools[hosted] = Pool(id: hosted, kind: .gitHubHosted, title: "GitHub-hosted",
-                                     detail: "a fresh runner for each job", boxes: [])
+                                     detail: "a fresh runner for each job", capacity: maximums[hosted],
+                                     shared: maximums.filter { $0.key.hasSuffix("*") }
+                                         .sorted { $0.key < $1.key }
+                                         .map { SharedCapacity(prefix: String($0.key.dropLast()), capacity: $0.value) },
+                                     boxes: [])
             }
             if !pools[hosted]!.boxes.contains(where: { $0.id == title.lowercased() }) {
                 pools[hosted]!.boxes.append(Box(id: title.lowercased(), title: title, slots: nil))
@@ -438,9 +458,9 @@ extension RunnerBoard {
         pools.sort { ($0.kind, $0.title, $0.id) < ($1.kind, $1.title, $1.id) }
     }
 
-    /// The most places a box is given for runners known only by their
-    /// number; one that can run more jobs at once grows with its jobs.
-    static let mostSeats = 64
+    /// The most places the board's boxes are given, between them, for jobs
+    /// they may yet run.
+    static let mostSeats = 512
 
     /// What the board remembers while it shows, so that nothing on it moves
     /// that need not: every pool and box it has shown, in the order it first
@@ -474,10 +494,12 @@ extension RunnerBoard {
     /// This board as it was last shown, as far as it can be: pools and boxes
     /// where they were, empty if their jobs have gone, those that are new
     /// after them; and each box of runners that are not its own, a machine's,
-    /// given numbered places, as many as a larger runner can run jobs at
-    /// once, up to `mostSeats`, or else as many as it has needed, each job
-    /// in the place it had, or else the first free one, or else a new one at
-    /// the end. A job that finishes leaves its place empty.
+    /// given numbered places, each job in the place it had, or else the first
+    /// free one, or else a new one at the end. A box has as many places as it
+    /// has needed. The only box of a larger runner's pool, or of a pool of
+    /// runners that come and go, has at least as many as its pool's capacity,
+    /// if so many are left of `mostSeats` by the pools before it. A job that
+    /// finishes leaves its place empty.
     func steadied(_ memory: inout Steadiness) -> RunnerBoard {
         func emptied(_ pool: Pool) -> Pool {
             var pool = pool
@@ -510,10 +532,8 @@ extension RunnerBoard {
         var places: [String: Int] = [:]
         /// Each of `jobs` in the place it had in the queue or box `key`
         /// names, or else the first free one, the oldest first, or else a
-        /// new one at the end, unless there are `fixed` places; and those
-        /// that do not fit, the oldest first.
-        func place(_ jobs: [Token], in key: String, among count: Int,
-                   fixed: Bool) -> (places: [Token?], overflow: [Token]) {
+        /// new one at the end.
+        func place(_ jobs: [Token], in key: String, among count: Int) -> [Token?] {
             var taken: [Token?] = Array(repeating: nil, count: count)
             var unplaced: [Token] = []
             for job in jobs {
@@ -523,17 +543,14 @@ extension RunnerBoard {
                     unplaced.append(job)
                 }
             }
-            var overflow: [Token] = []
             for job in unplaced {
                 if let place = taken.firstIndex(where: { $0 == nil }) {
                     taken[place] = job
-                } else if !fixed {
-                    taken.append(job)
                 } else {
-                    overflow.append(job)
+                    taken.append(job)
                 }
             }
-            return (taken, overflow)
+            return taken
         }
         func record(_ taken: [Token?], in key: String) {
             for (place, job) in taken.enumerated() {
@@ -542,25 +559,28 @@ extension RunnerBoard {
                 }
             }
         }
+        var reserve = Self.mostSeats
         for pool in board.pools.indices {
             for index in board.pools[pool].boxes.indices {
                 let box = board.pools[pool].boxes[index]
                 guard box.slots == nil else { continue }
                 let key = "\(board.pools[pool].id)\n\(box.id)"
-                let fixed = box.capacity.flatMap { $0 <= Self.mostSeats ? $0 : nil }
-                let count = fixed ?? memory.counts[key] ?? 0
+                // A box of GitHub's own runners shares its pool's capacity.
+                let capacity = board.pools[pool].kind == .gitHubHosted ? 0 : board.pools[pool].capacity ?? 0
+                let reserved = capacity <= reserve ? capacity : 0
+                reserve -= reserved
+                let needed = memory.counts[key] ?? 0
+                let count = max(reserved, needed)
                 guard count > 0 || !box.jobs.isEmpty else { continue }
-                let (taken, overflow) = place(box.jobs, in: key, among: count, fixed: fixed != nil)
+                let taken = place(box.jobs, in: key, among: count)
                 record(taken, in: key)
-                if fixed == nil {
-                    memory.counts[key] = taken.count
-                }
+                memory.counts[key] = max(needed, (taken.lastIndex { $0 != nil } ?? -1) + 1)
                 let title = board.pools[pool].title
                 board.pools[pool].boxes[index].slots = taken.enumerated().map { place, job in
                     Slot(id: "\(key)#\(place)", name: "\(title) place \(place + 1)", label: "", online: true, job: job,
                          place: true)
                 }
-                board.pools[pool].boxes[index].jobs = overflow
+                board.pools[pool].boxes[index].jobs = []
             }
         }
         memory.places = places
@@ -717,9 +737,15 @@ struct BoardLayout {
             // The heading: the pool's name, what its runners are, and how
             // busy they are.
             let headingY = y + padding
-            let capacity = pool.boxes.count == 1 ? pool.boxes[0].capacity : nil
             let busy = "\(pool.waiting) queued · "
-                + (capacity.map { "\(pool.running) of \($0) running" } ?? "\(pool.running) running")
+                + (["\(pool.running)\(pool.capacity.map { " of \($0)" } ?? "") running"]
+                + pool.shared.compactMap { shared in
+                    let boxes = pool.boxes.filter { box in
+                        box.id.components(separatedBy: ", ").contains { $0.hasPrefix(shared.prefix) }
+                    }
+                    return boxes.isEmpty ? nil
+                        : "including \(boxes.reduce(0) { $0 + $1.running }) of \(shared.capacity) on \(shared.prefix)*"
+                }).joined(separator: ", ")
             let busyWidth = Self.width(busy, .count)
             let titleWidth = max(0, min(Self.width(pool.title, .heading) + 2, boxRight - busyWidth - 8 - laneX))
             texts.append(Text(string: pool.title, frame: CGRect(x: laneX, y: headingY, width: titleWidth, height: 16),
@@ -740,7 +766,7 @@ struct BoardLayout {
             let width = boxRight - boxX
             let inner = Self.boxPadding * 2
             let columnar = pool.boxes.count > 1
-                && pool.boxes.allSatisfy { ($0.slots?.allSatisfy(\.place) ?? true) && $0.capacity == nil }
+                && pool.boxes.allSatisfy { $0.slots?.allSatisfy(\.place) ?? true }
             let widest = pool.boxes.map { box in
                 box.title.isEmpty ? 0 : Self.width(box.title, .detail) + Self.width(Self.count(box), .count) + 16 + inner
             }.max() ?? 0
@@ -771,7 +797,7 @@ struct BoardLayout {
                     // A box of places is as wide as its pool or its column,
                     // and grows only by lines, so that nothing beside it
                     // moves.
-                    let places = slots.allSatisfy(\.place) && box.capacity == nil
+                    let places = slots.allSatisfy(\.place)
                     boxWidth = columnar ? columnWidth : places ? width
                         : min(width, max(CGFloat(items) * slotCell - gap + inner, headingWidth + inner))
                 } else {
@@ -861,7 +887,7 @@ struct BoardLayout {
 
     /// How busy a box is, in a few characters.
     static func count(_ box: RunnerBoard.Box) -> String {
-        guard let slots = box.slots, box.capacity != nil || slots.contains(where: { !$0.place }) else {
+        guard let slots = box.slots, slots.contains(where: { !$0.place }) else {
             return "\(box.running)"
         }
         return box.offline > 0 ? "\(box.running)/\(slots.count), \(box.offline) offline"
@@ -1659,7 +1685,7 @@ final class RunnerBoardView: NSView {
                 cross.strokeColor = NSColor.systemRed.withAlphaComponent(0.7).cgColor
                 cross.lineWidth = 1
                 chrome.addSublayer(cross)
-            } else if slot.job == nil && size >= 12 {
+            } else if slot.job == nil && size >= 12 && !slot.label.isEmpty {
                 let label = BoardLayout.width(slot.label, .slot) <= size ? slot.label : String(slot.label.prefix(1))
                 chrome.addSublayer(text(label, style: .slot, frame: CGRect(x: frame.minX, y: frame.midY - 5,
                                                                          width: frame.width, height: 10),

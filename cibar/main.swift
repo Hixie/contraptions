@@ -477,7 +477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 .sorted { $0.key < $1.key }.flatMap(\.value),
             larger: largerRunners.filter { watch.owners.isEmpty || watch.owners.contains($0.key) }
                 .sorted { $0.key < $1.key }.flatMap(\.value),
-            runnersProblem: runnersProblem)
+            maximums: configuration?.maximums ?? [:], runnersProblem: runnersProblem)
     }
 
     /// Brings the dashboard up to date.

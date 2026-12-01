@@ -182,9 +182,10 @@ ones, taken only when the strong ones are all in use.
 The board is split into pools, each a set of runners that the same jobs can
 run on. Each pool is a band across the board, headed at its top left by
 its name and what its runners are, and at its top right by how many of its
-jobs are queued and how many running, or, for a larger runner, how many of
-how many it can run at once. Under the heading, the jobs queued for it are
-on the left, and its runners on the right, in boxes. A queue is a heap of
+jobs are queued and how many running. For runners other than machines', it
+also says how many they can run at once, where that is known, as `3 queued ·
+12 of 300 running`. Under the heading, the jobs queued for it are on the
+left, and its runners on the right, in boxes. A queue is a heap of
 balls, one for each queued job, in a space as tall as the pool's runners
 and its heading, up to the pool's top, its balls drawn over the heading
 and clipped to the pool's rounded box, so that however long it grows,
@@ -266,13 +267,15 @@ that lists it, so runners of the same name of two owners are two runners.
   GitHub's own runner group. A job that asks for a runner group rather than
   labels, as `runs-on: group: labs` does, has its runner pooled by that
   group, as `runner group labs`. Such a pool's box has a place for each job
-  running on its runners, as described below. It says how many of its
-  runners are idle when none has ever been busy while the board shows.
+  it can run at once, if the configuration says how many that is and so many
+  are left of the 512 the board gives out to its pools in turn. Otherwise it
+  has places as described below, and says how many of its runners are idle
+  when none has ever been busy while the board shows.
 - Each of the organization's larger runners, such as
   `ubuntu-24.04-32-core`, which GitHub starts for each job up to a most it
   can run at once, is a pool of its own while it has jobs on the board,
-  with a place for each job it can run at once, up to 64; one that can run
-  more has places as described below. A job is on it when its runner, not
+  with a place for each job it can run at once, if so many are left of those
+  512, or else places as described below. A job is on it when its runner, not
   a self-hosted runner cibar knows of, is named after it, as
   `ubuntu-24.04-32-core-1001427100` is, or asks for it by name.
 - Runners in GitHub's own runner group, or named after it, as `GitHub
@@ -280,7 +283,19 @@ that lists it, so runners of the same name of two owners are two runners.
   with any job running that GitHub has not yet said the runner of, as for
   a moment after it starts, unless it asked for a self-hosted runner, with a box for each set of labels that jobs ask for, as
   `ubuntu-latest`. How many of them may run at once depends on the
-  organization's plan, which GitHub's API does not say.
+  organization's plan, which GitHub's API does not say, but the configuration
+  can. The boxes share that number, so each has places as described below.
+
+The configuration's `[maximums]` section says how many jobs runners can run at
+once when GitHub's API does not. A name in it is the heading of a pool, in any
+case, as `cf-spot` or `GitHub-hosted`. One ending in `*`, as `macos-*`, is the
+number that those of GitHub's own runners with a label that starts that way
+share between them, which their pool's heading says as well, as `45 of 500
+running, including 5 of 50 on macos-*`, where the 45 jobs count the 5, while
+it has a box for such labels. A number
+GitHub gives for a larger runner is used rather than one in the configuration.
+A pool that is not named is on the board all the same, and
+says only how many jobs it is running.
 
 So that running jobs never move while the board shows, every box of
 runners other than a machine's has numbered places. A job takes the first empty place, or, with
@@ -595,12 +610,16 @@ no configuration file.
 The configuration file is `~/.config/cibar/config.ini`, or the file given
 with `--config PATH`. See [config.example.ini](config.example.ini). It can
 be edited by hand, and cibar reads it again when it starts, but saving the
-settings window writes it afresh, with cibar's own comments. In values, `\n`
-is a line break and `\\` a backslash. cibar refuses a file that sets a key
-it does not know or sets one twice, so that a misspelling cannot go
-unnoticed; the dashboard says why. Leaving an owner out of `owners` forgets
-that owner's workflows, since no delivery about them would ever change them
-again.
+settings window writes it afresh, with cibar's own comments, keeping the
+`[maximums]`, which the window does not show. The window does not write over
+a file that cannot be read, and says why. In values, `\n` is a line break
+and `\\` a backslash. cibar refuses a file that sets a key it does not know,
+sets one twice, or sets a maximum to anything but a whole number above zero,
+so that a misspelling cannot go unnoticed; the dashboard says why. Any name
+may have a maximum, since runners come and go, so a misspelt one is not
+refused: the pool it was for goes on showing only how many jobs it is
+running. Leaving an owner out of `owners` forgets that owner's workflows,
+since no delivery about them would ever change them again.
 
 ## Building and running
 

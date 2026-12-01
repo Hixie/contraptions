@@ -2,8 +2,9 @@ import AppKit
 
 /// A window for editing the configuration file, and for starting and
 /// stopping Codex sessions. Saving checks the settings, writes the file, and
-/// tells `onSave`; settings that are wrong are not written, and the window
-/// says why.
+/// tells `onSave`, keeping the settings it does not show as the file has them;
+/// settings that are wrong, or a file that cannot be read, are not written
+/// over, and the window says why.
 final class SettingsWindow: NSObject, NSWindowDelegate {
     var onSave: () -> Void = {}
     private let url: URL
@@ -19,6 +20,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// Where the settings and their labels are laid out.
     private(set) var grid: NSGridView?
     private let problem = NSTextField(wrappingLabelWithString: "")
+    /// Why the file could not be read when the window was filled in, if it
+    /// could not be.
+    private var unread: Problem?
 
     init(url: URL, startsSessions: @escaping () -> Bool, setStartsSessions: @escaping (Bool) -> Void) {
         self.url = url
@@ -28,6 +32,12 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     var isVisible: Bool {
         window?.isVisible ?? false
+    }
+
+    /// The settings in the file as it is now, or new ones if there is none.
+    private func saved() throws -> Settings {
+        guard FileManager.default.fileExists(atPath: url.path) else { return Settings() }
+        return try Settings(text: String(contentsOf: url, encoding: .utf8), name: url.lastPathComponent)
     }
 
     /// Shows the window, filled in from the file as it is now, unless it is
@@ -40,17 +50,27 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
         let window = self.window ?? makeWindow()
         self.window = window
-        let settings = (try? String(contentsOf: url, encoding: .utf8))
-            .flatMap { try? Settings(text: $0) } ?? Settings()
+        fillIn()
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Fills in the window from the file as it is now, or says why it cannot.
+    func fillIn() {
+        var settings = Settings()
+        unread = nil
+        do {
+            settings = try saved()
+        } catch {
+            unread = Problem(description: "\(error). Once the file is mended, open this window again.")
+        }
         address.stringValue = settings.address
         owners.stringValue = settings.owners
         let codex = settings.codex ?? Settings.Codex()
         folder.stringValue = codex.folder
         prompt.string = codex.prompt
         sessions.state = startsSessions() ? .on : .off
-        problem.stringValue = ""
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        problem.stringValue = unread?.description ?? ""
     }
 
     /// Builds the window, without showing it.
@@ -123,14 +143,15 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         return window
     }
 
-    @objc private func save() {
-        var settings = Settings()
-        settings.address = address.stringValue.trimmingCharacters(in: .whitespaces)
-        settings.owners = owners.stringValue.trimmingCharacters(in: .whitespaces)
-        settings.codex = Settings.Codex(
-            folder: folder.stringValue.trimmingCharacters(in: .whitespaces),
-            prompt: prompt.string)
+    @objc func save() {
         do {
+            if let unread { throw unread }
+            var settings = try saved()
+            settings.address = address.stringValue.trimmingCharacters(in: .whitespaces)
+            settings.owners = owners.stringValue.trimmingCharacters(in: .whitespaces)
+            settings.codex = Settings.Codex(
+                folder: folder.stringValue.trimmingCharacters(in: .whitespaces),
+                prompt: prompt.string)
             _ = try Configuration(settings, name: "the settings")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)

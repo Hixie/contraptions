@@ -219,7 +219,7 @@ extension DashboardState {
          sessions: Bool?, codex: CodexSettings? = nil, records: [CodexRecord] = [], sending: Set<JobKey> = [],
          includesPullRequests: Bool,
          showsRunners: Bool = false, runners: [Runner] = [], larger: [LargerRunner] = [],
-         runnersProblem: String? = nil) {
+         maximums: [String: Int] = [:], runnersProblem: String? = nil) {
         self.connection = connection
         self.lateness = lateness
         self.deliveryProblem = deliveryProblem
@@ -280,7 +280,7 @@ extension DashboardState {
         // while not connected, which are queued or running is not known.
         if showsRunners {
             board = RunnerBoard(jobs: isConnected ? watch.active : [:], runners: runners, larger: larger,
-                                outcomes: watch.outcomes,
+                                maximums: maximums, outcomes: watch.outcomes,
                                 pullRequests: watch.pullRequest(for:))
             board.problems = problems
         }

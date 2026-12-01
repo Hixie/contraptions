@@ -45,11 +45,16 @@ struct Settings: Equatable {
     var owners = ""
     /// The `[codex]` section's settings, or nothing when the file has none.
     var codex: Codex? = Codex()
+    /// How many jobs some kinds of runner can run at once, by name.
+    var maximums: [String: String] = [:]
 
-    static let keys: [String: Set<String>] = [
+    /// The sections there can be, and the keys each can set; nothing for a
+    /// section whose keys are names of runners.
+    static let keys: [String: Set<String>?] = [
         "relay": ["address"],
         "github": ["owners"],
         "codex": ["folder", "prompt"],
+        "maximums": nil,
     ]
 
     init() {}
@@ -58,7 +63,7 @@ struct Settings: Equatable {
     /// with `#` or `;` are comments. In values, `\n` stands for a line break
     /// and `\\` for a backslash. A file that sets a key cibar does not know,
     /// or sets one twice, is refused, so that a misspelling is not quietly
-    /// ignored.
+    /// ignored; a name in `[maximums]` may be any.
     init(text: String, name: String = "the configuration") throws {
         var values: [String: [String: String]] = [:]
         var section: String?
@@ -82,7 +87,7 @@ struct Settings: Equatable {
             }
             let key = line[..<equals].trimmingCharacters(in: .whitespaces)
             guard let section else { throw refuse("\(key) is not in a section") }
-            guard Self.keys[section]?.contains(key) == true else {
+            guard let keys = Self.keys[section], keys?.contains(key) ?? !key.isEmpty else {
                 throw refuse("[\(section)] has no setting \(key)")
             }
             guard values[section]?[key] == nil else { throw refuse("\(key) is set twice") }
@@ -94,6 +99,7 @@ struct Settings: Equatable {
         codex = values["codex"].map {
             Codex(folder: $0["folder"] ?? "~", prompt: $0["prompt"] ?? defaultCodexPrompt)
         }
+        maximums = values["maximums"] ?? [:]
     }
 
     /// The configuration file that holds these settings.
@@ -126,6 +132,20 @@ struct Settings: Equatable {
 
                 """
         }
+        if !maximums.isEmpty {
+            text += """
+
+                # How many jobs some kinds of runner can run at once, for the kinds
+                # whose number GitHub's API does not say: by the heading of a pool on
+                # the runners board, or, with a * at the end, by how a label of some
+                # of GitHub's own runners starts.
+                [maximums]
+
+                """
+            for (name, maximum) in maximums.sorted(by: { $0.key < $1.key }) {
+                text += "\(name) = \(escape(maximum))\n"
+            }
+        }
         return text
     }
 }
@@ -146,6 +166,9 @@ struct Configuration: Equatable {
     /// What to do when something fails, or nothing when the file has no
     /// `[codex]` section.
     var codex: CodexSettings?
+    /// How many jobs some kinds of runner can run at once, by name, in
+    /// lowercase.
+    var maximums: [String: Int] = [:]
 
     /// Whether this connects to the same relay as `other`, and takes the
     /// same owners' deliveries, so that nothing needs reading again.
@@ -185,6 +208,14 @@ struct Configuration: Equatable {
                             relativeTo: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
                     .standardizedFileURL,
                 prompt: codex.prompt)
+        }
+        for (runners, text) in settings.maximums {
+            guard let maximum = Int(text), maximum > 0 else {
+                throw Problem(description: "\(name) must set \(runners) in [maximums] to a whole number above zero")
+            }
+            guard maximums.updateValue(maximum, forKey: runners.lowercased()) == nil else {
+                throw Problem(description: "\(name) sets \(runners.lowercased()) in [maximums] twice, in different case")
+            }
         }
     }
 }
