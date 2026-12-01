@@ -21,12 +21,31 @@ func expect(_ condition: Bool, _ message: String, line: Int = #line) {
 var logged: [String] = []
 logLine = { logged.append($0) }
 
-/// Runs the main run loop until the condition holds.
+/// Runs the main run loop until the condition holds. What changes the
+/// condition must run on the main queue, or put something there after the
+/// change, as that is what wakes the main thread.
 func waitUntil(_ condition: () -> Bool, line: Int = #line) {
     if ProcessInfo.processInfo.environment["TRACE_WAITS"] != nil { fputs("waiting at line \(line)\n", stderr) }
     while !condition() {
         RunLoop.main.run(mode: .default, before: .distantFuture)
     }
+}
+
+/// Runs the main run loop until `operation` ends, and gives what it returned
+/// or threw.
+func awaited<Value>(line: Int = #line, _ operation: @escaping () async throws -> Value) -> Result<Value, Error> {
+    var result: Result<Value, Error>?
+    Task { @MainActor in result = await Result { try await operation() } }
+    waitUntil({ result != nil }, line: line)
+    return result!
+}
+
+/// The values it has been given, in order, by any thread.
+final class Record<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [Value] = []
+    var values: [Value] { lock.withLock { stored } }
+    func add(_ value: Value) { lock.withLock { stored.append(value) } }
 }
 
 /// Folders the tests make, removed once they are done.
@@ -49,6 +68,30 @@ extension Watch {
 
 func json(_ object: Any) -> Data {
     try! JSONSerialization.data(withJSONObject: object)
+}
+
+// MARK: - Waiting
+
+// An operation that ends while the main thread sleeps ends the wait for it.
+// This comes before everything else that uses the main run loop, so that
+// nothing but the end of the operation can wake the main thread.
+do {
+    let (sleeping, sleep) = AsyncStream.makeStream(of: Void.self)
+    let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 0) { _, _ in
+        sleep.finish()
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .defaultMode)
+    let result = awaited {
+        for await _ in sleeping {}
+        return 1
+    }
+    expect((try? result.get()) == 1,
+           "an operation that ends while the main thread sleeps is waited for: \(result)")
+    if case .failure(let error) = awaited({ throw CocoaError(.fileNoSuchFile) }) as Result<Int, Error> {
+        expect((error as? CocoaError)?.code == .fileNoSuchFile, "what an operation throws is given: \(error)")
+    } else {
+        expect(false, "what an operation throws is given")
+    }
 }
 
 // MARK: - The configuration
@@ -1291,20 +1334,24 @@ do {
 }
 
 do {
-    var written: [WatchState] = []
+    let written = Record<WatchState>()
     var current = WatchState()
-    let writer = StateWriter(snapshot: { current }, write: { written.append($0) })
+    let writer = StateWriter(snapshot: { current }, write: { written.add($0) })
     for count in 1...5 {
         current.defaultBranches = Dictionary(uniqueKeysWithValues: (0..<count).map { ("o/\($0)", "main") })
         writer.save()
     }
-    waitUntil { written.count == 2 }
-    RunLoop.main.run(until: Date())
-    expect(written.count == 2 && written.last == current,
-           "saves asked for during a write become one more write, of the latest state")
+    waitUntil { written.values.count == 2 }
+    expect(written.values.last == current, "saves asked for during a write are followed by a write of the latest state")
     current.defaultBranches = [:]
     writer.flush()
-    expect(written.last == current, "flushing writes the latest state at once")
+    expect(written.values.last == current, "flushing writes the latest state at once")
+    // By now the last write has put its end on the main queue, ahead of this.
+    var drained = false
+    DispatchQueue.main.async { drained = true }
+    waitUntil { drained }
+    writer.flush()
+    expect(written.values.count == 4, "saves asked for during a write become one more write, beside the two flushed")
 }
 
 do {
@@ -1858,27 +1905,14 @@ let standInSession: URLSession = {
     return URLSession(configuration: configuration)
 }()
 
-/// What a read reported of its progress, as it went.
-final class ProgressRecord: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: [String] = []
-    var reports: [String] { lock.withLock { stored } }
-    func add(_ done: Int, _ total: Int) { lock.withLock { stored.append("\(done)/\(total)") } }
-}
-
 /// Reads from the stand-in, as cibar reads from GitHub.
 func readStandIn(owners: [String], alsoReading: Set<String> = [], missing: [String: Set<Int64>] = [:], now: Date,
-                 progress: ProgressRecord = ProgressRecord()) -> Result<PrimedState, Error> {
+                 progress: Record<String> = Record()) -> Result<PrimedState, Error> {
     let api = GitHubAPI(token: "t", session: standInSession)
-    var result: Result<PrimedState, Error>?
-    Task {
-        result = await Result {
-            try await api.prime(owners: owners, alsoReading: alsoReading, missing: missing, now: now,
-                                progress: { progress.add($0, $1) })
-        }
+    return awaited {
+        try await api.prime(owners: owners, alsoReading: alsoReading, missing: missing, now: now,
+                            progress: { progress.add("\($0)/\($1)") })
     }
-    waitUntil { result != nil }
-    return result!
 }
 
 do {
@@ -2056,11 +2090,11 @@ do {
     broken["/repos/octo/broken/actions/workflows?per_page=100"] = Page(body: ["message": "Server Error"], status: 502)
     broken["/repos/octo/repo/actions/runs/4/jobs?per_page=100"] = nil
     StandInGitHub.pages = broken
-    let progress = ProgressRecord()
+    let progress = Record<String>()
     let partial = (try? readStandIn(owners: ["octo", "nobody"], now: now, progress: progress).get()) ?? PrimedState()
-    expect(progress.reports == ["0/2", "1/2", "2/2"],
+    expect(progress.values == ["0/2", "1/2", "2/2"],
            "a read says how many of how many repositories it has read, as each is, failed or not: "
-           + "\(progress.reports)")
+           + "\(progress.values)")
     expect(partial.repositories == ["octo/repo"]
            && partial.problems == [
                "nobody: GitHub has no /users/nobody/repos, or the token cannot see it",
@@ -3378,14 +3412,9 @@ do {
             ["name": "unbounded"],
         ]]),
     ]
-    var result: Result<(runners: [String: [Runner]], larger: [String: [LargerRunner]], problems: [String]), Error>?
-    Task {
-        result = await Result {
-            try await GitHubAPI(token: "t", session: standInSession).runners(of: ["octo", "user", "locked", "broken"])
-        }
-    }
-    waitUntil { result != nil }
-    let read = try result!.get()
+    let read = try awaited {
+        try await GitHubAPI(token: "t", session: standInSession).runners(of: ["octo", "user", "locked", "broken"])
+    }.get()
     expect(read.runners["octo"] == [Runner(owner: "octo", name: "m-1", labels: ["self-hosted", "m"], online: true),
                                     Runner(owner: "octo", name: "m-2", labels: ["m"], online: false)],
            "an organization's runners are read, every page of them: \(read.runners)")
