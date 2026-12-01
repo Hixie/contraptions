@@ -46,6 +46,8 @@ def footer(text):
     if version and len(line) <= 700:
         prefix = line[:version.start()]
         prefix = re.sub(r'\[[^\]\n]*\]\([^)\n]*\)', '', prefix)
+        # 📚 can be followed by a list of the worktrees that the work is stacked on.
+        prefix = re.sub(r'📚\s*\([^()]*\)', '📚', prefix)
         emoji = r'[\U0001F000-\U0001FAFF\u2300-\u27FF]\ufe0f?'
         if not re.fullmatch(r'(?:[\w./-]+(?:\s*,\s*[\w./-]+)*:\s*)?' + emoji + r'(?:\s*(?:→|->)\s*' + emoji + r')*\s+', prefix):
             return None

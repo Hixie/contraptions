@@ -158,6 +158,31 @@ class TitlesAndFiles(unittest.TestCase):
         self.assertEqual(footer('🟠 [#101](https://github.com/example/repo/pull/101) 0x47 ΑΒΘ'), '🟠')
         self.assertEqual(footer('🦚 → ✅ 0x54 [#102](https://github.com/example/repo/pull/102) ΑΒΚ'), '✅')
 
+    def test_footer_reads_stacked_work(self):
+        for line in ['📚 0x5E', '📚', '📚 (ℂE0) 0x5E¹', '📚(E0) 0x5E',
+                     '📚 (INFRAE1, dynabook-E0, fbrc.social-E0) 0x5E [#101](https://github.com/example/repo/pull/101) ΑΒΘ',
+                     '📚 (E0, [#101](https://github.com/example/repo/pull/101)) 0x5E',
+                     'Z0, ωZ1: 📚 (ωE0, ωE1) 0x5E', '🧱→📚 (E0) 0x5E',
+                     '📚 (E0) → 📚 (E1) 0x5E', '📚 (`labs` release) 0x5E']:
+            with self.subTest(line):
+                self.assertEqual(footer(line), '📚')
+        self.assertEqual(footer('📚 (E0) → 🧱 0x5E'), '🧱')
+
+    def test_footer_ignores_prose_about_stacked_work(self):
+        for line in ['The state became 📚 (E0) in 0x5E.',
+                     '📚 (E0) was introduced in 0x5E.',
+                     '📚 (E0) is the state.', '📚 (the state for stacked work)',
+                     '📚 (since 0x5E)', '📚 (since 0x5E) 0x5F',
+                     '📚 (E0 0x5E', '📚 (E0) (E1) 0x5E', '📚 (E0 (E1)) 0x5E',
+                     '(E0) 0x5E', '(E0) 📚 0x5E',
+                     'Waiting on 📚 (E0)', '🧱 (E0) 0x5E']:
+            with self.subTest(line):
+                self.assertIsNone(footer(line))
+
+    def test_footer_of_empty_message(self):
+        self.assertIsNone(footer(''))
+        self.assertIsNone(footer(None))
+
     def test_first_gear_wins(self):
         names = codex_titles({ROOT}, {ROOT: [(1, 'Automatic'), (2, '⚙️ First'), (3, '⚙️ Later')]}, {}, {}, {}, {})
         self.assertEqual(names[ROOT], ('⚙️ First', 'first_gear'))
