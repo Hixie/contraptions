@@ -635,7 +635,10 @@ so it is not the kind of waiting that the text tells agents not to do.
 Each run gets a directory in `$LONGRUN_DIR`. When that is not set, it
 is `longrun/` in the Claude Code session's scratchpad (found through
 `CLAUDE_CODE_SESSION_ID`, or given to the hook), and otherwise
-`longrun-UID/` in the temporary directory. longrun refuses to use a
+`longrun-UID/` in the temporary directory. A session that the desktop
+app resumes can have scratchpads in more than one project directory;
+longrun starts runs in the first in sorted order, and the hooks look
+for the session's runs in all of them. longrun refuses to use a
 directory that belongs to another user. `wait` and `stop` take either the directory or its name
 within that directory. A run directory holds:
 

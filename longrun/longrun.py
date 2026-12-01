@@ -68,11 +68,8 @@ def base_dir(scratchpad: str | None = None, create: bool = True) -> str:
     if not path and scratchpad:
         path = os.path.join(scratchpad, "longrun")
     session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if not path and session:
-        found = sorted(glob.glob(
-            f"/private/tmp/claude-{os.getuid()}/*/{session}/scratchpad"))
-        if found:
-            path = os.path.join(found[0], "longrun")
+    if not path and session and (found := scratchpads(session)):
+        path = os.path.join(found[0], "longrun")
     path = path or os.path.join(tempfile.gettempdir(),
                                 f"longrun-{os.getuid()}")
     if create:
@@ -80,6 +77,14 @@ def base_dir(scratchpad: str | None = None, create: bool = True) -> str:
     if os.path.exists(path) and os.stat(path).st_uid != os.getuid():
         sys.exit(f"longrun: {path} belongs to another user")
     return path
+
+
+def scratchpads(session: str) -> list[str]:
+    """The scratchpads of the Claude Code session SESSION. The desktop app
+    can give a session that it resumes a scratchpad in another project
+    directory, and the session's earlier scratchpads remain."""
+    return sorted(glob.glob(f"/private/tmp/claude-{os.getuid()}/*/"
+                            f"{glob.escape(session)}/scratchpad"))
 
 
 def resolve(run: str) -> str:
@@ -1454,6 +1459,22 @@ def runs(base: str) -> list[tuple[str, dict, dict, bool]]:
     return found
 
 
+def session_runs(event: dict) -> list[tuple[str, dict, dict]]:
+    """Each run going of the Claude Code session that sent the hook event
+    EVENT: its directory, spec and state. The runs are looked for in the
+    directory given by base_dir() and in each of the session's
+    scratchpads."""
+    session = event.get("session_id")
+    bases = {os.path.realpath(base_dir(event.get("scratchpad_dir"),
+                                       create=False))}
+    if session:
+        bases.update(os.path.join(os.path.realpath(scratchpad), "longrun")
+                     for scratchpad in scratchpads(session))
+    return [(rundir, spec, state) for base in sorted(bases)
+            for rundir, spec, state, live in runs(base)
+            if live and spec.get("session") == session]
+
+
 def locked(rundir: str) -> bool:
     try:
         with open(os.path.join(rundir, "lock"), "rb") as f:
@@ -1516,9 +1537,7 @@ def hook(event: dict) -> dict | None:
             return None
         return {"hookSpecificOutput": {"hookEventName": name,
                                        "updatedInput": tool}}
-    base = base_dir(event.get("scratchpad_dir"), create=False)
-    mine = [(rundir, spec, state) for rundir, spec, state, live in runs(base)
-            if live and spec.get("session") == event.get("session_id")]
+    mine = session_runs(event)
     if name == "SubagentStop" and agent:
         for rundir, spec, state in mine:
             conn = spec.get("agent") == agent and connect(rundir)

@@ -1255,6 +1255,38 @@ class Runs(unittest.TestCase):
         self.longrun("stop", rundir)
         self.assertIsNone(longrun.hook(stop))
 
+    def test_stop_hook_finds_runs_in_the_sessions_other_scratchpads(self):
+        # The session has a scratchpad in two project directories. longrun
+        # starts the run in one, and the hook is given the other.
+        older = tempfile.mkdtemp(prefix="longrun-test-a-",
+                                 dir=f"/private/tmp/claude-{os.getuid()}")
+        newer = older.replace("longrun-test-a-", "longrun-test-b-")
+        session = os.path.basename(older)
+        for project in (older, newer):
+            self.addCleanup(shutil.rmtree, project, True)
+            os.makedirs(os.path.join(project, session, "scratchpad"))
+        self.env.pop("LONGRUN_DIR")
+        self.env["CLAUDE_CODE_SESSION_ID"] = session
+        proc, rundir = self.start("sleep 300")
+        self.assertTrue(rundir.startswith(
+            os.path.join(older, session, "scratchpad", "longrun") + "/"))
+        # The run is found once however the scratchpad is spelled.
+        for scratchpad in (os.path.join(newer, session, "scratchpad"),
+                           os.path.join(older.replace("/private", "", 1),
+                                        session, "scratchpad")):
+            self.assertEqual([rundir], [found for found, _, _ in
+                                        longrun.session_runs({
+                                            "session_id": session,
+                                            "scratchpad_dir": scratchpad})])
+        self.switch("battery")
+        self.assertEqual(self.finish(proc)[1], longrun.STALLED)
+        stop = {"hook_event_name": "Stop", "session_id": session,
+                "scratchpad_dir": os.path.join(newer, session, "scratchpad")}
+        self.assertIn(os.path.basename(rundir), longrun.hook(stop)["reason"])
+        self.assertIsNone(longrun.hook(dict(stop, session_id="another")))
+        self.longrun("stop", rundir)
+        self.assertIsNone(longrun.hook(stop))
+
     def test_run_directory_of_another_user_is_refused(self):
         self.env["LONGRUN_DIR"] = "/usr"
         result = self.longrun("list")
