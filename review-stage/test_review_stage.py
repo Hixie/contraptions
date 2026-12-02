@@ -424,6 +424,56 @@ class Staging(unittest.TestCase):
         git(self.repo, "apply", "--check", "-R",
             os.path.join(self.repo, backup))
 
+    def test_links_are_kept_and_the_readme_compares_them(self):
+        # Like a project whose directories for each agent mirror its
+        # directory of skills with links, one of them to a skill that
+        # does not exist.
+        for skill in ("one", "two"):
+            write(self.repo, f"skills/{skill}/SKILL.md", skill + "\n")
+        for mirror in (".claude/skills", ".agents/skills"):
+            os.makedirs(os.path.join(self.repo, mirror))
+            for skill in ("one", "two", "missing"):
+                os.symlink(f"../../skills/{skill}",
+                           os.path.join(self.repo, mirror, skill))
+        os.symlink("skills/one", os.path.join(self.repo, "latest"))
+        os.symlink("skills/two", os.path.join(self.repo, "old"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "links")
+
+        def links(root):
+            return {os.path.relpath(os.path.join(top, n), root):
+                    os.readlink(os.path.join(top, n))
+                    for top, dirs, files in os.walk(root)
+                    if ".git" not in top.split(os.sep)
+                    for n in dirs + files
+                    if os.path.islink(os.path.join(top, n))}
+        versions = [links(self.repo)]
+        os.remove(os.path.join(self.repo, "latest"))
+        os.symlink("skills/two", os.path.join(self.repo, "latest"))
+        os.remove(os.path.join(self.repo, "old"))
+        os.symlink("skills/one", os.path.join(self.repo, "new"))
+        versions.append(links(self.repo))
+        self.assertEqual(len(versions[0]), 8)
+
+        for name, forward in self.stage("out", "--base", "HEAD").items():
+            place = os.path.join(self.tmp.name, "out", name)
+            old, new = ("before", "after") if forward else ("after", "before")
+            self.assertEqual(links(os.path.join(place, old)), versions[0])
+            self.assertEqual(links(os.path.join(place, new)), versions[1])
+            command = re.search(r"^    (diff .*)$", read(place, "README.md"),
+                                re.M).group(1).split()
+            result = subprocess.run(command, cwd=place, capture_output=True,
+                                    text=True)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(result.stdout, (
+                "Symbolic links before/latest and after/latest differ\n"
+                f"Only in {new}: new\n"
+                f"Only in {old}: old\n"))
+            # Following the links instead fails on these trees.
+            self.assertNotEqual(subprocess.run(
+                [a for a in command if a != "--no-dereference"], cwd=place,
+                capture_output=True, text=True).stderr, "")
+
     def test_the_tree_check_finds_wrong_and_stray_files(self):
         index = os.path.join(self.tmp.name, "index")
         with open(index, "wb") as f:

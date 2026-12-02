@@ -63,8 +63,10 @@ dependencies. Ignored files are otherwise left out, as described below.
   versions, each the reviewer's own to edit, build and test in.
 - `patch.diff`, the change from `before/` to `after/`, with ordinary
   `a/` and `b/` file names.
-- `README.md`, which tells the reviewer what these are and asks it to
-  work only inside its directory.
+- `README.md`, which tells the reviewer what these are, gives a
+  command that compares the trees without following symbolic links,
+  and says why a plain `diff -r` is not enough. It asks the reviewer
+  to work only inside its directory.
 - In later rounds, `changed-since-previous-round.txt`, described below.
 
 Each tree has its own git repository whose history is a single commit

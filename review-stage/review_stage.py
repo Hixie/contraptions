@@ -481,6 +481,15 @@ committed, so `git status` and `git diff HEAD` there show it. You may
 edit, build and run tests in either tree. Nothing you do here affects
 anyone else, so there is no need to copy the trees or apply the patch.
 
+To compare the trees file by file, run:
+
+    diff -r --no-dereference -x .git before after
+
+Without `--no-dereference`, `diff` follows symbolic links. It then
+reports errors for links to missing files and for directories it
+reaches twice, reports differences that are not there, and can miss a
+change to where a link points.
+
 Work only inside this directory. Other copies of the project, including
 the directory you started in, are not the versions under review.
 """
