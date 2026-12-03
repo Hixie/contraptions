@@ -172,12 +172,33 @@ The runners board shows what every runner is doing, and what is waiting
 for one, as circles, one for each job queued or running on any branch,
 coloured by run, so that the jobs of the same workflow for two pull
 requests, or for two commits on one branch, have two colours. A circle
-looks the same queued or running; where it is says which. Runs on the
-board at the same time have colours of their own, while there are enough
-colours to go round, and a run keeps its colour while it has jobs on the
-board. There are twenty-four colours: twelve strong ones, which runs take
-first, and twelve paler ones, each a lighter shade of one of the strong
-ones, taken only when the strong ones are all in use.
+looks the same queued or running; where it is says which. A run keeps its
+colour while it has jobs on the board, and two runs can look the same only
+once more than 136 have held colours at the same time.
+
+Runs whose names start the same way have similar colours, and runs of
+different repositories have clearly different ones. cibar chooses them
+as the labs dashboard's runners page does, which the "Run colors"
+section of the dashboard's README describes, so the two show a run in
+the same colour when they see the same runs start in the same order and
+name them the same way, but for near-ties that floating-point rounding
+can settle differently. In short: each appearance, dark or light, has a
+palette of 34 colours, 32 spread round the hue circle and two neutral
+ones, chosen for contrast with the labs dashboard's boards, #16181d and
+white, and spread as far apart as small circles allow. A run whose first
+job comes onto the board takes the free colour that best fits the runs
+already there: far in hue from those of other repositories, and closer
+the more of its name it shares with another run, with a colour worked
+out from its name alone breaking ties. Runs that come on together choose
+in the order GitHub numbered them. Only when every colour is held does a
+run take a patterned copy of one, cut out of the circle so that the
+board shows through: a ring, then a half circle, then two opposite
+quarters for every later copy, the last two with a thin ring round the
+whole circle. cibar keeps the colours of both palettes, each claimed as
+runs come and go whatever the appearance, and shows those of the current
+appearance, so a change of appearance gives each run the colour it would
+have had in that appearance all along, and changing back gives back the
+colour it had.
 
 The board is split into pools, each a set of runners that the same jobs can
 run on. Each pool is a band across the board, headed at its top left by
@@ -331,7 +352,9 @@ round to its place, where it comes to rest in about a second, the last of
 it too slow to see; a job whose place moves goes there the same way. When
 a job finishes, its circle, still in its run's colour, gains an outline
 and a mark, a green ✓ if it passed, a red ✕ if it failed, or a grey – if
-it was cancelled or skipped, swells for a moment while it slows to a stop,
+it was cancelled or skipped (the mark itself black or white, whichever
+shows on the circle, edged in the circle's colour so that it shows over a
+pattern's holes), swells for a moment while it slows to a stop,
 and goes, over everything else, the dashboard's bottom row included. One
 that passed is thrown, by a push lasting a tenth of a second, up, over and
 off the board to the right, a little lower than it was. One that failed
@@ -359,15 +382,16 @@ machines, which have slots of their own, are idle, and how many of those
 are offline; under that, anything that is wrong, as under the dashboard's
 numbers. A board with nothing on it says so. Each box of a machine says
 how many of its runners are busy. The button at the top right opens a
-legend beside the dashboard, to its right, or, with no room there, to its
-left, which can be dragged anywhere, with a line for each run on the
-board, in alphabetical order: its colour, its name, as in the Running
-list, with its branch when it has no pull request, its commit, and how
-many of its jobs show. The legend goes when the button is clicked again,
-or when the board does, as when the lists show in its place or the
-dashboard closes.
+legend beside the dashboard, to its right, or, with no room there, to
+its left, which can be dragged anywhere, with a line for each run on the
+board, in alphabetical order: its colour, drawn as its circles are, its
+name, as in the Running list, with its branch when it has no pull
+request, its commit, and how many of its jobs show. The legend goes when
+the button is clicked again, or when the board does, as when the lists
+show in its place or the dashboard closes.
 
-Pointing at a circle says its run's name, as in the Running list, with its
+Pointing at a circle shows its run's colour, drawn as its circles are,
+and says its run's name, as in the Running list, with its
 branch when it has no pull request, and its commit, as `@ 1a2b3c4`; then
 which job
 it is, and how long it has been running, and where, or how long it has

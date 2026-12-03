@@ -35,12 +35,6 @@ let systemLabels: Set<String> = ["self-hosted", "linux", "macos", "windows", "x6
 /// The runner group of the runners GitHub starts for each job.
 let gitHubHostedGroup = "GitHub Actions"
 
-/// A number for `text` that is the same each time cibar runs, unlike
-/// Swift's hashes: FNV-1a's.
-func stableHash(_ text: String) -> UInt64 {
-    text.utf8.reduce(0xcbf2_9ce4_8422_2325) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
-}
-
 /// What the runners board shows: pools of runners, each a set of runners
 /// that the same jobs can run on, with the jobs queued for it, and the
 /// runners in boxes, a box for each machine with runners of its own, each
@@ -72,6 +66,12 @@ struct RunnerBoard: Equatable {
         var workflowTitle: String {
             runTitle(repository: repositoryName, workflow: workflow, pullRequest: pullRequest)
                 + (pullRequest == nil ? " on \(branch.abbreviatingHashes)" : "")
+        }
+
+        /// What its run is, with its commit, as `labs · CI on main @ 1a2b3c4`,
+        /// as the dashboard's runners page names it.
+        var title: String {
+            commit.isEmpty ? workflowTitle : "\(workflowTitle) @ \(commit)"
         }
     }
 
@@ -149,9 +149,12 @@ struct RunnerBoard: Equatable {
         var waiting: Int { queue.count }
     }
 
-    /// A run with jobs on the board, and how many.
+    /// A run with jobs on the board, what it is, and how many of its jobs
+    /// show.
     struct Run: Equatable, Identifiable {
         var id: String
+        /// Its jobs' `Token.title`.
+        var title: String
         var jobs: Int
     }
 
@@ -436,7 +439,7 @@ extension RunnerBoard {
 
         self.pools = Array(pools.values)
         arrange()
-        runs = Dictionary(grouping: tokens, by: \.runID).map { Run(id: $0.key, jobs: $0.value.count) }
+        runs = Dictionary(grouping: tokens, by: \.runID).map { Run(id: $0.key, title: $0.value[0].title, jobs: $0.value.count) }
             .sorted { ($1.jobs, $0.id) < ($0.jobs, $1.id) }
     }
 
@@ -919,52 +922,6 @@ struct BoardLayout {
 
 // MARK: - The view
 
-/// The colours runs are told apart by: the strong ones, then a paler shade
-/// of each.
-let runColours: [NSColor] = strongRunColours + [
-    0xaec7e8, 0xffbb78, 0x98df8a, 0xff9896, 0xc5b0d5, 0xc49c94,
-    0xf7b6d2, 0xdbdb8d, 0x9edae5, 0x9c9ede, 0xe7cb94, 0xde9ed6,
-].map(colour)
-
-/// The colours a run's ID picks from, before it settles for a paler one that
-/// is free: blue, orange, green, red, purple, brown, pink, olive, cyan, navy,
-/// gold and plum, each far from the others.
-let strongRunColours: [NSColor] = [
-    0x1f77b4, 0xff7f0e, 0x2ca02c, 0xd62728, 0x9467bd, 0x8c564b,
-    0xe377c2, 0xbcbd22, 0x17becf, 0x393b79, 0xe7ba52, 0x7b4173,
-].map(colour)
-
-/// A colour given as its red, green and blue, two hexadecimal digits each.
-private func colour(_ rgb: Int) -> NSColor {
-    NSColor(srgbRed: CGFloat(rgb >> 16 & 0xff) / 255, green: CGFloat(rgb >> 8 & 0xff) / 255,
-            blue: CGFloat(rgb & 0xff) / 255, alpha: 1)
-}
-
-/// Which of the `runColours` each run on the board is shown in, by its ID.
-/// A run keeps its colour while it is on the board. One that comes onto it
-/// takes the strong colour its ID hashes to, or, when another run on the
-/// board has that one, the next that none has, while there is one, strong
-/// ones first, those with the most jobs choosing first.
-struct RunPalette {
-    private(set) var colours: [String: Int] = [:]
-
-    mutating func update(for runs: [RunnerBoard.Run]) {
-        let present = Set(runs.map(\.id))
-        colours = colours.filter { present.contains($0.key) }
-        for run in runs where colours[run.id] == nil {
-            let taken = Set(colours.values)
-            let strong = strongRunColours.count
-            let preferred = Int(stableHash(run.id) % UInt64(strong))
-            let order = (0..<strong).map { (preferred + $0) % strong } + Array(strong..<runColours.count)
-            colours[run.id] = order.first { !taken.contains($0) } ?? preferred
-        }
-    }
-
-    func colour(_ run: String) -> NSColor {
-        runColours[colours[run] ?? Int(stableHash(run) % UInt64(runColours.count))]
-    }
-}
-
 /// A queue's heap as last worked out: where it was, how big its balls were,
 /// from when, and each ball's path in the heap's own coordinates.
 struct HeapMotion {
@@ -998,7 +955,7 @@ final class RunnerBoardView: NSView {
     private var tokensByID: [Int64: RunnerBoard.Token] = [:]
     /// The jobs on their way off the board, each with its run, whose colour
     /// no other run takes until it has gone.
-    private var leaving: [Int64: (layer: CALayer, ring: CALayer?, run: String)] = [:]
+    private var leaving: [Int64: (layer: CALayer, ring: CALayer?, run: RunnerBoard.Run)] = [:]
     /// Each queue's heap as last worked out, by its pool: where it was, how
     /// big its balls were, from when, and each ball's path, in the heap's
     /// own coordinates, so that a ball can go on from where it is.
@@ -1016,12 +973,21 @@ final class RunnerBoardView: NSView {
     /// need not, and the biggest its circles may be, which only shrinks.
     private var steadiness = RunnerBoard.Steadiness()
     private var largest = BoardLayout.sizes[0]
-    private(set) var palette = RunPalette()
+    /// The colours runs hold in each appearance's palette, each claimed as
+    /// though that appearance had always been shown.
+    private var darkColours = RunColours(palette: RunColours.dark)
+    private var lightColours = RunColours(palette: RunColours.light)
+    /// The colours of the appearance shown.
+    var colours: RunColours {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua ? lightColours : darkColours
+    }
     /// Where the pointer is while it is over the board, and what names what
     /// it points at.
     private var pointer: CGPoint?
     private let bubble = CALayer()
     private let bubbleText = CATextLayer()
+    /// The colour of the run of the job pointed at, beside its words.
+    private let bubbleSwatch = CALayer()
 
     /// How long a circle takes to change size, and a job to leave.
     static let move: CFTimeInterval = 0.7
@@ -1042,6 +1008,7 @@ final class RunnerBoardView: NSView {
         bubble.shadowRadius = 4
         bubble.shadowOffset = CGSize(width: 0, height: 2)
         bubble.addSublayer(bubbleText)
+        bubble.addSublayer(bubbleSwatch)
         canvas.addSublayer(bubble)
         layer?.addSublayer(canvas)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways,
@@ -1145,9 +1112,7 @@ final class RunnerBoardView: NSView {
         let tokens = Dictionary(grouping: board.tokens, by: \.runID)
         legendModel.entries = board.runs.compactMap { run in
             tokens[run.id]?.first.map { token in
-                LegendEntry(id: run.id, colour: palette.colour(run.id),
-                            title: token.commit.isEmpty ? token.workflowTitle : "\(token.workflowTitle) @ \(token.commit)",
-                            jobs: run.jobs)
+                LegendEntry(id: run.id, colour: colours.colour(run.id), title: token.title, jobs: run.jobs)
             }
         }
         .sorted { a, b in
@@ -1235,8 +1200,11 @@ final class RunnerBoardView: NSView {
         // colours until they have gone.
         let present = Set(board.tokens.map(\.id))
         let ending = animate ? shown.values.map(\.token).filter { !present.contains($0.id) && board.outcomes[$0.id] != nil }
-            .map(\.runID) : []
-        palette.update(for: laidOut.runs + (ending + leaving.values.map(\.run)).map { RunnerBoard.Run(id: $0, jobs: 0) })
+            .map { RunnerBoard.Run(id: $0.runID, title: $0.title, jobs: 0) } : []
+        // Each appearance's colours follow every run, so that a change of
+        // appearance gives each run the colour it had in that appearance.
+        darkColours.update(for: laidOut.runs + ending + leaving.values.map(\.run))
+        lightColours.update(for: laidOut.runs + ending + leaving.values.map(\.run))
         // A transaction's duration and timing would apply to every animation
         // added in it, so only the changes of size that are left to Core
         // Animation to animate are given them, each in a transaction of its
@@ -1384,7 +1352,8 @@ final class RunnerBoardView: NSView {
             for (id, gone) in shown where next[id] == nil {
                 // One still out of sight, above its heap, goes unseen.
                 if let outcome = board.outcomes[id], animate, gone.layer.presentation()?.opacity != 0 {
-                    leave(gone.layer, id: id, run: gone.token.runID, outcome: outcome,
+                    leave(gone.layer, id: id, run: RunnerBoard.Run(id: gone.token.runID, title: gone.token.title, jobs: 0),
+                          outcome: outcome,
                           from: state(of: id, at: now, heaps: before, layer: gone.layer))
                 } else {
                     gone.layer.removeFromSuperlayer()
@@ -1545,13 +1514,7 @@ final class RunnerBoardView: NSView {
     /// Colours a job's circle, in its run's colour, the same queued or
     /// running, as where it is says which.
     private func style(_ layer: CALayer, _ token: RunnerBoard.Token, size: CGFloat) {
-        let colour = palette.colour(token.runID).cgColor
-        if layer.cornerRadius != size / 2 {
-            layer.cornerRadius = size / 2
-        }
-        if layer.backgroundColor != colour {
-            layer.backgroundColor = colour
-        }
+        paintRunCircle(layer, colours.colour(token.runID), diameter: size)
     }
 
     /// Takes a job off the board, from `state`: keeping its colour, it gains
@@ -1562,7 +1525,7 @@ final class RunnerBoardView: NSView {
     /// board's bottom, and off its left end, leaving a ring behind, if it
     /// failed; and floating up and away, growing and fading, like a puff of
     /// smoke, if neither.
-    private func leave(_ layer: CALayer, id: Int64, run: String, outcome: Outcome, from state: Flight.State) {
+    private func leave(_ layer: CALayer, id: Int64, run: RunnerBoard.Run, outcome: Outcome, from state: Flight.State) {
         let colour = (outcome == .passed ? NSColor.systemGreen : outcome == .failed ? .systemRed : .systemGray).cgColor
         let size = layer.bounds.width
         layer.removeAllAnimations()
@@ -1589,15 +1552,22 @@ final class RunnerBoardView: NSView {
         layer.position = path[path.count - 1]
         layer.borderColor = colour
         layer.borderWidth = max(1.5, size * 0.16)
-        let mark = CATextLayer()
-        mark.string = NSAttributedString(string: outcome == .passed ? "✓" : outcome == .failed ? "✕" : "–", attributes: [
-            .font: NSFont.systemFont(ofSize: size * 0.62, weight: .heavy),
-            .foregroundColor: NSColor.white.cgColor,
-        ])
-        mark.alignmentMode = .center
-        mark.contentsScale = window?.backingScaleFactor ?? 2
-        mark.frame = CGRect(x: 0, y: (size - size * 0.62 * 1.25) / 2, width: size, height: size * 0.62 * 1.25)
-        layer.addSublayer(mark)
+        // The mark is black or white, whichever shows on the circle, over an
+        // edge of the circle's colour, so that it shows over a pattern's holes
+        // too.
+        let circle = colours.colour(run.id)
+        let glyph = outcome == .passed ? "✓" : outcome == .failed ? "✕" : "–"
+        for (stroke, fill) in [(26.0, circle.cgColor), (0.0, circle.ink)] {
+            let mark = CATextLayer()
+            mark.string = NSAttributedString(string: glyph, attributes: [
+                .font: NSFont.systemFont(ofSize: size * 0.62, weight: .heavy),
+                .foregroundColor: fill, .strokeColor: fill, .strokeWidth: stroke,
+            ])
+            mark.alignmentMode = .center
+            mark.contentsScale = window?.backingScaleFactor ?? 2
+            mark.frame = CGRect(x: 0, y: (size - size * 0.62 * 1.25) / 2, width: size, height: size * 0.62 * 1.25)
+            layer.addSublayer(mark)
+        }
         let fly = CAKeyframeAnimation(keyPath: "position")
         fly.values = path
         fly.duration = Double(path.count - 1) / Flight.rate
@@ -1754,14 +1724,22 @@ final class RunnerBoardView: NSView {
                 .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.labelColor.cgColor,
             ])
             let measured = text.boundingRect(with: CGSize(width: 360, height: 400), options: .usesLineFragmentOrigin).size
-            let size = CGSize(width: ceil(measured.width) + 12, height: ceil(measured.height) + 8)
+            // A job's words follow its run's colour, drawn as its circle is.
+            let run = placement.token(at: pointer).flatMap { tokensByID[$0] }.map { colours.colour($0.runID) }
+            let indent: CGFloat = run == nil ? 0 : 12
+            if let run {
+                bubbleSwatch.frame = CGRect(x: 6, y: 6, width: 8, height: 8)
+                paintRunCircle(bubbleSwatch, run, diameter: 8)
+            }
+            bubbleSwatch.isHidden = run == nil
+            let size = CGSize(width: ceil(measured.width) + 12 + indent, height: ceil(measured.height) + 8)
             let origin = CGPoint(x: min(pointer.x + 12, bounds.width - size.width - 4),
                                  y: pointer.y + 16 + size.height > bounds.height ? pointer.y - size.height - 8
                                     : pointer.y + 16)
             bubble.frame = CGRect(origin: origin, size: size)
             bubble.backgroundColor = NSColor.controlBackgroundColor.cgColor
             bubble.borderColor = NSColor.separatorColor.cgColor
-            bubbleText.frame = CGRect(x: 6, y: 4, width: size.width - 12, height: size.height - 8)
+            bubbleText.frame = CGRect(x: 6 + indent, y: 4, width: size.width - 12 - indent, height: size.height - 8)
             bubbleText.contentsScale = window?.backingScaleFactor ?? 2
             bubbleText.string = text
             // Drawn now, so that the old words do not show for a frame.
@@ -1774,8 +1752,7 @@ final class RunnerBoardView: NSView {
     static func describe(_ token: RunnerBoard.Token, at now: Date) -> String {
         let how = token.running ? "Running on \(token.runner ?? "a runner")" : "Queued"
         let since = token.since.map { " for \(duration(now.timeIntervalSince($0)))" } ?? ""
-        var lines = [token.commit.isEmpty ? token.workflowTitle : "\(token.workflowTitle) @ \(token.commit)",
-                     "\(token.job)", how + since]
+        var lines = [token.title, "\(token.job)", how + since]
         if !token.running {
             lines.append(token.labels.isEmpty ? "for any runner" : "for a runner labelled \(token.labels.joined(separator: ", "))")
         }
@@ -1796,7 +1773,7 @@ final class RunnerBoardView: NSView {
 /// its jobs are on the board.
 struct LegendEntry: Identifiable, Equatable {
     var id: String
-    var colour: NSColor
+    var colour: RunColour
     var title: String
     var jobs: Int
 }
@@ -1831,7 +1808,7 @@ struct LegendLines: View {
                 }
                 ForEach(model.entries) { entry in
                     HStack(spacing: 7) {
-                        Circle().fill(Color(nsColor: entry.colour)).frame(width: 10, height: 10)
+                        RunSwatch(colour: entry.colour)
                         Text(entry.title).lineLimit(1).truncationMode(.middle)
                         Spacer(minLength: 8)
                         Text(counted(entry.jobs, "job")).monospacedDigit().foregroundStyle(.secondary)
@@ -1841,6 +1818,15 @@ struct LegendLines: View {
             .font(.caption)
             .padding(10)
             .frame(width: LegendView.width, alignment: .leading)
+    }
+}
+
+/// A run's colour, ten points across, drawn as its circles are.
+struct RunSwatch: View {
+    var colour: RunColour
+
+    var body: some View {
+        Image(decorative: runCircleImage(colour, diameter: 10), scale: 1).resizable().frame(width: 10, height: 10)
     }
 }
 

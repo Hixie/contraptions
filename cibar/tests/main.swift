@@ -405,6 +405,12 @@ func run(_ id: Int64, attempt: Int = 1, workflow: String = "CI", path: String? =
     return json(["action": status, "workflow_run": run, "repository": repository])
 }
 
+/// A number for `text` that is the same each time the tests run, unlike
+/// Swift's hashes: FNV-1a's.
+func stableHash(_ text: String) -> UInt64 {
+    text.utf8.reduce(0xcbf2_9ce4_8422_2325) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+}
+
 func on(_ workflow: String, _ branch: String = "main") -> WorkflowBranch {
     WorkflowBranch(repository: "octo/repo", workflow: workflow, path: ".github/workflows/\(workflow).yml",
                    branch: branch)
@@ -2937,17 +2943,104 @@ do {
            "a poured heap with balls sticking out of the top is made of smaller balls, which fit, and one that "
            + "fits keeps its size: \(fitted.diameter)")
 
-    // Runs on the board at once have colours of their own, which they keep.
-    var palette = RunPalette()
-    let many = (0..<runColours.count).map { RunnerBoard.Run(id: "\($0 + 1000)", jobs: 1) }
-    palette.update(for: many)
-    expect(Set(palette.colours.values).count == runColours.count,
-           "as many runs as there are colours each have one of their own, whatever their hashes")
-    let kept = palette.colours[many[3].id]
-    palette.update(for: Array(many[3...]) + [RunnerBoard.Run(id: "new", jobs: 9)])
-    expect(palette.colours[many[3].id] == kept && palette.colours[many[0].id] == nil
-           && Set(palette.colours.values).count == palette.colours.count,
-           "a run keeps its colour while it is on the board, and one that comes on takes a free one")
+    // Runs take colours as the dashboard's runners page gives them, by the
+    // same method; these are the colours its reference implementation, and
+    // the dashboard's tests, give.
+    do {
+        func claimAll(_ colours: inout RunColours, _ runs: [(String, String)]) -> [String] {
+            runs.map { id, title in
+                let colour = colours.claim(id, title: title)
+                return "\(colours.palette.firstIndex(of: colour.rgb) ?? -1)/\(colour.generation)"
+            }
+        }
+        let cfsMain = "cfs · Tests (fast) on main @ 5a0a73c"
+        let runs = [("1", cfsMain), ("2", "cfs · Tests (fast) on main @ 62fd498"),
+                    ("3", "cfs PR #11531 · Tests (fast) @ 62fd498"), ("4", "labs · CI on main @ 0123456"),
+                    ("5", "labs PR #12 · CI @ 0123456"), ("6", "weaver · Build on main @ abcdef0")]
+        let crowd = (0..<110).map { ("\(100 + $0)", "repo\($0 % 5) · W on main @ \($0)") }
+        var dark = RunColours(palette: RunColours.dark)
+        var light = RunColours(palette: RunColours.light)
+        expect(claimAll(&dark, runs) == ["12/0", "4/0", "29/0", "10/0", "17/0", "33/0"]
+               && claimAll(&light, runs) == ["12/0", "28/0", "21/0", "26/0", "17/0", "33/0"],
+               "runs take the colours the dashboard gives them, on either board")
+        expect(dark.claim("1", title: "something else") == dark.colour("1") && dark.colour("1").rgb == 0x95caff,
+               "a run keeps its colour however often it is claimed")
+        dark.update(for: runs.filter { $0.0 != "2" }.map { RunnerBoard.Run(id: $0.0, title: $0.1, jobs: 1) })
+        expect(claimAll(&dark, [("7", "cfs · Tests (fast) on main @ 1111111")]) == ["4/0"],
+               "a run that leaves frees its colour for the next")
+        var crowded = RunColours(palette: RunColours.dark)
+        let darkCrowd = claimAll(&crowded, Array(crowd.prefix(36)))
+        var lightCrowded = RunColours(palette: RunColours.light)
+        let lightCrowd = claimAll(&lightCrowded, crowd)
+        expect(Set(darkCrowd.prefix(34)).count == 34 && darkCrowd.prefix(34).allSatisfy { $0.hasSuffix("/0") }
+               && Array(darkCrowd.suffix(2)) == ["13/1", "1/1"]
+               && Set(lightCrowd).count == 110 && Array(lightCrowd.suffix(3)) == ["11/3", "20/3", "0/3"],
+               "a run takes a patterned copy of a colour only once every plain colour is held, and no two runs look "
+               + "the same: \(darkCrowd.suffix(2)) \(lightCrowd.suffix(3))")
+        var updated = RunColours(palette: RunColours.dark)
+        updated.update(for: [RunnerBoard.Run(id: "10", title: runs[1].1, jobs: 1),
+                             RunnerBoard.Run(id: "9", title: cfsMain, jobs: 3)])
+        var inOrder = RunColours(palette: RunColours.dark)
+        _ = claimAll(&inOrder, [("9", cfsMain), ("10", runs[1].1)])
+        var reversed = RunColours(palette: RunColours.dark)
+        _ = claimAll(&reversed, [("10", runs[1].1), ("9", cfsMain)])
+        let kept = updated.colour("9")
+        updated.update(for: [RunnerBoard.Run(id: "9", title: cfsMain, jobs: 1)])
+        expect(kept == inOrder.colour("9") && kept != reversed.colour("9") && updated["9"] == kept
+               && updated["10"] == nil,
+               "the board claims colours for the runs that come on in the order GitHub numbered them, and releases "
+               + "those that go")
+        let owns: [(String, [Double])] = [
+            (cfsMain, [74.493142, 4.006814, -39.222457]),
+            ("cfs PR #11531 · Tests (fast) @ 62fd498", [44.251903, 39.401951, -5.152041]),
+            ("labs · CI on main @ 0123456", [45.359373, -37.275473, 26.788412]),
+            ("é😀 x", [46.224067, 37.240549, -20.733759]),
+            ("😀 x", [62.949015, 2.248779, -41.190283]),
+            ("", [60.504283, 39.633445, -0.201618]),
+        ]
+        expect(owns.allSatisfy { title, lab in zip(RunColours.ownColour(title), lab).allSatisfy { abs($0 - $1) < 1e-5 } },
+               "a title's own colour is the one the dashboard works out")
+        expect(RunColours.words(" a\u{FEFF}b\t c\u{85}d ").map { String(String.UnicodeScalarView($0)) }
+               == ["a", "b", "c\u{85}d"] && RunColours.ownColour("CFS · CI") != RunColours.ownColour("cfs · CI"),
+               "titles split into words where JavaScript's whitespace is, and case counts")
+
+        // A patterned circle shows through its holes, the right way up on the
+        // board, whose geometry is flipped: generation 3's top-left quarter
+        // is filled and its top-right one is not.
+        let board = CALayer()
+        board.isGeometryFlipped = true
+        board.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        let circle = CALayer()
+        circle.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        board.addSublayer(circle)
+        func drawn(_ generation: Int, diameter: CGFloat = 40) -> String {
+            MainActor.assumeIsolated {
+                paintRunCircle(circle, RunColour(rgb: 0xff0000, generation: generation), diameter: diameter)
+            }
+            let context = CGContext(data: nil, width: 40, height: 40, bitsPerComponent: 8, bytesPerRow: 160,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            // Rows from the top, as the board's are.
+            context.translateBy(x: 0, y: 40)
+            context.scaleBy(x: 1, y: -1)
+            board.render(in: context)
+            let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+            // Bitmap rows run from the top of the image.
+            return [(11, 11), (27, 11), (27, 27), (11, 27), (17, 17), (22, 22), (37, 18)].map { x, y in
+                bytes[(y * 40 + x) * 4 + 3] == 255 ? "ink" : bytes[(y * 40 + x) * 4 + 3] == 0 ? "hole" : "edge"
+            }.joined(separator: " ")
+        }
+        let patterns = (0...4).map { drawn($0) }
+        expect(patterns == ["ink ink ink ink ink ink ink", "ink ink ink ink hole hole ink",
+                            "ink hole hole ink ink hole ink", "ink hole ink hole ink ink ink",
+                            "ink hole ink hole ink ink ink"],
+               "each generation's pattern is cut out of its circle, the right way up: \(patterns)")
+        // Drawn a point across, the ring is a quarter of the circle's width,
+        // shown here forty times as large.
+        let tiny = drawn(2, diameter: 1).split(separator: " ")
+        expect([tiny[4], tiny[5], tiny[6]] == ["ink", "hole", "ink"],
+               "a circle too small for a ring a point wide has a ring a quarter its width: \(tiny)")
+    }
 
     // The view puts a layer for each job, moves a job that starts running
     // along an arc, and takes off those that leave.
@@ -2965,7 +3058,7 @@ do {
     expect(view.tokenCount == jobs.count - 1, "a job that finishes leaves the board")
     expect(reduced || view.tokenLayer(2)?.animation(forKey: "position") is CAKeyframeAnimation,
            "a job that starts running moves from its queue to its runner")
-    expect(view.tokenLayer(3)?.backgroundColor != nil && view.tokenLayer(3)?.borderWidth == 0,
+    expect(view.tokenLayer(3)?.contents != nil && view.tokenLayer(3)?.borderWidth == 0,
            "a queued job is a circle, filled as a running one is")
     view.show(RunnerBoard(jobs: started, runners: runners, outcomes: [1: .passed]), animated: true)
     expect(reduced || view.tokenLayer(2)?.animation(forKey: "position") is CAKeyframeAnimation,
@@ -3007,6 +3100,34 @@ do {
                && firstLayer?.superlayer != nil && firstLayer?.animation(forKey: "leave") != nil
                && (firstLayer?.sublayers?.first as? CATextLayer).map { "\($0.string ?? "")".contains("✓") } == true,
                "a job that ends is not counted, and leaves the board with a mark of how it ended")
+        // The mark shows in its ink, black or white, over an edge in the
+        // circle's colour.
+        if let marked = firstLayer, let marks = marked.sublayers, marks.count == 2 {
+            let side = Int(marked.bounds.width * 4)
+            let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.scaleBy(x: 4, y: 4)
+            func inked(_ ink: UInt8, edge: Bool = false) -> Int {
+                context.clear(CGRect(x: 0, y: 0, width: side, height: side))
+                for mark in edge ? [marks[0]] : marks {
+                    mark.render(in: context)
+                }
+                let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+                return (0..<(side * side)).filter { i in
+                    bytes[i * 4 + 3] == 255 && (edge || (0..<3).allSatisfy { bytes[i * 4 + $0] == ink })
+                }.count
+            }
+            let ink = (marks[1] as? CATextLayer).flatMap { ($0.string as? NSAttributedString)?
+                .attribute(.foregroundColor, at: 0, effectiveRange: nil) }.map { $0 as! CGColor }
+            let white = ink.map { $0.components?.first == 1 } ?? false
+            expect(inked(white ? 255 : 0) > 10 && inked(white ? 0 : 255) == 0
+                   && inked(0, edge: true) > inked(white ? 255 : 0),
+                   "the mark of a job leaving shows in its ink, over a wider edge: \(inked(white ? 255 : 0)) "
+                   + "pixels of ink, \(inked(0, edge: true)) of edge")
+        } else {
+            expect(false, "a job leaving has a mark over an edge")
+        }
         func flight(_ layer: CALayer?) -> CAKeyframeAnimation? {
             (layer?.animation(forKey: "leave") as? CAAnimationGroup)?.animations?
                 .first { ($0 as? CAKeyframeAnimation)?.keyPath == "position" } as? CAKeyframeAnimation
@@ -3055,7 +3176,7 @@ do {
         swapping.show(RunnerBoard(jobs: swapped, runners: [], outcomes: [41: .passed, 44: .failed]), animated: true)
         var crowd = spotJobs
         crowd[41] = nil
-        for id in 0..<(runColours.count - 1) {
+        for id in 0..<(RunColours.dark.count - 1) {
             var job = active("new \(id)", labels: spot, runner: "spot-n\(id)", group: "cf-spot", since: 20)
             job.order = RunOrder(run: Int64(500 + id), attempt: 1)
             crowd[Int64(500 + id)] = job
@@ -3067,10 +3188,34 @@ do {
         var startWith = spotJobs
         startWith[41] = lone
         colours.show(RunnerBoard(jobs: startWith, runners: [], outcomes: [:]), animated: false)
-        let leavingColour = colours.palette.colours["777"]
+        let leavingColour = colours.colours["777"]
         colours.show(RunnerBoard(jobs: crowd, runners: [], outcomes: [41: .passed]), animated: true)
-        expect(leavingColour != nil && !(500..<(500 + runColours.count - 1)).contains { colours.palette.colours["\($0)"] == leavingColour },
+        expect(leavingColour != nil
+               && !(500..<(500 + RunColours.dark.count - 1)).contains { colours.colours["\($0)"] == leavingColour },
                "no run takes the colour of a run whose last job is on its way off the board")
+        // Each appearance's colours follow every run, so that changing the
+        // appearance and back gives a run the colour it had: one that came on
+        // beside another of its repository keeps the colour that one pushed
+        // it to, after the other has gone.
+        let themed = RunnerBoardView()
+        themed.frame = NSRect(origin: .zero, size: size)
+        themed.appearance = NSAppearance(named: .darkAqua)
+        let ci = active("ci", labels: spot, runner: "spot-a", group: "cf-spot")
+        let lint = active("lint", workflow: "Lint", labels: spot, runner: "spot-b", group: "cf-spot")
+        themed.show(RunnerBoard(jobs: [1: ci], runners: [], outcomes: [:]), animated: false)
+        themed.show(RunnerBoard(jobs: [1: ci, 2: lint], runners: [], outcomes: [:]), animated: false)
+        themed.show(RunnerBoard(jobs: [2: lint], runners: [], outcomes: [:]), animated: false)
+        let lintRun = String(lint.order.run)
+        let darkLint = themed.colours[lintRun]
+        themed.appearance = NSAppearance(named: .aqua)
+        let lightLint = themed.colours[lintRun]
+        themed.appearance = NSAppearance(named: .darkAqua)
+        var alone = RunColours(palette: RunColours.dark)
+        let aloneLint = alone.claim(lintRun, title: "repo · Lint on main")
+        expect(darkLint != nil && themed.colours[lintRun] == darkLint && darkLint != aloneLint
+               && RunColours.light.contains(lightLint?.rgb ?? -1) && !RunColours.light.contains(darkLint?.rgb ?? -1),
+               "changing the appearance and back gives a run back the colour it had: \(String(describing: darkLint)) "
+               + "\(String(describing: lightLint)) \(aloneLint)")
         expect(swapping.placement.tokens[47] == before[41],
                "a job that starts as another ends takes its place at once, while the other is still on its way off")
         // A queue is a heap of balls, as small as lets them all fit, which
@@ -3320,7 +3465,7 @@ do {
     legendView.frame = NSRect(origin: .zero, size: size)
     legendView.show(board, animated: false)
     expect(Set(legendView.legendEntries.map(\.id)) == Set(board.runs.map(\.id))
-           && legendView.legendEntries.allSatisfy { entry in entry.colour == legendView.palette.colour(entry.id) }
+           && legendView.legendEntries.allSatisfy { entry in entry.colour == legendView.colours[entry.id] }
            && legendView.legendEntries.map(\.title) == ["repo · CI on main", "repo · Lint on main"]
            && legendView.legendEntries.map(\.jobs) == [7, 2],
            "the legend has a line for each run, in its colour, in alphabetical order, saying what it is and how "
