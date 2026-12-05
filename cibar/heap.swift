@@ -19,6 +19,9 @@ enum Heap {
     static let longest: Double = 5
     static let fastest: Double = 550
     static let growing: Double = 0.5
+    /// How long a heap's balls wait after growing before they may grow
+    /// again, in seconds.
+    static let regrowing: Double = 60 * 60
 
     struct Ball {
         var id: Int64

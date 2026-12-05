@@ -3346,6 +3346,44 @@ do {
                            && !eased && dropping.tokenLayer(900)?.superlayer?.masksToBounds == false),
                "a job that starts while its ball is falling goes on falling, then goes to its runner")
 
+        // A heap's balls grow at most once an hour, but a queue that empties
+        // starts again at the size its next jobs plan.
+        var hour: CFTimeInterval = 5000
+        let cooling = RunnerBoardView()
+        cooling.frame = NSRect(origin: .zero, size: size)
+        cooling.clock = { hour }
+        cooling.show(RunnerBoard(jobs: [:], runners: [], outcomes: [:]), animated: false)
+        func cool(_ count: Int) -> CGFloat {
+            let jobs = Dictionary(uniqueKeysWithValues: (0..<count).map {
+                (Int64(5000 + $0), active("cool \($0)", labels: ["ubuntu-latest"], since: Double($0)))
+            })
+            cooling.show(RunnerBoard(jobs: jobs, runners: [], outcomes: [:]), animated: true)
+            return cooling.placement.tokens[5000]?.width ?? 0
+        }
+        let coolCrowded = cool(300)
+        let coolRoomy = cool(20)
+        let coolShrunk = cool(300)
+        hour += Heap.regrowing - 1
+        let coolHeld = cool(20)
+        // Shown afresh, as when the window changes size, the board still
+        // keeps the balls as they were.
+        cooling.show(RunnerBoard(jobs: Dictionary(uniqueKeysWithValues: (0..<22).map {
+            (Int64(5000 + $0), active("cool \($0)", labels: ["ubuntu-latest"], since: Double($0)))
+        }), runners: [], outcomes: [:]), animated: false)
+        let coolHeldAfresh = cooling.placement.tokens[5000]?.width ?? 0
+        // A heap whose jobs have not changed lies as it did, so the balls grow
+        // when the queue next changes.
+        hour += 1
+        let coolRegrown = cool(21)
+        _ = cool(300)
+        _ = cool(0)
+        let coolRenewed = cool(20)
+        expect(coolCrowded > 0 && coolCrowded < coolRoomy && coolShrunk < coolRoomy && coolHeld == coolShrunk
+               && coolHeldAfresh == coolShrunk && coolRegrown == coolRoomy && coolRenewed == coolRoomy,
+               "a heap's balls grow at most once an hour, and a queue that empties starts again at the planned size: "
+               + "\(coolCrowded) \(coolRoomy) \(coolShrunk) \(coolHeld) \(coolHeldAfresh) \(coolRegrown) "
+               + "\(coolRenewed)")
+
         let afresh = RunnerBoardView()
         afresh.frame = NSRect(origin: .zero, size: size)
         afresh.show(RunnerBoard(jobs: longWait, runners: [], outcomes: [:]), animated: false)

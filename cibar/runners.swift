@@ -923,12 +923,14 @@ struct BoardLayout {
 // MARK: - The view
 
 /// A queue's heap as last worked out: where it was, how big its balls were,
-/// from when, and each ball's path in the heap's own coordinates.
+/// from when, each ball's path in the heap's own coordinates, and when its
+/// balls last grew.
 struct HeapMotion {
     var frame: CGRect
     var diameter: CGFloat
     var start: CFTimeInterval
     var paths: [Int64: [CGPoint]]
+    var grewAt: CFTimeInterval
 }
 
 /// The runners board, drawn by Core Animation: each job a layer that falls
@@ -1390,14 +1392,22 @@ final class RunnerBoardView: NSView {
         var next: [String: HeapMotion] = [:]
         for area in placement.heaps where !area.jobs.isEmpty {
             let planned = Heap.diameter(for: area.jobs.count, in: area.frame.size, largest: placement.size)
-            let past = afresh ? nil : heaps[area.pool]
+            let last = heaps[area.pool]
+            let past = afresh ? nil : last
+            // A heap's balls grow at most once every `Heap.regrowing`
+            // seconds, even shown afresh. A queue that empties takes its heap
+            // with it, so the next job queued starts a new heap.
+            var wanted = planned
+            if let last, planned > last.diameter, now < last.grewAt + Heap.regrowing {
+                wanted = last.diameter
+            }
             func rest(_ id: Int64, _ point: CGPoint, _ diameter: CGFloat) {
                 placement.tokens[id] = CGRect(x: area.frame.minX + point.x - diameter / 2,
                                               y: area.frame.minY + point.y - diameter / 2, width: diameter, height: diameter)
             }
             // A heap as it was, of balls no bigger than they may now be, lies
             // as it did.
-            if let past, past.frame == area.frame, past.diameter <= planned, Set(past.paths.keys) == Set(area.jobs) {
+            if let past, past.frame == area.frame, past.diameter <= wanted, Set(past.paths.keys) == Set(area.jobs) {
                 next[area.pool] = past
                 for (id, path) in past.paths {
                     rest(id, path[path.count - 1], past.diameter)
@@ -1442,13 +1452,14 @@ final class RunnerBoardView: NSView {
                 return Heap.Ball(id: id, position: pouring[id] ?? .zero)
             }
             // Balls already in the heap grow or shrink as their circles do.
-            let fitted = Heap.fit(balls, in: area.frame.size, diameter: planned, grownFrom: animated ? past?.diameter : nil)
+            let fitted = Heap.fit(balls, in: area.frame.size, diameter: wanted, grownFrom: animated ? past?.diameter : nil)
             let diameter = fitted.diameter
+            let grewAt = last.map { diameter > $0.diameter ? now : $0.grewAt } ?? -.infinity
             var worked = fitted.paths
             if !animated {
                 worked = worked.mapValues { [$0[$0.count - 1]] }
             }
-            next[area.pool] = HeapMotion(frame: area.frame, diameter: diameter, start: now, paths: worked)
+            next[area.pool] = HeapMotion(frame: area.frame, diameter: diameter, start: now, paths: worked, grewAt: grewAt)
             for (id, path) in worked {
                 paths[id] = path.map { CGPoint(x: $0.x + area.frame.minX, y: $0.y + area.frame.minY) }
                 rest(id, path[path.count - 1], diameter)

@@ -216,7 +216,10 @@ small as lets them all fit, heaped as loosely as poured balls heap, down
 to one point across, beyond which the heap rises above its space. A heap
 that, poured, lies less flat than that, so that balls stick out of the
 top, is made of balls half a point smaller, and smaller again, until they
-all fit. Jobs just queued are set out, out of sight, in a pile of rows as
+all fit. A heap's balls grow at most once an hour, when its queue next
+changes after the hour is up. A queue that empties takes its heap with
+it, so the next job queued starts a new heap of balls of the planned
+size. Jobs just queued are set out, out of sight, in a pile of rows as
 wide as the heap, the oldest at the bottom nearest the heap, centred two
 heaps' widths to the left of the heap and two widths and three heights
 above its floor. From there the pile falls onto a slope, at forty-five
