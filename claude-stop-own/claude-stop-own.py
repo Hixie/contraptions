@@ -11,7 +11,9 @@ A process belongs to the caller when any of these holds:
   ~/dev/commonfabric/REPO/XX worktree, the one holding the caller's
   working directory (REPO/root and ~/dev/commonfabric never count);
 - its command line or working directory contains the caller's
-  scratchpad path, which ends in /$CLAUDE_CODE_SESSION_ID/scratchpad.
+  scratchpad path, which ends in /$CLAUDE_CODE_SESSION_ID/scratchpad in
+  a command-line session and in /s/NNNNNNNNNNNN/scratchpad in a desktop
+  app session, where NNNNNNNNNNNN is derived from the session ID.
 
 The command that runs this script, and every process above it, is never
 signalled. With --tree, every descendant of each PID is judged the same
@@ -24,6 +26,7 @@ was refused or could not be signalled, and 0 otherwise.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import signal
@@ -100,10 +103,22 @@ def descendants(pid, children):
         stack.extend(reversed(children.get(child, [])))
 
 
+def scratchpad_markers(session_id):
+    """Returns the endings of the session's scratchpad path. The desktop
+    app names the scratchpad's parent with the first eight bytes of the
+    SHA-256 digest of the lowercased session ID, read as a big-endian
+    integer, modulo 10**12, as twelve decimal digits."""
+    if not session_id:
+        return ()
+    digest = hashlib.sha256(session_id.lower().encode()).digest()
+    name = int.from_bytes(digest[:8], "big") % 10**12
+    return f"/{session_id}/scratchpad", f"/s/{name:012}/scratchpad"
+
+
 class Caller(NamedTuple):
     claude_pid: Optional[int]
     worktree: Optional[Path]
-    scratchpad_marker: Optional[str]
+    scratchpad_markers: tuple[str, ...]
 
 
 def ownership(pid, table, cwds, caller):
@@ -115,10 +130,10 @@ def ownership(pid, table, cwds, caller):
     if cwd is not None and caller.worktree is not None \
             and worktree_of(cwd) == caller.worktree:
         return f"runs in {caller.worktree}"
-    marker = caller.scratchpad_marker
-    if marker is not None and marker in table[pid].command:
+    markers = caller.scratchpad_markers
+    if any(marker in table[pid].command for marker in markers):
         return "command line names this session's scratchpad"
-    if marker is not None and cwd is not None and marker in cwd:
+    if cwd is not None and any(marker in cwd for marker in markers):
         return "runs in this session's scratchpad"
     return None
 
@@ -156,11 +171,11 @@ def main(argv):
                      "Claude Code process, which is the parent of the "
                      "nearest process-group leader among this command and "
                      "its ancestors, and is never PID 1")
-    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
     caller = Caller(
         claude_pid=int(claude_pid) if claude_pid else None,
         worktree=worktree_of(os.getcwd()),
-        scratchpad_marker=f"/{session_id}/scratchpad" if session_id else None,
+        scratchpad_markers=scratchpad_markers(
+            os.environ.get("CLAUDE_CODE_SESSION_ID")),
     )
     children = {}
     for child, process in table.items():

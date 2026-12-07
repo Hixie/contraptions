@@ -46,11 +46,17 @@ A process belongs to the calling session when any of these holds:
   character worktree code, and the caller's working directory is inside
   the same worktree. `REPO/root` and `~/dev/commonfabric` itself never
   count, since many sessions share them.
-- The process's command line or working directory contains
-  `/$CLAUDE_CODE_SESSION_ID/scratchpad`, the end of the session's
-  scratchpad path. This finds processes that have been orphaned (so
-  that their parent is now PID 1) but that still use the session's
-  scratchpad.
+- The process's command line or working directory contains the end of
+  the session's scratchpad path. This finds processes that have been
+  orphaned (so that their parent is now PID 1) but that still use the
+  session's scratchpad. A Claude Code command-line session's scratchpad
+  path ends in `/$CLAUDE_CODE_SESSION_ID/scratchpad`. A Claude desktop
+  app session's scratchpad path ends in `/s/NNNNNNNNNNNN/scratchpad`,
+  where the twelve digits are the first eight bytes of the SHA-256
+  digest of the lowercased session ID, read as a big-endian integer,
+  modulo 10¹². claude-stop-own computes both endings from the caller's
+  session ID and checks both in every session. Another session's
+  scratchpad matches neither.
 
 claude-stop-own never signals itself or any process above it, such as
 the shell that runs it or the Claude Code process.

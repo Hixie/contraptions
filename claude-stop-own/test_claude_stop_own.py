@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "claude-stop-own.py")
@@ -26,6 +25,14 @@ SLEEPER = ("import os, sys; print(os.getpid(), flush=True); "
 LAUNCHER = ("import subprocess, sys; "
             "p = subprocess.Popen(sys.argv[3:], cwd=sys.argv[2]); "
             "sys.argv[1] == 'wait' and p.wait()")
+
+# Two session IDs and the names the Claude desktop app gave their
+# scratchpads' parent directories, under /private/tmp/claude-501/s/.
+DESKTOP_NAMES = {
+    "2b4da9f0-8d91-460e-bb0f-1e4867864630": "584712915585",
+    "100a88b7-42d4-4de0-8c1e-13f8c1d56d22": "985900142153",
+}
+MY_SESSION, OTHER_SESSION = DESKTOP_NAMES
 
 # Runs the script named by argv[1] with the remaining arguments, with
 # every signal failing as it does for a process that root owns.
@@ -87,18 +94,23 @@ class StopOwnTest(unittest.TestCase):
         for path in (os.path.join(self.mine, "packages"), self.theirs,
                      self.root, self.elsewhere):
             os.makedirs(path)
-        self.session_id = str(uuid.uuid4())
+        self.session_id = MY_SESSION
 
-    def scratchpad(self, session_id):
-        path = os.path.join(self.home, "claude-501", "-proj", session_id,
-                            "scratchpad")
+    def scratchpad(self, session_id, desktop):
+        """Returns the scratchpad of session_id as the Claude desktop app
+        or the Claude Code command line lays it out."""
+        parent = ("s", DESKTOP_NAMES[session_id]) if desktop \
+            else ("-proj", session_id)
+        path = os.path.join(self.home, "claude-501", *parent, "scratchpad")
         os.makedirs(path, exist_ok=True)
         return path
 
     def environment(self, claude_pid=None, home=None):
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PID"}
-        env.update(HOME=home or self.home,
-                   CLAUDE_CODE_SESSION_ID=self.session_id)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_PID", "CLAUDE_CODE_SESSION_ID")}
+        env["HOME"] = home or self.home
+        if self.session_id is not None:
+            env["CLAUDE_CODE_SESSION_ID"] = self.session_id
         if claude_pid is not None:
             env["CLAUDE_PID"] = str(claude_pid)
         return env
@@ -180,33 +192,49 @@ class StopOwnTest(unittest.TestCase):
         self.assertTrue(mine.finish())
         self.assertFalse(theirs.finish())
 
-    def test_orphan_naming_own_scratchpad_is_stopped(self):
-        mine = Process(self, self.elsewhere,
-                       [os.path.join(self.scratchpad(self.session_id), "log")],
-                       parent="orphan")
-        theirs = Process(self, self.elsewhere,
-                         [os.path.join(self.scratchpad(str(uuid.uuid4())),
-                                       "log")],
-                         parent="orphan")
-        self.assertEqual(mine.parent_pid(), 1)
-        self.assertEqual(theirs.parent_pid(), 1)
-        result = self.stop(mine.pid, theirs.pid)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"sent SIGTERM to {mine.pid} (command line names this "
-                      "session's scratchpad)", result.stdout)
-        self.assertTrue(mine.finish())
-        self.assertRefused(result, theirs, self.elsewhere)
+    def test_orphans_using_own_scratchpad_are_stopped(self):
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop):
+                mine, other = (self.scratchpad(session, desktop)
+                               for session in (MY_SESSION, OTHER_SESSION))
+                naming = Process(self, self.elsewhere,
+                                 [os.path.join(mine, "log")], parent="orphan")
+                inside = Process(self, mine, parent="orphan")
+                stranger = Process(self, self.elsewhere,
+                                   [os.path.join(other, "log")],
+                                   parent="orphan")
+                outside = Process(self, other, parent="orphan")
+                self.assertEqual(naming.parent_pid(), 1)
+                result = self.stop(naming.pid, inside.pid, stranger.pid,
+                                   outside.pid)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"sent SIGTERM to {naming.pid} (command line "
+                              "names this session's scratchpad)",
+                              result.stdout)
+                self.assertIn(f"sent SIGTERM to {inside.pid} (runs in this "
+                              "session's scratchpad)", result.stdout)
+                self.assertTrue(naming.finish())
+                self.assertTrue(inside.finish())
+                self.assertRefused(result, stranger, self.elsewhere)
+                self.assertRefused(result, outside, other)
 
-    def test_orphan_in_own_scratchpad_is_stopped(self):
-        mine = Process(self, self.scratchpad(self.session_id), parent="orphan")
-        other = self.scratchpad(str(uuid.uuid4()))
-        theirs = Process(self, other, parent="orphan")
-        result = self.stop(mine.pid, theirs.pid)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"sent SIGTERM to {mine.pid} (runs in this session's "
-                      "scratchpad)", result.stdout)
-        self.assertTrue(mine.finish())
-        self.assertRefused(result, theirs, other)
+    def test_desktop_scratchpad_ignores_the_session_ids_case(self):
+        self.session_id = MY_SESSION.upper()
+        process = Process(self, self.scratchpad(MY_SESSION, desktop=True),
+                          parent="orphan")
+        result = self.stop(process.pid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(process.finish())
+
+    def test_scratchpads_count_only_with_a_session_id(self):
+        self.session_id = None
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop):
+                directory = self.scratchpad(MY_SESSION, desktop)
+                process = Process(self, directory, parent="orphan")
+                result = self.stop(process.pid)
+                self.assertEqual(result.returncode, 1)
+                self.assertRefused(result, process, directory)
 
     def test_home_reached_through_a_symbolic_link(self):
         link = os.path.join(self.elsewhere, "home")
@@ -280,11 +308,10 @@ class StopOwnTest(unittest.TestCase):
     def test_never_signals_its_own_ancestors(self):
         # The shell runs in the caller's worktree, so only the rule
         # protecting the script's ancestors refuses it.
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PID"}
-        env.update(HOME=self.home, CLAUDE_CODE_SESSION_ID=self.session_id)
         result = subprocess.run(
             ["sh", "-c", '"$0" "$1" $$; echo "rc=$?"', sys.executable, SCRIPT],
-            cwd=self.mine, env=env, capture_output=True, text=True)
+            cwd=self.mine, env=self.environment(), capture_output=True,
+            text=True)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "rc=1\n")
         self.assertRegex(result.stderr,
