@@ -73,6 +73,9 @@ or `https` URL, or that has a user name or password, white space, control
 characters, or characters outside ASCII in it; the script checks the URL
 before it connects.
 
+To wait for a GitHub webhook relay rather than a stream of server-sent
+events, use webhook-relay-wait.
+
 ## Tests
 
 ```

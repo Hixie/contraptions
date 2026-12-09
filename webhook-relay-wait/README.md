@@ -1,0 +1,284 @@
+# webhook-relay-wait
+
+Waits until a GitHub webhook relay passes on a delivery that matches a
+filter, then prints the delivery's ID and exits. Given a check command,
+it waits instead until the check says that some condition is met,
+running the check once when it connects and again after each matching
+delivery.
+
+It lets an agent sleep until something happens on GitHub without asking
+GitHub over and over. For example, this waits for the next push to the
+main branch of `OWNER/REPO`:
+
+```
+webhook-relay-wait.py relay.example:8081 push repository.full_name=OWNER/REPO ref=refs/heads/main
+```
+
+A webhook relay is a service that receives GitHub's webhook deliveries
+and passes each one on, unchanged, to every client connected to a TCP
+port. [The relay protocol](#the-relay-protocol) describes it. For
+streams of server-sent events, use event-stream-wait instead. The two
+scripts pick values out of JSON with the same paths, exit with the same
+statuses, and connect again in the same way.
+
+## Usage
+
+It needs Python 3.8 or later.
+
+```
+webhook-relay-wait.py HOST:PORT EVENT [PATH=VALUE ...] [-- CHECK [ARGUMENT ...]]
+```
+
+HOST:PORT is the relay's address. An IPv6 address is written in
+brackets, as in `[2001:db8::1]:8081`. EVENT is the name of a webhook
+event, such as `push`, `pull_request` or `workflow_run`, as GitHub gives
+it in each delivery's `X-GitHub-Event` header. A delivery matches when
+its event name is EVENT exactly and its payload has VALUE at every PATH.
+
+PATH is a list of keys separated by dots. Each key names a member of an
+object or, as a number counting from 0 written without leading zeros, an
+element of an array. These are the same paths that event-stream-wait and
+github-hookbar's event stream setting take. For example, given a payload
+of
+
+```json
+{"number": 12, "pull_request": {"merged": true, "labels": [{"name": "bug"}]}}
+```
+
+the path `pull_request.labels.0.name` picks `bug`. A path cannot name a
+key that contains a dot or an equals sign; everything after the first
+equals sign in an argument is the value. A path with an empty key, such
+as `pull_request..merged`, makes the script exit with a status of 1.
+
+VALUE is compared exactly with what is at PATH: white space and case
+count. A string matches its own text. A number matches its text as
+written in the payload, so `number=12` matches the payload above, and
+`true`, `false` and `null` match those words, so `pull_request.merged=true`
+matches it too. A string that holds the same text matches as well. An
+object or an array never matches. Neither does a path that leads
+nowhere.
+
+Without a check, the first matching delivery ends the wait. The script
+prints the delivery's ID, from its `X-GitHub-Delivery` header, followed
+by a line feed, to its standard output, and exits with status 0. A
+delivery without that header, which GitHub never sends, prints an empty
+line. Deliveries that GitHub sent before the script connected do not
+count, because the relay keeps none, so a wait without a check reports
+only what happens next. A delivery whose body is not JSON, or not a form
+with JSON in its `payload` field, never matches.
+
+## Checks
+
+Some conditions cannot be decided from a delivery alone. "The deployed
+commit is X or a later commit built on X" needs to know which commit
+was deployed and how it relates to X, and a deployment may skip
+commits. Some conditions may already be true when the wait starts.
+Asking GitHub first and connecting afterwards would miss a delivery that
+arrives in between, because the relay keeps no history.
+
+A check command answers both. Everything after `--` is the command and
+its arguments, run without a shell. The script runs it each time it
+connects to the relay, once the connection is open, and again after each
+matching delivery. Deliveries that the relay sends while the check runs
+wait in the connection until the script reads them. The relay starts
+sending them only once it accepts the connection, though, as [the relay
+protocol](#the-relay-protocol) explains, and that can be a moment after
+the check has started. A change that happens in that moment is seen by
+the check only if the check asks after the change. The check's exit
+status says what to do:
+
+- 0 means the condition is met. The script exits with status 0.
+- 1 means the condition is not met yet. The script keeps waiting.
+- Any other status means the check failed. The script writes the status
+  to its standard error and exits with status 1, rather than waiting for
+  something the check cannot see. So does a check that a signal ends or
+  that cannot be run.
+
+When the check is met straight after the script connects, the script
+prints nothing. That means the condition was already true when the
+script started, or, if the script had to connect again, that it became
+true while the script was not connected. When the check is met after a
+delivery, the script prints that delivery's ID. The check reads from
+`/dev/null`, and both its standard output and its standard error go to
+the script's standard error, so the script's standard output holds only
+the ID.
+
+A check that asks GitHub costs a request each time it runs. Filter for
+the deliveries that can change the answer, so the check runs only then.
+The examples below each make one or two requests per run. None run on a
+timer.
+
+### Wait until a deployment includes a commit
+
+Say that a workflow, `.github/workflows/deploy.yml`, deploys a commit,
+and that each run's title is `Deploy` followed by the commit's full
+SHA. This check, `deployed.sh`, is met once the newest successful run
+deployed COMMIT or a later commit built on it:
+
+```sh
+#!/bin/sh
+# Usage: deployed.sh OWNER/REPO WORKFLOW COMMIT
+repository=$1 workflow=$2 wanted=$3
+deployed=$(gh api "repos/$repository/actions/workflows/$workflow/runs?status=success&per_page=30" \
+  --jq '[.workflow_runs[].display_title
+         | capture("^Deploy (?<sha>[0-9a-f]{40})$")
+         | .sha][0] // empty') || exit 2
+[ -n "$deployed" ] || exit 2
+case $(gh api "repos/$repository/compare/$wanted...$deployed" --jq .status) in
+  ahead|identical) exit 0 ;;
+  behind|diverged) exit 1 ;;
+  *) exit 2 ;;
+esac
+```
+
+GitHub's compare API says `ahead` or `identical` when the deployed
+commit contains COMMIT, and `behind` or `diverged` when it does not.
+Anything else, such as a commit GitHub does not know, makes the check
+fail. Only a completed, successful run of the workflow can change the
+answer, so that is the filter:
+
+```
+webhook-relay-wait.py relay.example:8081 workflow_run action=completed \
+    workflow_run.conclusion=success repository.full_name=OWNER/REPO \
+    workflow_run.path=.github/workflows/deploy.yml \
+    -- ./deployed.sh OWNER/REPO deploy.yml COMMIT
+```
+
+### Wait until a branch contains a commit
+
+Only a push to the branch can change the answer. The check asks the
+compare API whether BRANCH contains COMMIT:
+
+```
+webhook-relay-wait.py relay.example:8081 push repository.full_name=OWNER/REPO \
+    ref=refs/heads/BRANCH \
+    -- sh -c 'case $(gh api "repos/$0/compare/$1...$2" --jq .status) in
+                ahead|identical) exit 0 ;;
+                behind|diverged) exit 1 ;;
+                *) exit 2 ;;
+              esac' OWNER/REPO COMMIT BRANCH
+```
+
+In a clone that already has COMMIT, this check answers the same
+question without GitHub's API, since `git merge-base --is-ancestor`
+exits with 0, 1, or another status for an error, just as a check does:
+
+```
+-- sh -c 'git fetch --quiet origin "$1" || exit 2
+          git merge-base --is-ancestor "$0" FETCH_HEAD' COMMIT BRANCH
+```
+
+### Wait until a pull request is merged
+
+Only closing the pull request can merge it. The check reads the pull
+request's `merged` field, and fails if the pull request was closed
+without being merged, since it will then not be merged unless someone
+reopens it:
+
+```
+webhook-relay-wait.py relay.example:8081 pull_request action=closed \
+    repository.full_name=OWNER/REPO number=N \
+    -- sh -c 'answer=$(gh api "repos/$0/pulls/$1" \
+                --jq "if .merged then 0 elif .closed_at then 2 else 1 end") || exit 2
+              exit "$answer"' OWNER/REPO N
+```
+
+### Wait for the next event, with no check
+
+Without a check, the wait ends at the first matching delivery after the
+script connects. This waits for the next run of any workflow in
+`OWNER/REPO` to fail:
+
+```
+webhook-relay-wait.py relay.example:8081 workflow_run action=completed \
+    workflow_run.conclusion=failure repository.full_name=OWNER/REPO
+```
+
+## Connections
+
+When the connection ends or cannot be made, the script connects again
+after three seconds. Each failure in a row doubles the delay, up to a
+minute. A connection that cannot be made is a failure, and so is one
+that ends before the relay passes on a whole delivery. Each time, the
+script writes a line to its standard error saying why and how long it
+will wait. A relay that cannot be reached keeps the script waiting until
+it can be.
+
+The relay keeps nothing for a client that is not connected, so
+deliveries that arrive between connections are lost. A check runs again
+after each new connection, so a condition that became true in between is
+still noticed. A wait without a check misses a matching delivery that
+arrives in between.
+
+The relay sends nothing between deliveries, so the script turns on TCP
+keepalive. A connection that dies without closing, for example while
+the computer sleeps, is noticed within about a minute and a half.
+
+A frame longer than 32 MiB, which no delivery is, means that the
+address is not a webhook relay. The script then writes the reason to its
+standard error and exits with status 1. So does an argument that is not
+of the right form, such as an address without a port; the script checks
+its arguments before it connects.
+
+## The relay protocol
+
+This section describes what a webhook relay does, in enough detail to
+write a relay or a client that works with this script.
+
+- **Connecting.** A client opens a plain TCP connection to the relay's
+  port. There is no TLS, no HTTP and no handshake: connecting is
+  subscribing. The client need send nothing, and the relay ignores
+  anything it does send. The relay subscribes a client when it accepts
+  the connection, which can be shortly after the client's own call to
+  connect has returned. A delivery that arrives in between is not sent
+  to that client.
+- **Frames.** Each delivery arrives as a frame: the length of the
+  request in bytes, as a 4-byte big-endian unsigned integer, followed by
+  that many bytes holding the HTTP request exactly as GitHub sent it to
+  the relay. That is the request line, the header lines, a blank line
+  and the body. The next frame starts straight after. The relay sends
+  nothing but frames. A frame counts only once all of it has arrived.
+  When a stream ends partway through a frame, the fragment is not a
+  delivery.
+- **Headers.** The event name is in the `X-GitHub-Event` header, and the
+  delivery ID is in `X-GitHub-Delivery`. Header names may differ in case
+  from what GitHub sent. A load balancer in front of the relay may add
+  headers, such as `Via` and `X-Forwarded-For`.
+- **Signatures.** GitHub signs each body with the webhook's secret and
+  puts the signature in the `X-Hub-Signature-256` header. A relay passes
+  on only deliveries whose signature it has checked against the secret,
+  so that nobody else can make it send a delivery. The signature covers
+  only the body. The headers, `X-GitHub-Event` among them, are not
+  signed.
+- **Body.** The body is exactly what GitHub signed, so a client that
+  knows the webhook's secret can check the signature again. It is
+  usually JSON, with a content type of `application/json`. A
+  webhook can instead be set to send
+  `application/x-www-form-urlencoded`, in which case the JSON is in the
+  form's `payload` field.
+- **Order and loss.** Every subscriber receives deliveries in the same
+  order. There is no history and no replay: a client never receives a
+  delivery that arrived while it was not connected. The relay drops a
+  subscriber that falls too far behind, and the stream ends without
+  warning when the relay restarts. Connecting again is the client's job.
+  GitHub can deliver the same event again when asked to, so a delivery
+  can arrive more than once.
+- **Silence.** The relay sends nothing between deliveries. Reading alone
+  cannot tell a dead connection from a quiet one, so a client needs TCP
+  keepalive to notice a connection that died without closing. Linux and
+  macOS send the first probe only after two hours of quiet unless told
+  otherwise, so a client should set a shorter idle time.
+- **Access.** Access control, if any, is whatever network can reach the
+  port. Anyone who can connect receives every delivery.
+
+## Tests
+
+```
+python3 -m unittest test_webhook_relay_wait
+```
+
+The tests run the script against a local fake relay that answers each
+connection with a scripted stream of frames. They need `lsof`, which
+checks run by two of the tests use to see which connections the script
+holds. A few tests wait for the script's delays between connections, so
+the tests take about 25 seconds.
