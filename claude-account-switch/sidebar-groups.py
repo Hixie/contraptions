@@ -85,10 +85,10 @@ def shown(member, known):
     return not member.startswith("code:") or (member in known and not known[member].get("isArchived"))
 
 
-def missing(scopes, known, source, target):
-    """The filings of account/org source that target lacks, as (group name,
-    [member, ...]) in sidebar order, leaving out members the sidebar does not
-    show."""
+def missing(scopes, known, source, target=None):
+    """The filings of account/org source that target lacks, or all of them
+    when no target is given, as (group name, [member, ...]) in sidebar order,
+    leaving out members the sidebar does not show."""
     have = {(name, m) for name, members in scopes.get(target, []) for m in members}
     result = []
     for name, members in scopes.get(source, []):

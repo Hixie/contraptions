@@ -8,9 +8,10 @@
 # it.  The steps list its sections and their settings, for Claude to compare
 # with what the app's sidebar tools report and to set with those tools.
 # Settings those tools cannot make are listed for Claude to ask the user to
-# make.  Like "move", the steps add what the second account lacks and leave
-# alone what only it has.  They leave out a custom section in which the
-# sidebar shows nothing, such as one holding only archived sessions.
+# make.  The steps list every section of the first account, even one in which
+# the sidebar shows nothing, and have Claude delete the custom sections the
+# first account does not have, create those it lacks, and file the sessions,
+# all before it messages any session.
 #
 #   sidebar-steps.py <support-dir> <from account/org> <to account/org> [<name of from>]
 
@@ -61,23 +62,20 @@ def main():
     known = groups.sessions(support)
     if source not in sections and source not in scopes:
         sys.exit("nothing is recorded about the sidebar of %s" % source)
-    # A custom section is listed only if the sidebar shows something in it.
-    occupied = [name for name, members in scopes.get(source, [])
-                if any(groups.shown(m, known) for m in members)]
-    want = [s for s in sections.get(source, [])
-            if s["kind"] in layout.BUILT_IN or s["name"] in occupied]
+    want = sections.get(source, [])
     refs = [ref(s) for s in want]
-    named = [json.dumps(name) for name in occupied]
+    named = [json.dumps(name) for name, _ in scopes.get(source, [])]
     for names in (refs, named):
         twice = sorted({r for r in names if names.count(r) > 1})
         if twice:
             sys.exit("%s has more than one section named %s; rename all but one so the "
                      "steps can tell them apart" % (who, ", ".join(twice)))
+    # Every group is a section too, whether or not the layout's copy lists it.
     rows = [(r, layout.fields(s)) for r, s in zip(refs, want)]
-    # Every group with sessions to file is a section too, whether or not the
-    # layout's copy lists it.
-    filings = groups.missing(scopes, known, source, target)
-    rows += [(json.dumps(name), {}) for name, _ in filings if json.dumps(name) not in refs]
+    rows += [(r, {}) for r in named if r not in refs]
+    # Every filing is listed, not only those the signed-in account lacks, so
+    # that a session in a section the steps delete is filed again.
+    filings = groups.missing(scopes, known, source)
 
     filed = {m: name for name, members in scopes.get(target, []) for m in members}
     moves, pins, by_hand = [], [], []
@@ -88,7 +86,7 @@ def main():
                                session_ids=json.dumps(code[i:i + BATCH])),
                           ["%s  %s%s" % (sid, known["code:" + sid].get("title") or "(untitled)",
                                           "  (leaving %s)" % json.dumps(filed["code:" + sid])
-                                          if "code:" + sid in filed else "")
+                                          if filed.get("code:" + sid, name) != name else "")
                            for sid in code[i:i + BATCH]]))
         pins += [call("set_pinned", session_id=json.dumps(sid), pinned="true")
                  for sid in code if known["code:" + sid].get("isStarred")]
@@ -116,6 +114,8 @@ def main():
     print("  Copy from:    %s" % (source if who == source else "%s (%s)" % (who, source)))
     print()
     print("Use the app's sidebar tools, whose names start with mcp__ccd_sidebar__.")
+    print("Do every step below before you send any session a message, such as one")
+    print("waking it up.")
     print("Below, a built-in section is written as its id: pinned, routines or")
     print("sessions.  Any other section is written as its name in quotes.  Its id,")
     print('written <id of "NAME">, is the id of the first section of kind "manual"')
@@ -128,6 +128,13 @@ def main():
     for r, settings in rows:
         print("  %-*s  %s" % (width, r, json.dumps(settings)))
     steps = [["Call list_sections."]]
+    steps.append(["For each section of kind \"manual\" that list_sections reports, call",
+                  "   delete_section with its id, unless its name is written in quotes",
+                  "   above and no section of kind \"manual\" that list_sections reports",
+                  "   before it has the same name.",
+                  "   Delete these even if they hold sessions: their sessions go back to",
+                  "   the sessions section, and the steps below file each one the other",
+                  "   account filed."])
     steps.append(["For each section above written in quotes that list_sections does not",
                   "   report, in the order above, call create_section with its name."])
     if moves:

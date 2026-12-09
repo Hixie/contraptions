@@ -335,28 +335,33 @@ app, which gives them only to the Claude sessions it hosts.  The
 instructions list the other account's sections in sidebar order, each
 with its settings in the form the `list_sections` tool reports them.
 Claude compares that list with what `list_sections` reports for the
-signed-in account.  It creates each section that is missing, and sets
-each section's sorting and grouping where they differ.  Each account
-gives its custom sections identifiers of its own, so the instructions
-name a custom section by its label, and Claude looks up its identifier
-with `list_sections`.
+signed-in account.  It first deletes each custom section the list does
+not name, and each custom section that repeats the name of one before
+it, so that the signed-in account ends up with the other account's
+sections and no others, each name meaning one section.  Then it creates
+each section that is missing, files the sessions, and sets each
+section's sorting and grouping where they differ.  Each account gives
+its custom sections identifiers of its own, so the instructions name a
+custom section by its label, and Claude looks up its identifier with
+`list_sections`.
 
-The instructions leave out a custom section in which the sidebar shows
-nothing at the time they are printed: one with nothing filed in it, or
-one whose Code sessions are all archived or no longer exist here.  Such
-a section is taken to be one the other account has finished with, so it
-is not carried over.  The record does not say whether an item that is
-not a Code session is archived, so such an item counts as shown, and a
-section holding one is listed.  The check for duplicate names covers
-only what the instructions list.  So two groups with the same name are
-refused only if both show something.  Sections are matched with groups
-by name, so two sections with the same name are refused if a group of
-that name shows something.
+The instructions list every custom section and group of the other
+account, including one in which the sidebar shows nothing, such as one
+whose sessions are all archived.  Sessions are filed by the state their
+title names, so a section that is empty now is still where sessions go
+when they reach that state.  Sections are matched with groups by name,
+so the instructions refuse an account with two sections or two groups of
+the same name.  They also tell Claude to finish every step before it
+sends any session a message, such as one waking it up.
 
 The instructions also give the calls that file each session the other
-account had filed, with the same exceptions as `move`.  Filing a pinned
-session unpins it, so they pin each such session again.  A session is
-taken to be pinned when its file has `isStarred` set.  On the machine
+account had filed, with the same exceptions as `move`.  Unlike `move`,
+they list a session or other item the signed-in account has already
+filed in the same section, because that section may be a duplicate that
+the instructions delete; filing a session where it already is changes
+nothing.  Filing a pinned session unpins it, so they pin each such
+session again.  A session is taken to be pinned when its file has
+`isStarred` set.  On the machine
 this was written for, the one such session was the one the sidebar
 showed as pinned.  The tool that lists groups says that a pinned session
 keeps its group, so pinning a session after filing it is taken not to
@@ -377,11 +382,13 @@ in `claude_desktop_config.json`.  A section that copy does not have is
 assumed to show no details.  This is a guess, based on every custom
 section on the machine this was written for showing none.
 
-Like `move`, the instructions leave alone the sections that only the
-signed-in account has, and the sessions that only it has filed.  A
-session is in one group at a time, so a session the two accounts filed
-in different groups is moved to the group the other account filed it
-in, and the instructions name the group it leaves.
+Deleting a section the other account does not have takes the sessions
+filed in it out of every section.  Otherwise the instructions leave
+alone a session that only the signed-in account has filed, such as one
+started since the switch.  A session is in one group at a time, so a
+session the two accounts filed in different groups is moved to the group
+the other account filed it in, and the instructions name the group it
+leaves.
 
 `list_sections` reported a section with no recorded grouping as grouped
 by nothing, for custom sections and for Pinned and Routines, and the
@@ -576,9 +583,14 @@ Verified on a real switch between two accounts:
   sections' names, and each section's settings were in the same form,
   and with no grouping recorded, sections were reported as described
   under "Steps for Claude".  `test-steps.py` checks the instructions on
-  made-up records, including that they leave out sections the sidebar
-  shows nothing in, and `test-move.sh` checks that `move` records the
-  account `for-claude` copies from, and that a second `move` keeps it.
+  made-up records, including that they list sections the sidebar shows
+  nothing in, delete the sections the other account lacks before
+  creating any, and come before messaging any session, and
+  `test-move.sh` checks that `move` records the account `for-claude`
+  copies from, and that a second `move` keeps it.
+- In version 18.35363.2, `delete_section` removed a custom section and
+  left its sessions in the Sessions section, and `move_sessions` then
+  filed them in another section.
 - `move` and then `recover --apply` on the machine where the failure
   happened.  `move` removed the two links, and `recover` wrote the 81
   missing sessions and updated 23.  On relaunch the app loaded all 1163

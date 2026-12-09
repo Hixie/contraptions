@@ -68,6 +68,8 @@ def main():
         session(support, "local_s1", title="Pinned work", isStarred=True)
         session(support, "local_s2", title="Old work", isArchived=True)
         session(support, "local_s3", title="Later work")
+        session(support, "local_s4", title="Settled work")
+        session(support, "local_s5", title="Old unlisted work", isArchived=True)
         layouts = {
             A: {"sections": [section("pinned", 0), section("routines", 1, shown=False),
                              section("manual", 2, "Blocked", groupBy="date", collapsed=True,
@@ -82,10 +84,13 @@ def main():
         }
         filings = {
             A: {"groups": [{"id": "g1", "name": "Blocked"}, {"id": "g2", "name": "Later"},
-                           {"id": "g3", "name": "Unlisted"}, {"id": "g4", "name": "Done"}],
+                           {"id": "g3", "name": "Unlisted"}, {"id": "g4", "name": "Done"},
+                           {"id": "g5", "name": "Unlisted and done"}],
                 "assignments": {"code:local_s1": "g1", "code:local_s2": "g4", "code:local_gone": "g4",
-                                "chat:c9": "g1", "code:local_s3": "g3"}},
-            B: {"groups": [{"id": "h1", "name": "Mine"}], "assignments": {"code:local_s3": "h1"}},
+                                "chat:c9": "g1", "code:local_s3": "g3", "code:local_s4": "g2",
+                                "chat:c5": "g2", "code:local_s5": "g5"}},
+            B: {"groups": [{"id": "h1", "name": "Mine"}, {"id": "h2", "name": "Later"}],
+                "assignments": {"code:local_s3": "h1", "code:local_s4": "h2", "chat:c5": "h2"}},
         }
         write_config(support, layouts, filings)
 
@@ -99,37 +104,57 @@ def main():
             ("pinned", dict(default, group_by="none")),
             ("routines", dict(default, group_by="none", shown=False)),
             ('"Blocked"', dict(default, group_by="date", collapsed=True)),
+            ('"Later"', dict(default, group_by="none")),
+            ('"Done"', dict(default, group_by="none")),
             ("sessions", dict(default, sort_by="created")),
             ('"Unlisted"', {}),
+            ('"Unlisted and done"', {}),
         ], "lists the sections in order with their settings, taking no recorded grouping as "
-           "none except for Sessions, ignoring sections of kinds it does not know, and leaving "
-           "out a custom section with nothing in it or only sessions the sidebar does not show")
+           "none except for Sessions, ignoring sections of kinds it does not know, and listing "
+           "a custom section or group holding nothing the sidebar shows")
+        check(out.index("before you send any session a message") < out.index("\n\n1. "), True,
+              "says to finish the steps before messaging any session")
         check(step(out, 1), ["Call list_sections."], "starts by listing the sections")
-        check(step(out, 2)[0].startswith("For each section above written in quotes"), True,
+        check(" ".join(step(out, 2)).startswith(
+                  'For each section of kind "manual" that list_sections reports, call '
+                  "delete_section with its id, unless its name is written in quotes above and "
+                  'no section of kind "manual" that list_sections reports before it has the '
+                  "same name."), True,
+              "then deletes the sections the other account does not have, and duplicates")
+        check(step(out, 3)[0].startswith("For each section above written in quotes"), True,
               "then creates the sections that are missing")
-        check(step(out, 3)[2:], [
+        check(step(out, 4)[2:], [
             'move_sessions {"section_id": <id of "Blocked">, "session_ids": ["local_s1"]}',
             "local_s1  Pinned work",
+            'move_sessions {"section_id": <id of "Later">, "session_ids": ["local_s4"]}',
+            "local_s4  Settled work",
             'move_sessions {"section_id": <id of "Unlisted">, "session_ids": ["local_s3"]}',
             'local_s3  Later work  (leaving "Mine")',
             "move_sessions unpins each pinned session it moves.  Pin these again:",
             'set_pinned {"session_id": "local_s1", "pinned": true}',
-        ], "files the sessions, leaving out archived ones, naming the group a session leaves, "
-           "and pins pinned ones again")
-        check("set_view" in step(out, 4)[1], True, "then sets what set_view can set")
-        check(step(out, 5)[-2:], [
+        ], "files the sessions, leaving out archived ones, including one already in its "
+           "section in case that section is a duplicate the steps delete, naming the group a "
+           "session leaves but not one it stays in, and pins pinned ones again")
+        check("set_view" in step(out, 5)[1], True, "then sets what set_view can set")
+        check(step(out, 6)[-4:], [
             '- File this in the section "Blocked": chat item  [c9]',
+            '- File this in the section "Later": chat item  [c5]',
             '- Make the section "Blocked": shows metadata yes (this account: no)',
-        ], "asks the user for what the tools cannot do, taking a new section to show no details")
-        check(step(out, 6), ["Tell the user what changed, and what is left for them to do."],
+            '- Make the section "Done": shows metadata yes (this account: no)',
+        ], "asks the user for what the tools cannot do, including filing an item where it "
+           "already is in case that section is a duplicate the steps delete, and taking a new "
+           "section to show no details")
+        check(step(out, 7), ["Tell the user what changed, and what is left for them to do."],
               "ends by reporting to the user")
-        check('"Mine"' in dict(rows(out)), False, "lists no section that only the signed-in account has")
-        check('"Done"' in out, False, "says nothing about a section it leaves out")
+        check('"Mine"' in dict(rows(out)), False,
+              "lists no section that only the signed-in account has, so that step 2 deletes it")
+        check(("local_s2" in out, "local_s5" in out, "local_gone" in out), (False, False, False),
+              "files no archived session nor one that no longer exists")
 
         print("== an account named only by its directory")
         code, out, _ = run(support, B, A)
         check((code, "Copy from:    %s\n" % B in out), (0, True), "names it by its directory")
-        check([line for line in step(out, 5) if "Make the section" in line], [],
+        check([line for line in step(out, 6) if "Make the section" in line], [],
               "asks for no details that already match, nor for a new section's that show none")
 
         print("== accounts it cannot copy from")
@@ -147,22 +172,18 @@ def main():
         filings[A]["assignments"]["code:local_gone2"] = "g6"
         write_config(support, layouts, filings)
         code, out, err = run(support, A, B)
-        check((code, '"Later"' in out, '"Done"' in out), (0, False, False),
-              "two sections or groups with the same name succeed when it leaves both out")
+        check((code, 'more than one section named "Done", "Later"' in err), (1, True),
+              "two sections or groups with the same name fail even when the sidebar shows "
+              "nothing in them")
         layouts[A]["sections"][-2:] = []
         filings[A]["groups"].pop()
         filings[A]["groups"].append({"id": "g6", "name": "Blocked"})
         write_config(support, layouts, filings)
         code, out, err = run(support, A, B)
-        check(code, 0, "a group it leaves out does not clash with one of the same name it lists")
-        filings[A]["assignments"]["chat:c7"] = "g6"
-        write_config(support, layouts, filings)
-        code, out, err = run(support, A, B)
         check((code, 'more than one section named "Blocked"' in err), (1, True),
-              "two groups with the same name fail when both show something")
+              "two groups with the same name fail when one shows nothing")
         filings[A]["groups"].pop()
         del filings[A]["assignments"]["code:local_gone2"]
-        del filings[A]["assignments"]["chat:c7"]
         layouts[A]["sections"].append(section("manual", 7, "Sessions"))
         filings[A]["groups"].append({"id": "g5", "name": "Sessions"})
         filings[A]["assignments"]["chat:c8"] = "g5"
