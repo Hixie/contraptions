@@ -24,6 +24,9 @@ USAGE = ("usage: webhook-relay-wait.py HOST:PORT EVENT [PATH=VALUE ...] "
          "[-- CHECK [ARGUMENT ...]]")
 FIRST_DELAY = 3.0
 MAXIMUM_DELAY = 60.0
+# The status with which a check says that it could not tell this time, as
+# when the network fails: sysexits.h's EX_TEMPFAIL.
+UNDECIDED = 75
 # GitHub sends no payload larger than 25 MB, and the headers with it are a
 # few kilobytes.
 LONGEST_DELIVERY = 32 * 1024 * 1024
@@ -97,20 +100,21 @@ def delivery(stream, relay):
 
 
 def parse(request):
-    """Returns a delivery's event name, delivery ID and payload, or three
-    Nones if the request does not hold a JSON payload as GitHub sends one."""
+    """Returns a delivery's event name, delivery ID, payload, and payload as
+    the JSON text GitHub sent, or four Nones if the request does not hold
+    a JSON payload as GitHub sends one."""
     stream = io.BytesIO(request)
     stream.readline()
     try:
         headers = http.client.parse_headers(stream)
         body = stream.read()
         if headers.get_content_type() == "application/x-www-form-urlencoded":
-            body = urllib.parse.parse_qs(body.decode(), strict_parsing=True)["payload"][0]
+            body = urllib.parse.parse_qs(body.decode(), strict_parsing=True)["payload"][0].encode()
         # Numbers stay as the text GitHub wrote them in.
         payload = json.loads(body, parse_int=str, parse_float=str)
     except (http.client.HTTPException, ValueError, KeyError, RecursionError):
-        return None, None, None
-    return headers.get("X-GitHub-Event"), headers.get("X-GitHub-Delivery", ""), payload
+        return None, None, None, None
+    return headers.get("X-GitHub-Event"), headers.get("X-GitHub-Delivery", ""), payload, body
 
 
 def text(payload, keys):
@@ -130,14 +134,30 @@ def text(payload, keys):
     return json.dumps(value) if isinstance(value, bool) or value is None else None
 
 
-def met(check):
-    """Runs the check, and returns whether it says the condition is met,
-    or exits with status 1 if it fails."""
-    try:
-        status = subprocess.run(check, stdin=subprocess.DEVNULL,
-                                stdout=sys.stderr).returncode
-    except OSError as error:
-        sys.exit(f"webhook-relay-wait: cannot run the check: {error}")
+def pause(problem, action, delay):
+    """Says what went wrong and what happens next, waits, and returns the
+    delay to use if it goes wrong again."""
+    print(f"webhook-relay-wait: {problem}; {action} in {delay:g}s",
+          file=sys.stderr, flush=True)
+    time.sleep(delay)
+    return min(delay * 2, MAXIMUM_DELAY)
+
+
+def met(check, body=b""):
+    """Runs the check with a payload's JSON text as its input, until it
+    can tell, and returns whether it says the condition is met, or exits
+    with status 1 if it fails. Deliveries wait in the connection to the
+    relay meanwhile."""
+    delay = FIRST_DELAY
+    while True:
+        try:
+            status = subprocess.run(check, input=body, stdout=sys.stderr).returncode
+        except OSError as error:
+            sys.exit(f"webhook-relay-wait: cannot run the check: {error}")
+        if status != UNDECIDED:
+            break
+        delay = pause(f"the check could not tell (status {UNDECIDED})", "running it again",
+                      delay)
     if status < 0:
         sys.exit(f"webhook-relay-wait: the check was ended by signal {-status}")
     if status > 1:
@@ -162,18 +182,15 @@ def wait(relay, event, wanted, check):
                 while (request := delivery(stream, relay)) is not None:
                     # The relay is passing deliveries on, so it is working.
                     delay = FIRST_DELAY
-                    name, found, payload = parse(request)
+                    name, found, payload, body = parse(request)
                     if (name == event
                             and all(text(payload, keys) == value for keys, value in wanted)
-                            and (not check or met(check))):
+                            and (not check or met(check, body))):
                         return found
             problem = "the relay ended the stream"
         except OSError as error:
             problem = str(error) or type(error).__name__
-        print(f"webhook-relay-wait: {problem}; connecting again in {delay:g}s",
-              file=sys.stderr, flush=True)
-        time.sleep(delay)
-        delay = min(delay * 2, MAXIMUM_DELAY)
+        delay = pause(problem, "connecting again", delay)
 
 
 def main():

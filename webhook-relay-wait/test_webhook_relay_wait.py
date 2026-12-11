@@ -242,9 +242,13 @@ class WebhookRelayWaitTest(unittest.TestCase):
     def test_reads_deliveries_split_across_reads(self):
         # A delivery much larger than a connection's buffers arrives in
         # pieces, and so does a length sent in two parts.
+        # The check, met on its second run, never reads the delivery it is
+        # given.
         large = frame("push", {"ref": "refs/heads/main", "padding": "x" * (8 << 20)}, "d1")
+        runs = os.path.join(self.directory, "runs")
         result, _ = self.run_script([[large[:2], large[2:4], large[4:]]],
-                                    "RELAY", "push", "ref=refs/heads/main")
+                                    "RELAY", "push", "ref=refs/heads/main", "--",
+                                    "sh", "-c", '[ -e "$0" ] || { touch "$0"; exit 1; }', runs)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "d1\n")
 
@@ -319,6 +323,24 @@ class WebhookRelayWaitTest(unittest.TestCase):
         self.assertEqual(result.stdout, "d4\n")
         self.assertEqual(self.count(runs), 3)
 
+    def test_gives_the_check_each_matching_payload(self):
+        # Each run appends its input and a line feed to a file. The first
+        # run, straight after connecting, has no input.
+        runs = os.path.join(self.directory, "runs")
+        form = b"payload=%7B%22ref%22%3A+%22refs%2Fheads%2Fmain%22%2C+%22n%22%3A+2%7D"
+        result, _ = self.run_script([[
+            frame("push", b'{"ref": "refs/heads/main", "size": 1.50}', "d1"),
+            frame("push", b'{"ref": "refs/heads/other"}', "d2"),
+            frame("push", form, "d3", content_type="application/x-www-form-urlencoded"),
+            unwanted(),
+        ]], "RELAY", "push", "ref=refs/heads/main", "--", "sh", "-c",
+            'cat >> "$0"; echo >> "$0"; [ "$(wc -l < "$0")" -ge 3 ]', runs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "d3\n")
+        with open(runs) as inputs:
+            self.assertEqual(inputs.read(), '\n{"ref": "refs/heads/main", "size": 1.50}\n'
+                                            '{"ref": "refs/heads/main", "n": 2}\n')
+
     def test_sends_the_check_output_to_standard_error(self):
         # The check reads nothing of the script's own standard input.
         result, _ = self.run_script([[unwanted()]], "RELAY", "push", "--",
@@ -349,6 +371,30 @@ class WebhookRelayWaitTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("the check exited with status 4", result.stderr)
         self.assertEqual(self.count(runs), 2)
+
+    def test_runs_the_check_again_when_it_cannot_tell(self):
+        # Each run records its input and exits with the next of the given
+        # statuses. A check that could not tell is run again on the same
+        # input, on the same connection.
+        runs = os.path.join(self.directory, "runs")
+        check = ["sh", "-c", 'cat >> "$0"; echo >> "$0"; '
+                 'exit "$(echo $1 | cut -d" " -f"$(wc -l < "$0" | tr -d " ")")"',
+                 runs, "75 1 75 75 0"]
+        result, connections = self.run_script([[
+            frame("push", {"ref": "refs/heads/other"}, "d1"),
+            frame("push", b'{"ref": "refs/heads/main"}', "d2"),
+            unwanted(),
+        ]], "RELAY", "push", "ref=refs/heads/main", "--", *check)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "d2\n")
+        self.assertEqual(connections, 1)
+        self.assertEqual(result.stderr.splitlines(), [
+            "webhook-relay-wait: the check could not tell (status 75); running it again in 3s",
+            "webhook-relay-wait: the check could not tell (status 75); running it again in 3s",
+            "webhook-relay-wait: the check could not tell (status 75); running it again in 6s",
+        ])
+        with open(runs) as inputs:
+            self.assertEqual(inputs.read(), '\n\n' + '{"ref": "refs/heads/main"}\n' * 3)
 
     def test_connects_again_and_backs_off_until_a_delivery_arrives(self):
         # Each connection that ends without a delivery doubles the delay; a

@@ -53,8 +53,8 @@ as `pull_request..merged`, makes the script exit with a status of 1.
 VALUE is compared exactly with what is at PATH: white space and case
 count. A string matches its own text. A number matches its text as
 written in the payload, so `number=12` matches the payload above, and
-`true`, `false` and `null` match those words, so `pull_request.merged=true`
-matches it too. A string that holds the same text matches as well. An
+`true`, `false` and `null` match those words, so
+`pull_request.merged=true` matches it too. A string that holds the same text matches as well. An
 object or an array never matches. Neither does a path that leads
 nowhere.
 
@@ -83,12 +83,20 @@ matching delivery. Deliveries that the relay sends while the check runs
 wait in the connection until the script reads them. The relay starts
 sending them only once it accepts the connection, though, as [the relay
 protocol](#the-relay-protocol) explains, and that can be a moment after
-the check has started. A change that happens in that moment is seen by
-the check only if the check asks after the change. The check's exit
-status says what to do:
+the check has started. The check's exit status says what to do:
 
 - 0 means the condition is met. The script exits with status 0.
 - 1 means the condition is not met yet. The script keeps waiting.
+- 75, which `sysexits.h` names `EX_TEMPFAIL`, means the check could not
+  tell this time, for example because the network failed. The script
+  runs it again with the same input, after three seconds at first and
+  doubling each time up to a minute, saying so on its standard error.
+  Deliveries that arrive meanwhile wait in the connection. If the relay
+  drops the connection meanwhile, the script connects again once the
+  check can tell, and the check runs again after connecting, as always.
+  A check should exit with 75 only when the failure will pass. A check
+  that exits with 75 for a failure that lasts, such as a misspelt
+  repository name, keeps the script waiting forever.
 - Any other status means the check failed. The script writes the status
   to its standard error and exits with status 1, rather than waiting for
   something the check cannot see. So does a check that a signal ends or
@@ -98,33 +106,70 @@ When the check is met straight after the script connects, the script
 prints nothing. That means the condition was already true when the
 script started, or, if the script had to connect again, that it became
 true while the script was not connected. When the check is met after a
-delivery, the script prints that delivery's ID. The check reads from
-`/dev/null`, and both its standard output and its standard error go to
-the script's standard error, so the script's standard output holds only
-the ID.
+delivery, the script prints that delivery's ID. Both the check's
+standard output and its standard error go to the script's standard
+error, so the script's standard output holds only the ID.
+
+After a delivery, the check reads the delivery's payload on its standard
+input: the JSON text exactly as GitHub sent it, taken from the `payload`
+field for a webhook that sends forms. After connecting, its standard
+input is empty. A check should decide from the payload whenever it has
+one, because GitHub's API can still show the old state for a while after
+GitHub has sent the webhook. A check that asked the API instead could
+answer "not yet", and the wait would go on until the next matching
+delivery, however long that takes.
+
+After connecting, the API is all a check has. A change made shortly
+before the relay started sending deliveries to the script can therefore
+be missed: the script never receives its delivery, and the API may not
+show it yet. The relay keeps no history, so the script cannot close that
+gap itself.
 
 A check that asks GitHub costs a request each time it runs. Filter for
 the deliveries that can change the answer, so the check runs only then.
-The examples below each make one or two requests per run. None run on a
-timer.
+The checks below make at most two requests per run, and none run on a
+timer. They use `jq` to read the payload.
 
 ### Wait until a deployment includes a commit
 
 Say that a workflow, `.github/workflows/deploy.yml`, deploys a commit,
 and that each run's title is `Deploy` followed by the commit's full
 SHA. This check, `deployed.sh`, is met once the newest successful run
-deployed COMMIT or a later commit built on it:
+deployed COMMIT or a later commit built on it. After a delivery, it
+reads the deployed commit from the run in the payload, and a run with
+any other title is not yet an answer. After connecting, it asks for the
+newest successful run with such a title. When GitHub refuses a request
+with a 4xx status other than for a rate limit, or `gh` cannot run, it
+fails; when a request fails any other way, such as for want of a network
+or because of a rate limit, it exits with 75:
 
 ```sh
 #!/bin/sh
 # Usage: deployed.sh OWNER/REPO WORKFLOW COMMIT
 repository=$1 workflow=$2 wanted=$3
-deployed=$(gh api "repos/$repository/actions/workflows/$workflow/runs?status=success&per_page=30" \
-  --jq '[.workflow_runs[].display_title
-         | capture("^Deploy (?<sha>[0-9a-f]{40})$")
-         | .sha][0] // empty') || exit 2
-[ -n "$deployed" ] || exit 2
-case $(gh api "repos/$repository/compare/$wanted...$deployed" --jq .status) in
+errors=$(mktemp) || exit 2
+trap 'rm -f "$errors"' EXIT
+api() {
+  gh api "$@" 2>"$errors" && return
+  failed=$?
+  cat "$errors" >&2
+  [ "$failed" -eq 1 ] || exit 2
+  grep -q -i -e 'rate limit' -e '(HTTP 429)' "$errors" && exit 75
+  grep -q '(HTTP 4[0-9][0-9])' "$errors" && exit 2
+  exit 75
+}
+title='capture("^Deploy (?<sha>[0-9a-f]{40})$").sha'
+payload=$(cat)
+if [ -n "$payload" ]; then
+  deployed=$(printf '%s' "$payload" | jq -r ".workflow_run.display_title | $title") || exit 2
+  [ -n "$deployed" ] || exit 1
+else
+  deployed=$(api "repos/$repository/actions/workflows/$workflow/runs?status=success&per_page=30" \
+    --jq "[.workflow_runs[].display_title | $title][0] // empty") || exit
+  [ -n "$deployed" ] || exit 2
+fi
+status=$(api "repos/$repository/compare/$wanted...$deployed" --jq .status) || exit
+case $status in
   ahead|identical) exit 0 ;;
   behind|diverged) exit 1 ;;
   *) exit 2 ;;
@@ -144,42 +189,46 @@ webhook-relay-wait.py relay.example:8081 workflow_run action=completed \
     -- ./deployed.sh OWNER/REPO deploy.yml COMMIT
 ```
 
+The branch and pull request checks below end the wait whenever they
+fail, even when the network has only gone for a moment. A check that
+should ride that out can tell its failures apart as `deployed.sh` does.
+
 ### Wait until a branch contains a commit
 
-Only a push to the branch can change the answer. The check asks the
-compare API whether BRANCH contains COMMIT:
+Only a push to the branch can change the answer. This check runs in a
+clone of the repository, and COMMIT is a full SHA. After a delivery, it
+fetches the commit that the push made the branch's tip, named by the
+payload's `after` field; after connecting, it fetches the branch. It
+fetches COMMIT too, so the clone need not have it already. Then `git
+merge-base --is-ancestor` says whether the tip contains COMMIT. It exits
+with 0, 1, or another status for an error, just as a check does:
 
 ```
 webhook-relay-wait.py relay.example:8081 push repository.full_name=OWNER/REPO \
     ref=refs/heads/BRANCH \
-    -- sh -c 'case $(gh api "repos/$0/compare/$1...$2" --jq .status) in
-                ahead|identical) exit 0 ;;
-                behind|diverged) exit 1 ;;
-                *) exit 2 ;;
-              esac' OWNER/REPO COMMIT BRANCH
-```
-
-In a clone that already has COMMIT, this check answers the same
-question without GitHub's API, since `git merge-base --is-ancestor`
-exits with 0, 1, or another status for an error, just as a check does:
-
-```
--- sh -c 'git fetch --quiet origin "$1" || exit 2
-          git merge-base --is-ancestor "$0" FETCH_HEAD' COMMIT BRANCH
+    -- sh -c 'tip=$(jq -r .after) || exit 2
+              git fetch --quiet origin "${tip:-$1}" "$0" || exit 2
+              git merge-base --is-ancestor "$0" FETCH_HEAD' COMMIT BRANCH
 ```
 
 ### Wait until a pull request is merged
 
-Only closing the pull request can merge it. The check reads the pull
-request's `merged` field, and fails if the pull request was closed
-without being merged, since it will then not be merged unless someone
-reopens it:
+Only closing the pull request can merge it. After a delivery, which the
+filter makes a closing, the check reads the payload's `merged` field.
+After connecting, it asks for the pull request. It fails if the pull
+request was closed without being merged, since it will then not be
+merged unless someone reopens it:
 
 ```
 webhook-relay-wait.py relay.example:8081 pull_request action=closed \
     repository.full_name=OWNER/REPO number=N \
-    -- sh -c 'answer=$(gh api "repos/$0/pulls/$1" \
-                --jq "if .merged then 0 elif .closed_at then 2 else 1 end") || exit 2
+    -- sh -c 'payload=$(cat)
+              if [ -n "$payload" ]; then
+                answer=$(printf "%s" "$payload" | jq "if .pull_request.merged then 0 else 2 end")
+              else
+                answer=$(gh api "repos/$0/pulls/$1" \
+                  --jq "if .merged then 0 elif .closed_at then 2 else 1 end")
+              fi || exit 2
               exit "$answer"' OWNER/REPO N
 ```
 
@@ -207,8 +256,9 @@ it can be.
 The relay keeps nothing for a client that is not connected, so
 deliveries that arrive between connections are lost. A check runs again
 after each new connection, so a condition that became true in between is
-still noticed. A wait without a check misses a matching delivery that
-arrives in between.
+still noticed, unless GitHub's API does not show it yet when the check
+runs. A wait without a check misses a matching delivery that arrives in
+between.
 
 The relay sends nothing between deliveries, so the script turns on TCP
 keepalive. A connection that dies without closing, for example while
@@ -281,4 +331,4 @@ The tests run the script against a local fake relay that answers each
 connection with a scripted stream of frames. They need `lsof`, which
 checks run by two of the tests use to see which connections the script
 holds. A few tests wait for the script's delays between connections, so
-the tests take about 25 seconds.
+the tests take about 35 seconds.
