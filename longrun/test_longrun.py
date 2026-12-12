@@ -88,6 +88,15 @@ class Runs(unittest.TestCase):
         self.addCleanup(self.owner.wait)
         self.addCleanup(self.owner.kill)
 
+    def session(self):
+        """Has runs go where they go without $LONGRUN_DIR, as runs of a
+        Claude Code session of this test's own, and returns its ID."""
+        session = os.path.basename(self.base)
+        del self.env["LONGRUN_DIR"]
+        self.env["CLAUDE_CODE_SESSION_ID"] = session
+        self.addCleanup(shutil.rmtree, longrun.base_dir(session), True)
+        return session
+
     def end_orphans(self):
         """Ends the commands of runs whose supervisor died, so that a
         failing test leaves nothing running."""
@@ -965,14 +974,7 @@ class Runs(unittest.TestCase):
         self.assertNotEqual(int(out.stdout), os.getpid())
 
     def test_subagent_stop_ends_only_that_agents_detached_runs(self):
-        project = tempfile.mkdtemp(prefix="longrun-test-",
-                                   dir=f"/private/tmp/claude-{os.getuid()}")
-        self.addCleanup(shutil.rmtree, project, True)
-        session = os.path.basename(project)
-        scratchpad = os.path.join(project, session, "scratchpad")
-        os.makedirs(scratchpad)
-        self.env.pop("LONGRUN_DIR")
-        self.env["CLAUDE_CODE_SESSION_ID"] = session
+        session = self.session()
         runs = {}
         for agent, args in [("mine", ["--quiet", "0.04"]),
                             ("other", ["--quiet", "0.04"]), ("waited", [])]:
@@ -982,9 +984,7 @@ class Runs(unittest.TestCase):
             self.assertEqual(self.finish(runs[agent][0])[1], longrun.STALLED)
         for agent in ("mine", "waited"):
             longrun.hook({"hook_event_name": "SubagentStop",
-                          "agent_id": agent, "scratchpad_dir": scratchpad,
-                          "session_id": session})
-        self.assertTrue(runs["mine"][1].startswith(scratchpad + "/longrun/"))
+                          "agent_id": agent, "session_id": session})
         result = self.longrun("wait", runs["mine"][1])
         self.assertIn("the subagent that started it finished", result.stdout)
         for agent in ("other", "waited"):
@@ -1015,8 +1015,7 @@ class Runs(unittest.TestCase):
         os.killpg(child, signal.SIGKILL)
 
     def test_stop_hook_sends_the_agent_back_to_forgotten_runs(self):
-        scratchpad = tempfile.mkdtemp(dir=self.base)
-        self.env["LONGRUN_DIR"] = os.path.join(scratchpad, "longrun")
+        session = self.session()
         proc, forgotten = self.start("--quiet", "0.04", "sleep 300")
         self.assertEqual(self.finish(proc)[1], longrun.STALLED)
         # The wait on this run has to outlast the checks below.
@@ -1027,8 +1026,7 @@ class Runs(unittest.TestCase):
 
         def stop(**event):
             return longrun.hook(dict({"hook_event_name": "Stop",
-                                      "scratchpad_dir": scratchpad,
-                                      "session_id": "test-session"}, **event))
+                                      "session_id": session}, **event))
         self.assertIsNone(stop(session_id="another-session"))
         reply = stop()
         self.assertEqual(reply["decision"], "block")
@@ -1041,8 +1039,7 @@ class Runs(unittest.TestCase):
         self.finish(waited)
 
     def test_stop_hook_sees_a_stall_as_soon_as_the_call_returns(self):
-        scratchpad = tempfile.mkdtemp(dir=self.base)
-        self.env["LONGRUN_DIR"] = os.path.join(scratchpad, "longrun")
+        session = self.session()
         gate = self.fifo("gate")
         proc, rundir = self.start("--quiet", "0.04",
                                   f"read x < {gate}; echo middle; sleep 300")
@@ -1057,8 +1054,7 @@ class Runs(unittest.TestCase):
                                  longrun.STALLED)
             self.assertIn("1| middle", report.getvalue())
             reply = longrun.hook({"hook_event_name": "Stop",
-                                  "scratchpad_dir": scratchpad,
-                                  "session_id": "test-session"})
+                                  "session_id": session})
             self.assertIsNotNone(reply)
             self.assertIn(os.path.basename(rundir), reply["reason"])
         self.longrun("stop", rundir)
@@ -1240,13 +1236,11 @@ class Runs(unittest.TestCase):
         self.finish(proc)
 
     def test_stop_hook_sends_the_agent_back_to_a_run_on_battery(self):
-        scratchpad = tempfile.mkdtemp(dir=self.base)
-        self.env["LONGRUN_DIR"] = os.path.join(scratchpad, "longrun")
+        session = self.session()
         proc, rundir = self.start("sleep 300")
         self.switch("battery")
         self.assertEqual(self.finish(proc)[1], longrun.STALLED)
-        stop = {"hook_event_name": "Stop", "scratchpad_dir": scratchpad,
-                "session_id": "test-session"}
+        stop = {"hook_event_name": "Stop", "session_id": session}
         reply = longrun.hook(stop)
         self.assertEqual(reply["decision"], "block")
         self.assertIn(os.path.basename(rundir), reply["reason"])
@@ -1255,37 +1249,56 @@ class Runs(unittest.TestCase):
         self.longrun("stop", rundir)
         self.assertIsNone(longrun.hook(stop))
 
-    def test_stop_hook_finds_runs_in_the_sessions_other_scratchpads(self):
-        # The session has a scratchpad in two project directories. longrun
-        # starts the run in one, and the hook is given the other.
-        older = tempfile.mkdtemp(prefix="longrun-test-a-",
-                                 dir=f"/private/tmp/claude-{os.getuid()}")
-        newer = older.replace("longrun-test-a-", "longrun-test-b-")
-        session = os.path.basename(older)
-        for project in (older, newer):
-            self.addCleanup(shutil.rmtree, project, True)
-            os.makedirs(os.path.join(project, session, "scratchpad"))
-        self.env.pop("LONGRUN_DIR")
-        self.env["CLAUDE_CODE_SESSION_ID"] = session
+    def test_hooks_find_the_sessions_runs_whatever_its_scratchpad(self):
+        session = self.session()
         proc, rundir = self.start("sleep 300")
-        self.assertTrue(rundir.startswith(
-            os.path.join(older, session, "scratchpad", "longrun") + "/"))
-        # The run is found once however the scratchpad is spelled.
-        for scratchpad in (os.path.join(newer, session, "scratchpad"),
-                           os.path.join(older.replace("/private", "", 1),
-                                        session, "scratchpad")):
-            self.assertEqual([rundir], [found for found, _, _ in
-                                        longrun.session_runs({
-                                            "session_id": session,
-                                            "scratchpad_dir": scratchpad})])
-        self.switch("battery")
-        self.assertEqual(self.finish(proc)[1], longrun.STALLED)
-        stop = {"hook_event_name": "Stop", "session_id": session,
-                "scratchpad_dir": os.path.join(newer, session, "scratchpad")}
-        self.assertIn(os.path.basename(rundir), longrun.hook(stop)["reason"])
-        self.assertIsNone(longrun.hook(dict(stop, session_id="another")))
-        self.longrun("stop", rundir)
-        self.assertIsNone(longrun.hook(stop))
+        other = session + "-other"
+        self.env["CLAUDE_CODE_SESSION_ID"] = other
+        self.addCleanup(shutil.rmtree, longrun.base_dir(other), True)
+        other_proc, other_rundir = self.start("sleep 300")
+
+        def found(**event):
+            return [found for found, _, _ in longrun.session_runs(event)]
+        projects = f"/private/tmp/claude-{os.getuid()}"
+        for event in [{}, {"scratchpad_dir": f"{projects}/s/0123/scratchpad"},
+                      {"scratchpad_dir": f"{projects}/-p/{session}/scratchpad"}]:
+            self.assertEqual(found(session_id=session, **event), [rundir])
+            self.assertEqual(found(session_id=other, **event), [other_rundir])
+            self.assertEqual(found(session_id="neither", **event), [])
+        # A run is also found by name, but only in its own session.
+        name = os.path.basename(rundir)
+        self.assertIn("no run at", self.longrun("stop", name).stderr)
+        self.assertEqual(found(session_id=session), [rundir])
+        self.env["CLAUDE_CODE_SESSION_ID"] = session
+        self.longrun("stop", name)
+        self.assertEqual(found(session_id=session), [])
+        self.longrun("stop", other_rundir)
+        self.finish(proc)
+        self.finish(other_proc)
+
+    def test_hooks_tell_apart_sessions_that_share_a_directory(self):
+        runs = {}
+        for session in ("one", "two"):
+            self.env["CLAUDE_CODE_SESSION_ID"] = session
+            runs[session] = self.start("sleep 300")
+        with unittest.mock.patch.dict(os.environ, LONGRUN_DIR=self.base):
+            for session, (_, rundir) in runs.items():
+                self.assertEqual([rundir], [
+                    found for found, _, _ in
+                    longrun.session_runs({"session_id": session})])
+        for proc, rundir in runs.values():
+            self.longrun("stop", rundir)
+            self.finish(proc)
+
+    def test_run_outside_any_session(self):
+        self.session()
+        del self.env["CLAUDE_CODE_SESSION_ID"]
+        proc, rundir = self.start("sleep 300")
+        self.addCleanup(shutil.rmtree, rundir, True)
+        self.assertEqual(os.path.dirname(rundir), longrun.base_dir(None))
+        self.assertIn(os.path.basename(rundir), self.longrun("list").stdout)
+        self.longrun("stop", os.path.basename(rundir))
+        self.finish(proc)
 
     def test_run_directory_of_another_user_is_refused(self):
         self.env["LONGRUN_DIR"] = "/usr"
@@ -1406,7 +1419,7 @@ class Hooks(unittest.TestCase):
             reply["hookSpecificOutput"]["updatedInput"]["command"],
             "longrun wait r1")
 
-    def test_subagent_stop_without_a_scratchpad(self):
+    def test_subagent_stop_without_a_session(self):
         base = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, base)
         old = os.environ.get("LONGRUN_DIR")

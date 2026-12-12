@@ -48,7 +48,7 @@ status, or 128 plus the signal number if a signal ended it. For example:
 
 ```
 longrun: exit 1 after 4m12s: deno task test
-log: /…/scratchpad/longrun/1026-102900-test-z8ubjjle/log (71601 lines)
+log: /…/1026-102900-test-z8ubjjle/log (71601 lines)
 longest silence: 2m40s after its output in line 5 (from 1m02s to 3m42s after the start)
 frozen for 1h12m while the computer was on battery
  6|  ERRORS
@@ -162,7 +162,7 @@ pid 51206, 0% CPU: …/.venv/bin/python -u -c import sys;exec(eval(sys.stdin.rea
       File ".../lib/python3.12/selectors.py", line 416 in select
       File ".../lib/python3.12/subprocess.py", line 2115 in _communicate
       File "tests/test_cleanup.py", line 88 in test_interrupted_run_removes_its_files
-run: /…/scratchpad/longrun/0412-093015-pytest-k3v8a2qd (samples in stall-1/; the log has 1204 lines, ending:)
+run: /…/0412-093015-pytest-k3v8a2qd (samples in stall-1/; the log has 1204 lines, ending:)
 15m09s 1195| tests/test_cleanup.py::test_partial_files PASSED
 …
 15m10s 1204| tests/test_cleanup.py::test_interrupted_run_removes_its_files
@@ -284,7 +284,7 @@ it apart from a stall and from a command that itself exits with 75:
 
 ```
 longrun: ON BATTERY, the computer switched to battery power 1h02m into the run. The command is still running (6 processes, 230% CPU between them).
-run: /…/scratchpad/longrun/0412-093015-pytest-k3v8a2qd (the log has 1204 lines, ending:)
+run: /…/0412-093015-pytest-k3v8a2qd (the log has 1204 lines, ending:)
 1200| tests/test_cleanup.py::test_partial_files PASSED
 …
 1204| tests/test_cleanup.py::test_interrupted_run_removes_its_files
@@ -369,7 +369,8 @@ switch to battery returns only after the supervisor has either recorded
 that the call no longer waits or exited, so the hooks never count a
 call that has returned as one that is still waiting for a live run.
 
-`longrun list` shows each run and whether it is still running.
+`longrun list` shows each run in the directory described in "Where runs
+live" below, and whether it is still running.
 
 When the command exits by itself, processes it left running in its
 process group get SIGTERM, and SIGKILL 10 seconds later. The result
@@ -609,11 +610,11 @@ go away: a test or build that leaves processes running has a bug to fix.
 Give longrun the bare command, and run each longrun call, `run` and
 `wait` alike, bare too. Do not pipe either through `tail` or `grep`, do
 not redirect their output, and do not wrap a longrun call in `$(...)`.
-longrun keeps the command's whole output in a log in your scratchpad,
-and a command whose output goes to `tail` prints nothing until it ends,
-so it looks stalled. longrun's exit status is the result: the command's
-own status, or 75 for a stall or a switch to battery. A pipeline
-reports `tail`'s status instead.
+longrun keeps the command's whole output in a log, and a command whose
+output goes to `tail` prints nothing until it ends, so it looks stalled.
+longrun's exit status is the result: the command's own status, or 75 for
+a stall or a switch to battery. A pipeline reports `tail`'s status
+instead.
 
 In a main session, use `run_in_background: true` on a `longrun run` call
 only when you have other work to do while the command runs. If you would
@@ -632,15 +633,15 @@ so it is not the kind of waiting that the text tells agents not to do.
 
 ## Where runs live
 
-Each run gets a directory in `$LONGRUN_DIR`. When that is not set, it
-is `longrun/` in the Claude Code session's scratchpad (found through
-`CLAUDE_CODE_SESSION_ID`, or given to the hook), and otherwise
-`longrun-UID/` in the temporary directory. A session that the desktop
-app resumes can have scratchpads in more than one project directory;
-longrun starts runs in the first in sorted order, and the hooks look
-for the session's runs in all of them. longrun refuses to use a
-directory that belongs to another user. `wait` and `stop` take either the directory or its name
-within that directory. A run directory holds:
+Each run gets a directory in `$LONGRUN_DIR`. When that is not set, a run
+that a Claude Code session started gets one in `longrun-SESSION/` in the
+temporary directory, where SESSION is the session's ID, and any other run
+gets one in `longrun-UID/`, where UID is the user's ID. longrun takes the
+session's ID from `CLAUDE_CODE_SESSION_ID`, and the hooks take it from
+the hook event, so the hooks look where the session's runs are. longrun
+refuses to use a directory that belongs to another user. `wait` and
+`stop` take either the run's directory or its name within that
+directory. A run directory holds:
 
 - `spec.json`: the command, its directory, the owner, the stall
   threshold;

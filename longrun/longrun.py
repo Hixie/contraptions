@@ -57,38 +57,25 @@ HANG = (r"(^|(?<=\.\.\.))'.*' has been running for over \((\d+m)?\d+s\)$"
         r"|^  <no Python frame>$|^(  )?\.\.\.$")
 LINE = 4096  # Bytes at the start of a line that are searched for a warning.
 FREEZE = "freeze-on-battery"  # Present in a run that is frozen on battery.
+# The Claude Code session that runs this, if any.
+SESSION = os.environ.get("CLAUDE_CODE_SESSION_ID")
 
 
 # Files and directories ------------------------------------------------------
 
-def base_dir(scratchpad: str | None = None, create: bool = True) -> str:
-    """The directory that holds runs: $LONGRUN_DIR, else the Claude Code
-    session's scratchpad, else the temporary directory."""
-    path = os.environ.get("LONGRUN_DIR")
-    if not path and scratchpad:
-        path = os.path.join(scratchpad, "longrun")
-    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    if not path and session and (found := scratchpads(session)):
-        path = os.path.join(found[0], "longrun")
-    path = path or os.path.join(tempfile.gettempdir(),
-                                f"longrun-{os.getuid()}")
-    if create:
-        os.makedirs(path, mode=0o700, exist_ok=True)
+def base_dir(session: str | None) -> str:
+    """The directory that holds the runs of the Claude Code session with
+    the given ID, or those started outside any session if it is None:
+    $LONGRUN_DIR, else a directory in the temporary directory."""
+    path = os.environ.get("LONGRUN_DIR") or os.path.join(
+        tempfile.gettempdir(), f"longrun-{session or os.getuid()}")
     if os.path.exists(path) and os.stat(path).st_uid != os.getuid():
         sys.exit(f"longrun: {path} belongs to another user")
     return path
 
 
-def scratchpads(session: str) -> list[str]:
-    """The scratchpads of the Claude Code session SESSION. The desktop app
-    can give a session that it resumes a scratchpad in another project
-    directory, and the session's earlier scratchpads remain."""
-    return sorted(glob.glob(f"/private/tmp/claude-{os.getuid()}/*/"
-                            f"{glob.escape(session)}/scratchpad"))
-
-
 def resolve(run: str) -> str:
-    path = run if os.sep in run else os.path.join(base_dir(), run)
+    path = run if os.sep in run else os.path.join(base_dir(SESSION), run)
     if not os.path.isfile(os.path.join(path, "spec.json")):
         sys.exit(f"longrun: no run at {path}")
     return os.path.abspath(path)
@@ -1414,15 +1401,16 @@ def start(argv: list[str], quiet: float, owner: int | None,
         argv = ["/bin/sh", "-c", argv[0]]
     word = re.sub(r"[^A-Za-z0-9]+", "-",
                   " ".join(os.path.basename(a) for a in argv[-1].split()[:2]))
-    rundir = tempfile.mkdtemp(dir=base_dir(), prefix=time.strftime(
+    base = base_dir(SESSION)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    rundir = tempfile.mkdtemp(dir=base, prefix=time.strftime(
         "%m%d-%H%M%S-") + word.strip("-")[:24] + "-")
     save(rundir, "spec.json", {"argv": argv, "display": display,
                                "cwd": os.getcwd(),
                                "owner": owner or find_owner(),
                                "quiet": quiet * 60, "keep": keep,
                                "agent": os.environ.get("LONGRUN_AGENT"),
-                               "session": os.environ.get(
-                                   "CLAUDE_CODE_SESSION_ID")})
+                               "session": SESSION})
     with open(os.path.join(rundir, "README.md"), "w") as f:
         f.write(RUN_README.format(readme=os.path.join(HERE, "README.md")))
     if freeze:
@@ -1461,17 +1449,10 @@ def runs(base: str) -> list[tuple[str, dict, dict, bool]]:
 
 def session_runs(event: dict) -> list[tuple[str, dict, dict]]:
     """Each run going of the Claude Code session that sent the hook event
-    EVENT: its directory, spec and state. The runs are looked for in the
-    directory given by base_dir() and in each of the session's
-    scratchpads."""
+    EVENT: its directory, spec and state."""
     session = event.get("session_id")
-    bases = {os.path.realpath(base_dir(event.get("scratchpad_dir"),
-                                       create=False))}
-    if session:
-        bases.update(os.path.join(os.path.realpath(scratchpad), "longrun")
-                     for scratchpad in scratchpads(session))
-    return [(rundir, spec, state) for base in sorted(bases)
-            for rundir, spec, state, live in runs(base)
+    return [(rundir, spec, state)
+            for rundir, spec, state, live in runs(base_dir(session))
             if live and spec.get("session") == session]
 
 
@@ -1633,7 +1614,7 @@ def main() -> int:
             raise
         return 0
     if args.action == "list":
-        show(base_dir())
+        show(base_dir(SESSION))
         return 0
     if args.action == "hook":
         reply = hook(json.load(sys.stdin))
