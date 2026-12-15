@@ -249,6 +249,14 @@ def title_call(name, args, owner):
     return [(obj.get('threadId') or owner, obj['title']) for obj in objects if isinstance(obj.get('title'), str)]
 
 
+def sqlite_rows(db, table, wanted):
+    cols = {r[1] for r in db.execute(f'PRAGMA table_info({table})')}
+    selected = [k for k in wanted if k in cols]
+    if not selected:
+        return []
+    return [dict(row) for row in db.execute('SELECT ' + ','.join(selected) + f' FROM {table}')]
+
+
 def scan_codex(root, asof):
     metadata = {}
     paths = set((root / 'sessions').rglob('*.jsonl')) | set((root / 'archived_sessions').rglob('*.jsonl'))
@@ -257,12 +265,7 @@ def scan_codex(root, asof):
         db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
         db.row_factory = sqlite3.Row
         try:
-            cols = {r[1] for r in db.execute('PRAGMA table_info(threads)')}
-            if not cols:
-                continue
-            wanted = ['id', 'rollout_path', 'created_at', 'thread_source', 'source', 'name', 'model']
-            for row in db.execute('SELECT ' + ','.join(k for k in wanted if k in cols) + ' FROM threads'):
-                m = dict(row)
+            for m in sqlite_rows(db, 'threads', ['id', 'rollout_path', 'created_at', 'thread_source', 'source', 'name', 'model']):
                 metadata[m['id']] = m
                 if m.get('rollout_path') and Path(m['rollout_path']).is_file():
                     paths.add(Path(m['rollout_path']))
@@ -403,6 +406,11 @@ def price(service, record, catalog):
     if rates is None:
         return None
     usage = record['usage']
+    if service == 'antigravity':
+        counts = [usage.get(k, 0) or 0 for k in ('input_tokens', 'cache_read_tokens', 'output_tokens')]
+        if any(v < 0 for v in counts):
+            raise ValueError(f"{record['response_id']}: negative Antigravity token count")
+        return sum(v * rates[p] for v, p in zip(counts, ('input', 'cached', 'output'))) / 1e6
     i, cached, write, out = [usage.get(k, 0) or 0 for k in ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')]
     if i < cached + write:
         raise ValueError(f"{record['response_id']}: cached input exceeds total input")
@@ -447,7 +455,8 @@ def aggregate(service, records, names, window, catalog, diagnostics, breakdown=N
         s['percent_of_total'] = percent(s['window'], total)
         s['subagent_percent_of_session'] = percent(s['subagent_window'], s['window'])
         s['segment_percent_of_session'] = {state: percent(value, s['window']) for state, value in s['segments'].items()}
-    report = {'service': service, 'window': window, 'rates_checked': catalog['checked'],
+    report = {'service': service, 'window': window,
+            'rates_checked': catalog['services'][service].get('checked', catalog['checked']),
             'price_source': catalog['services'][service]['source'],
             'convention_source': CONVENTION_SOURCE, 'sessions': ordered,
             'summary': {'session_count': len(ordered), 'window_total': total,
@@ -522,7 +531,7 @@ def save_report(output, report, records, zone):
     states = list(report['summary']['segments'])
     fields = ['title', 'id', 'title_rule', 'window', 'percent_of_total', 'subagent_window',
               'subagent_percent_of_session', 'requests', 'unpriced_requests',
-              'unpriced_input_tokens', 'unpriced_output_tokens'] + states + [s + '_percent_of_session' for s in states]
+              'unpriced_input_tokens', 'unpriced_cache_read_tokens', 'unpriced_output_tokens'] + states + [s + '_percent_of_session' for s in states]
     with (directory / 'sessions.csv').open('w', newline='') as fp:
         writer = csv.DictWriter(fp, fieldnames=fields)
         writer.writeheader()
@@ -530,7 +539,11 @@ def save_report(output, report, records, zone):
             row = {k: s[k] for k in fields if k in s}
             row.update({k: s['segments'].get(k, 0) for k in states})
             row.update({k + '_percent_of_session': percent(s['segments'].get(k, 0), s['window']) for k in states})
-            row.update(unpriced_input_tokens=s['unpriced_tokens'].get('input_tokens', 0), unpriced_output_tokens=s['unpriced_tokens'].get('output_tokens', 0))
+            tokens = s['unpriced_tokens']
+            cache_reads = sum(tokens.get(k, 0) for k in ('cache_read_tokens', 'cache_read_input_tokens', 'cached_input_tokens'))
+            row.update(unpriced_input_tokens=tokens.get('input_tokens', 0),
+                       unpriced_cache_read_tokens=cache_reads,
+                       unpriced_output_tokens=tokens.get('output_tokens', 0))
             row['title'] = spreadsheet_text(row['title'])
             writer.writerow(row)
     breakdown = report['summary'].get('breakdown')

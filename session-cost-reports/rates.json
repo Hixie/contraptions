@@ -172,6 +172,108 @@
           "alias": "gpt-5.6-luna"
         }
       }
+    },
+    "antigravity": {
+      "checked": "2026-12-14",
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "models": {
+        "gemini-4-carbon": {
+          "input": 4,
+          "cached": 0.2,
+          "output": 20
+        },
+        "gemini-4-neon": {
+          "input": 3,
+          "cached": 0.15,
+          "output": 15
+        },
+        "gemini-4-hydrogen": {
+          "input": 1.5,
+          "cached": 0.075,
+          "output": 7.5
+        },
+        "gemini-4-carbon-low": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-medium": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-high": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-xhigh": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-tiered": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-tiered-low": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-tiered-medium": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-tiered-high": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-carbon-tiered-xhigh": {
+          "alias": "gemini-4-carbon"
+        },
+        "gemini-4-neon-low": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-medium": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-high": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-xhigh": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-tiered": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-tiered-low": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-tiered-medium": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-tiered-high": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-neon-tiered-xhigh": {
+          "alias": "gemini-4-neon"
+        },
+        "gemini-4-hydrogen-low": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-medium": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-high": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-xhigh": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-tiered": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-tiered-low": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-tiered-medium": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-tiered-high": {
+          "alias": "gemini-4-hydrogen"
+        },
+        "gemini-4-hydrogen-tiered-xhigh": {
+          "alias": "gemini-4-hydrogen"
+        }
+      }
     }
   }
 }

@@ -1,10 +1,13 @@
 # Session cost reports
 
-Generate Claude and Codex cost reports for the current effective quota window,
-the last completed window, or both, using local reset history. The default is
-the last completed window. With one account, an effective window is the
-account's weekly window. With more than one account, reset boundaries from all
-detected account windows divide time into non-overlapping effective windows.
+Generate Claude, Codex, and Antigravity cost reports for quota windows. The
+default command reports the last completed effective quota window for Claude
+and Codex (`--service both`), using local reset history. With one account, an
+effective window is the account's weekly window. With more than one account,
+reset boundaries from all detected account windows divide time into
+non-overlapping effective windows. Antigravity has no local reset history on
+disk and is included with `--service antigravity` or `--service all` alongside
+explicit `--antigravity-window` bounds.
 
 Run from the `session-cost-reports` directory:
 
@@ -62,11 +65,15 @@ python3 session_cost_reports.py --window current
 # Report the last completed quota window (also the default).
 python3 session_cost_reports.py --window last
 
-# Generate separate reports for both windows and both services.
+# Generate separate reports for both windows and both Claude and Codex.
 python3 session_cost_reports.py --window both
 
 # Generate just one service's report.
 python3 session_cost_reports.py --service codex --window current
+
+# Generate an Antigravity report for explicit bounds.
+python3 session_cost_reports.py --service antigravity \
+  --antigravity-window 2001-07-01T10:00:00-07:00 2001-07-08T10:00:00-07:00
 
 # Choose the output location or reproduce an earlier observation date.
 python3 session_cost_reports.py --output /tmp/session-reports
@@ -83,16 +90,20 @@ python3 session_cost_reports.py --service claude \
 python3 session_cost_reports.py --service claude --window both --print-windows
 ```
 
-Use `--help` for all options. `--codex-home` and `--claude-home` select app data
-directories directly. They take precedence over `--home`, which takes precedence
-over `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Claude Desktop metadata and logs are
-read from `Library/` beneath the selected home directory.
+Use `--help` for all options. `--codex-home`, `--claude-home`, and
+`--antigravity-home` select app data directories directly. They take precedence
+over `--home`, which takes precedence over `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
+Claude Desktop metadata and logs are read from `Library/` beneath the selected
+home directory.
 
-Use either `--window` or explicit `--claude-window` / `--codex-window` bounds.
-Combining the two forms is an error. With `--window both`, each requested window
-is handled independently. If one lacks reset evidence, the other report can
-still be generated. The command records the missing window in `latest.json` and
-exits with a nonzero status.
+`--service both` selects Claude and Codex for backwards compatibility.
+`--service all` selects Claude, Codex, and Antigravity.
+
+Use either `--window` or explicit `--claude-window`, `--codex-window`, or
+`--antigravity-window` bounds. Combining `--window` with explicit bounds is an
+error. With `--window both`, each requested window is handled independently. If
+one lacks reset evidence, the other report can still be generated. The command
+records the missing window in `latest.json` and exits with a nonzero status.
 
 `--print-windows` prints every detected quota window and the effective window
 selected from them. For Claude, it also prints the observed account-switching
@@ -124,7 +135,9 @@ deadline. Authentication entries in the same logs identify the account whose
 limit was reported. The command keeps the detected weekly windows for different
 accounts separate, including when two accounts have the same reset time.
 Claude CLI transcripts alone do not necessarily contain this reset evidence.
-Neither service's boundaries are assumed to be calendar weeks.
+Antigravity records no local weekly quota reset history on disk, so
+Antigravity reports require explicit `--antigravity-window START END` bounds.
+No service's boundaries are assumed to be calendar weeks.
 
 Detected windows from two accounts can overlap when their reset days differ.
 The report divides their union at every detected reset boundary. Each resulting
@@ -151,10 +164,10 @@ reports separately, with a separate percentage denominator for each report.
 The exact selected dates are printed and included in every report. The report's
 window data includes the account-specific windows used to derive them. If no
 window matches the requested selection, the command explains how to pass
-explicit `--claude-window` or `--codex-window` bounds. It does not manufacture
-reset dates from the current day. An old retained window can remain the latest
-completed one when newer reset evidence is missing. Expired evidence cannot
-establish a current window.
+explicit `--claude-window`, `--codex-window`, or `--antigravity-window` bounds.
+It does not manufacture reset dates from the current day. An old retained
+window can remain the latest completed one when newer reset evidence is missing.
+Expired evidence cannot establish a current window.
 
 The interval includes its start and excludes its end. Requests are assigned
 using their recorded response timestamps; a turn spanning a boundary contributes
@@ -176,6 +189,18 @@ The `codex-auto-review` alias uses GPT-5.6 Luna rates, based on
 [OpenAI's July 30, 2026 announcement](https://x.com/OpenAI/status/2082878180478910571).
 The mapping is a pricing assumption; local usage records retain the alias as the
 model name.
+
+`rates.json` includes verified rates for `gemini-4-carbon`, `gemini-4-neon`,
+and `gemini-4-hydrogen` from [Google's Gemini API pricing
+page](https://ai.google.dev/gemini-api/docs/pricing). Local Antigravity
+transcripts record suffixed names such as `gemini-4-neon-high` and
+`gemini-4-hydrogen-tiered-high`. Google has not published separate API rate
+tables for those suffixed names. `rates.json` aliases the suffixed names for
+those three models (`-low`, `-medium`, `-high`, `-xhigh`, `-tiered`, and
+`-tiered-` with each thinking level) to each base model's published rates. This
+mapping is an unverified guess based on Antigravity's thinking-level naming and
+its internal configuration for choosing default and subagent models by tier.
+Local usage records keep the original recorded model name.
 
 Percentages describe priced usage within one service and one report interval:
 
@@ -203,7 +228,10 @@ request whose prompt (uncached input, cache reads, and cache writes together)
 exceeds its `threshold`. Claude accounting includes cache writes by TTL,
 cache reads, output, and recorded server-side web searches. When an older Claude
 record omits the cache-write TTL breakdown, it uses the standard five-minute
-write rate.
+write rate. Antigravity reads `PLANNER_RESPONSE` entries from
+`brain/<id>/.system_generated/logs/transcript.jsonl`, where `input_tokens`
+counts uncached input tokens separately from `cache_read_tokens` and
+`output_tokens`.
 
 The **FOOTER LINE and status emoji convention** comes from the
 [common-fabric system prompts](https://github.com/Hixie/settings/tree/main/common-fabric/system-prompts).
@@ -225,10 +253,15 @@ Session naming follows this priority:
 3. Otherwise, the last automatically generated title.
 
 The local stores do not always retain a title's author. The readers combine
-title history, recorded title-tool calls, and Claude Desktop title-source
-events. When source information is missing, the report labels an inferred choice
-rather than claiming verified user authorship. Original assigned or fork titles
-are retained when the requested history cannot be recovered.
+title history, recorded title-tool calls (including `antigravity-session title`
+invocations), `annotations/<id>.pbtxt`, `conversation_summaries.db`, and Claude
+Desktop title-source events. Antigravity subagent links come from
+`conversation_summaries.db` (`parent_conversation_id`, `nesting_depth`, and
+`conversation_parents`), recorded `invoke_subagent` calls (with their
+subsequent `Created the following subagent` entries), and `send_message` calls.
+When source information is missing, the report labels an inferred choice rather
+than claiming verified user authorship. Original assigned or fork titles are
+retained when the requested history cannot be recovered.
 
 ## Where the cost went
 
@@ -294,7 +327,8 @@ label `~/dev/labs/.../AGENTS.md`.
 
 Both views show each item's share of the report total and the number of
 sessions that incurred it. The HTML shows the largest items in each category;
-`breakdown.csv` lists all of them. Codex reports do not include this section.
+`breakdown.csv` lists all of them. Codex and Antigravity reports do not include
+this section.
 
 ## Verification
 
@@ -304,6 +338,7 @@ python3 -m unittest -v
 
 The tests cover current and completed windows, reset boundaries and deadline
 jitter, fractional timestamps, percentage denominators and empty reports,
-pricing, streaming/fork deduplication, older Codex records, title provenance,
-resumed subagents, footer parsing, malformed files, report escaping, and the
-attribution of cost to context content and actions.
+pricing, streaming/fork deduplication, older Codex records, Antigravity
+transcripts and parent-child subagent rollups, title provenance, resumed
+subagents, footer parsing, malformed files, report escaping, and the attribution
+of cost to context content and actions.

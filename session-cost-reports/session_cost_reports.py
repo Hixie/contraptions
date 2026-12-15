@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate local Claude and Codex reports for effective quota windows."""
+"""Generate local Claude, Codex, and Antigravity session cost reports."""
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ import sys
 import sqlite3
 from zoneinfo import ZoneInfo
 
+import antigravity_reader
 import claude_context
 import claude_reader
 import codex_reader
@@ -66,7 +67,7 @@ def print_window(service, selection, window, zone):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--service', choices=('both', 'claude', 'codex'), default='both')
+    parser.add_argument('--service', choices=('both', 'all', 'claude', 'codex', 'antigravity'), default='both')
     parser.add_argument('--window', choices=('current', 'last', 'both'),
                         help='Quota window to report: current usage so far, last completed, or both (default: last)')
     parser.add_argument('--print-windows', action='store_true',
@@ -75,11 +76,13 @@ def main(argv=None):
     parser.add_argument('--home', type=Path, help='Home directory containing local app data; overrides environment defaults')
     parser.add_argument('--codex-home', type=Path, help='Overrides HOME/.codex and CODEX_HOME')
     parser.add_argument('--claude-home', type=Path, help='Overrides HOME/.claude and CLAUDE_CONFIG_DIR')
+    parser.add_argument('--antigravity-home', type=Path, help='Overrides HOME/.gemini/antigravity')
     parser.add_argument('--timezone', help='IANA timezone; defaults to the machine timezone')
     parser.add_argument('--claude-log-timezone', help='Timezone of Claude desktop log timestamps; defaults to the machine timezone')
     parser.add_argument('--as-of', help='ISO timestamp; defaults to now')
     parser.add_argument('--codex-window', nargs=2, metavar=('START', 'END'), help='Explicit ISO bounds when reset records are unavailable')
     parser.add_argument('--claude-window', nargs=2, metavar=('START', 'END'), help='Explicit ISO bounds when reset records are unavailable')
+    parser.add_argument('--antigravity-window', nargs=2, metavar=('START', 'END'), help='Explicit ISO bounds for Antigravity reports')
     parser.add_argument('--normalize-parallel-worktrees', action='store_true',
                         help='In Claude cost breakdowns, replace path components that name parallel checkouts, '
                              'such as /B0/ or the .Z of labs.Z/, with /.../')
@@ -88,8 +91,8 @@ def main(argv=None):
                         help='Report requests from models missing from the price catalog as unpriced '
                              'instead of failing')
     args = parser.parse_args(argv)
-    if args.window and (args.claude_window or args.codex_window):
-        parser.error('--window cannot be combined with explicit --claude-window or --codex-window bounds')
+    if args.window and (args.claude_window or args.codex_window or args.antigravity_window):
+        parser.error('--window cannot be combined with explicit --claude-window, --codex-window, or --antigravity-window bounds')
     home = (args.home or Path.home()).expanduser()
     zone = ZoneInfo(args.timezone) if args.timezone else local_zone()
     log_zone = ZoneInfo(args.claude_log_timezone) if args.claude_log_timezone else local_zone()
@@ -99,7 +102,7 @@ def main(argv=None):
     if not args.print_windows:
         output.mkdir(parents=True, exist_ok=True)
     state = output / 'reset-history.json'
-    services = ('claude', 'codex') if args.service == 'both' else (args.service,)
+    services = ('claude', 'codex') if args.service == 'both' else ('claude', 'codex', 'antigravity') if args.service == 'all' else (args.service,)
     needs_history = not args.print_windows or any(
         getattr(args, service + '_window') is None for service in services)
     observations = json.loads(state.read_text()) if needs_history and state.exists() else []
@@ -115,9 +118,12 @@ def main(argv=None):
                 if service == 'codex':
                     root = args.codex_home or (home / '.codex' if args.home else Path(os.environ.get('CODEX_HOME', str(home / '.codex'))))
                     data, fresh, index, calls = scan_codex(root.expanduser(), asof)
-                else:
+                elif service == 'claude':
                     root = args.claude_home or (home / '.claude' if args.home else Path(os.environ.get('CLAUDE_CONFIG_DIR', str(home / '.claude'))))
                     fresh, titles, account_activity = claude_logs(home / 'Library/Logs/Claude', log_zone, asof)
+                else:
+                    root = args.antigravity_home or (home / '.gemini/antigravity')
+                    fresh = []
                 scope = str(root.expanduser().resolve())
                 if service == 'claude':
                     scope += '|' + str(home.resolve())
@@ -136,6 +142,8 @@ def main(argv=None):
                             raise ValueError('explicit window must have START < END <= as-of time')
                         window = {'start': start, 'end': end, 'selection': 'custom',
                                   'basis': 'explicit command-line bounds', 'evidence': []}
+                    elif service == 'antigravity' and not service_observations:
+                        raise ValueError('antigravity: no local weekly quota reset history exists; provide --antigravity-window START END')
                     else:
                         window = select_window(service_observations, service, asof, selection)
                     if args.print_windows:
@@ -143,10 +151,12 @@ def main(argv=None):
                         continue
                     if service == 'codex':
                         records, names, diagnostics = codex_reader.read(data, window['start'], window['end'], index, calls)
-                    else:
+                    elif service == 'claude':
                         records, names, diagnostics = claude_reader.read(root.expanduser() / 'projects',
                             home / 'Library/Application Support/Claude/claude-code-sessions',
                             window['start'], window['end'], asof, titles)
+                    else:
+                        records, names, diagnostics = antigravity_reader.read(root.expanduser(), window['start'], window['end'], asof)
                     missing = Counter(r['model'] for r in records if model_rates(service, r['model'], catalog) is None)
                     if missing and not args.ignore_missing_prices:
                         raise ValueError(f'{args.rates} has no price for '

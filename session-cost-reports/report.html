@@ -296,8 +296,13 @@
       ? "Custom interval"
       : "Last completed window";
     document.title = `${report.service} session costs · ${periodName}`;
+    const serviceNames = {
+      claude: "Claude",
+      codex: "Codex",
+      antigravity: "Antigravity",
+    };
     document.getElementById("heading").textContent = `${
-      report.service === "codex" ? "Codex" : "Claude"
+      serviceNames[report.service] || report.service
     } session costs · ${money(report.summary.window_total)} priced usage`;
     document.getElementById("period").textContent =
       `${periodName}: ${report.window.local_start} to ${report.window.local_end}` +
@@ -419,6 +424,12 @@
       if (s.unpriced_requests) {
         row("Unpriced requests", number(s.unpriced_requests));
         row("Unpriced input tokens", number(s.unpriced_tokens.input_tokens || 0));
+        const cacheReads = (s.unpriced_tokens.cache_read_tokens || 0) +
+          (s.unpriced_tokens.cache_read_input_tokens || 0) +
+          (s.unpriced_tokens.cached_input_tokens || 0);
+        if (cacheReads) {
+          row("Unpriced cache read tokens", number(cacheReads));
+        }
         row(
           "Unpriced output tokens",
           number(s.unpriced_tokens.output_tokens || 0),
