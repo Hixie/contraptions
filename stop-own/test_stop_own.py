@@ -1,6 +1,5 @@
-"""Tests for claude-stop-own. They start real processes and run the
-script on them, under a temporary HOME that holds a fake
-~/dev/commonfabric.
+"""Tests for stop-own. They start real processes and run the script on
+them, under a temporary HOME that holds a fake ~/dev/commonfabric.
 
 Each test process prints its PID, then blocks reading its standard
 input. When the test closes that input, the process prints "exited" and
@@ -15,16 +14,23 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(HERE, "claude-stop-own.py")
+SCRIPT = os.path.join(HERE, "stop-own.py")
 
 SLEEPER = ("import os, sys; print(os.getpid(), flush=True); "
            "sys.stdin.read(); print('exited', flush=True)")
 
 # Starts argv[3:] in directory argv[2], then waits for it if argv[1] is
 # "wait" or exits at once if it is "orphan".
-LAUNCHER = ("import subprocess, sys; "
-            "p = subprocess.Popen(sys.argv[3:], cwd=sys.argv[2]); "
+LAUNCHER = ("import os, subprocess, sys; "
+            "env = dict(os.environ); "
+            "arg = env.pop('_TEST_CHILD_ANTIGRAVITY_ID', ''); "
+            "(env.pop('ANTIGRAVITY_CONVERSATION_ID', None) if arg == '-' "
+            "else env.update(ANTIGRAVITY_CONVERSATION_ID=arg)) if arg else None; "
+            "p = subprocess.Popen(sys.argv[3:], cwd=sys.argv[2], env=env); "
             "sys.argv[1] == 'wait' and p.wait()")
+
+SESSION_ENV_VARS = ("CLAUDE_PID", "CLAUDE_CODE_SESSION_ID",
+                    "ANTIGRAVITY_CONVERSATION_ID")
 
 # Two session IDs and the names the Claude desktop app gave their
 # scratchpads' parent directories, under /private/tmp/claude-501/s/.
@@ -50,12 +56,27 @@ class Process:
     """A test process, started directly, as the child of a launcher
     process (parent="wait"), or as an orphan (parent="orphan")."""
 
-    def __init__(self, test, cwd, args=(), parent=None, child_cwd=None):
-        command = [sys.executable, "-c", SLEEPER, *args]
+    def __init__(self, test, cwd, args=(), parent=None, child_cwd=None,
+                 antigravity_id=None, child_antigravity_id="",
+                 argv0=None, env=None):
+        if argv0 is not None and parent is not None:
+            raise ValueError("argv0 cannot be combined with parent")
+        command = [argv0 if argv0 is not None else sys.executable,
+                   "-c", SLEEPER, *args]
+        executable = sys.executable if argv0 is not None else None
         if parent is not None:
             command = [sys.executable, "-c", LAUNCHER, parent,
                        child_cwd or cwd, *command]
-        self.proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
+        if env is None:
+            env = {k: v for k, v in os.environ.items()
+                   if k not in SESSION_ENV_VARS}
+            if antigravity_id is not None:
+                env["ANTIGRAVITY_CONVERSATION_ID"] = antigravity_id
+        if child_antigravity_id:
+            env = dict(env)
+            env["_TEST_CHILD_ANTIGRAVITY_ID"] = child_antigravity_id
+        self.proc = subprocess.Popen(command, executable=executable, cwd=cwd,
+                                     env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE)
         self.output = None
         test.addCleanup(self.finish)
@@ -96,35 +117,43 @@ class StopOwnTest(unittest.TestCase):
             os.makedirs(path)
         self.session_id = MY_SESSION
 
-    def scratchpad(self, session_id, desktop):
-        """Returns the scratchpad of session_id as the Claude desktop app
-        or the Claude Code command line lays it out."""
-        parent = ("s", DESKTOP_NAMES[session_id]) if desktop \
-            else ("-proj", session_id)
-        path = os.path.join(self.home, "claude-501", *parent, "scratchpad")
+    def scratchpad(self, session_id, kind):
+        """Returns the scratchpad of session_id for kind ("cli",
+        "desktop", or "antigravity")."""
+        if kind == "antigravity":
+            parts = (".gemini", "antigravity", "brain", session_id, "scratch")
+        elif kind == "desktop":
+            parts = ("claude-501", "s", DESKTOP_NAMES[session_id], "scratchpad")
+        else:
+            parts = ("claude-501", "-proj", session_id, "scratchpad")
+        path = os.path.join(self.home, *parts)
         os.makedirs(path, exist_ok=True)
         return path
 
-    def environment(self, claude_pid=None, home=None):
+    def environment(self, claude_pid=None, home=None, antigravity_id=None):
         env = {k: v for k, v in os.environ.items()
-               if k not in ("CLAUDE_PID", "CLAUDE_CODE_SESSION_ID")}
+               if k not in SESSION_ENV_VARS}
         env["HOME"] = home or self.home
         if self.session_id is not None:
             env["CLAUDE_CODE_SESSION_ID"] = self.session_id
         if claude_pid is not None:
             env["CLAUDE_PID"] = str(claude_pid)
+        if antigravity_id:
+            env["ANTIGRAVITY_CONVERSATION_ID"] = antigravity_id
         return env
 
     def stop(self, *args, cwd=None, claude_pid=None, home=None,
-             kill_fails=False, merged=False):
-        """Runs the script the way Claude Code does: under a shell that
-        leads a new process group, with this test process, standing in
-        for the Claude process, as that shell's parent."""
+             antigravity_id=None, kill_fails=False, merged=False):
+        """Runs the script the way Claude Code or Antigravity does: under
+        a shell that leads a new process group, with this test process
+        standing in for the Claude process or shared Antigravity
+        language server as that shell's parent."""
         script = ["-c", FAILING_KILL] if kill_fails else []
         return subprocess.run(
             ["sh", "-c", '"$@"; exit $?', "sh", sys.executable, *script,
              SCRIPT, *map(str, args)],
-            cwd=cwd or self.elsewhere, env=self.environment(claude_pid, home),
+            cwd=cwd or self.elsewhere,
+            env=self.environment(claude_pid, home, antigravity_id),
             start_new_session=True, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merged else subprocess.PIPE, text=True)
 
@@ -186,41 +215,59 @@ class StopOwnTest(unittest.TestCase):
         theirs = Process(self, self.theirs)
         result = self.stop(mine.pid, theirs.pid, cwd=self.mine, merged=True)
         self.assertEqual(result.returncode, 1)
-        self.assertRegex(result.stdout, f"^claude-stop-own: sent SIGTERM to "
+        self.assertRegex(result.stdout, "^stop-own: sent SIGTERM to "
                                         f"{mine.pid} .*\n.*refused "
                                         f"{theirs.pid}")
         self.assertTrue(mine.finish())
         self.assertFalse(theirs.finish())
 
     def test_orphans_using_own_scratchpad_are_stopped(self):
-        for desktop in (False, True):
-            with self.subTest(desktop=desktop):
-                mine, other = (self.scratchpad(session, desktop)
+        for kind in ("cli", "desktop", "antigravity"):
+            with self.subTest(kind=kind):
+                self.session_id = (
+                    None if kind == "antigravity" else MY_SESSION)
+                antigravity_id = (
+                    MY_SESSION if kind == "antigravity" else None)
+                mine, other = (self.scratchpad(session, kind)
                                for session in (MY_SESSION, OTHER_SESSION))
+                nested_dir = os.path.join(mine, "nested")
+                sibling_prefix = f"{mine}2"
+                for path in (nested_dir, sibling_prefix):
+                    os.makedirs(path, exist_ok=True)
                 naming = Process(self, self.elsewhere,
                                  [os.path.join(mine, "log")], parent="orphan")
                 inside = Process(self, mine, parent="orphan")
+                nested = Process(self, nested_dir, parent="orphan")
                 stranger = Process(self, self.elsewhere,
                                    [os.path.join(other, "log")],
                                    parent="orphan")
                 outside = Process(self, other, parent="orphan")
+                naming_prefix = Process(
+                    self, self.elsewhere,
+                    [os.path.join(sibling_prefix, "log")], parent="orphan")
+                prefix_only = Process(self, sibling_prefix, parent="orphan")
                 self.assertEqual(naming.parent_pid(), 1)
-                result = self.stop(naming.pid, inside.pid, stranger.pid,
-                                   outside.pid)
+                result = self.stop(naming.pid, inside.pid, nested.pid,
+                                   stranger.pid, outside.pid,
+                                   naming_prefix.pid, prefix_only.pid,
+                                   antigravity_id=antigravity_id)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(f"sent SIGTERM to {naming.pid} (command line "
                               "names this session's scratchpad)",
                               result.stdout)
-                self.assertIn(f"sent SIGTERM to {inside.pid} (runs in this "
-                              "session's scratchpad)", result.stdout)
-                self.assertTrue(naming.finish())
-                self.assertTrue(inside.finish())
+                for process in (inside, nested):
+                    self.assertIn(f"sent SIGTERM to {process.pid} (runs in "
+                                  "this session's scratchpad)", result.stdout)
+                for process in (naming, inside, nested):
+                    self.assertTrue(process.finish())
                 self.assertRefused(result, stranger, self.elsewhere)
                 self.assertRefused(result, outside, other)
+                self.assertRefused(result, naming_prefix, self.elsewhere)
+                self.assertRefused(result, prefix_only, sibling_prefix)
 
     def test_desktop_scratchpad_ignores_the_session_ids_case(self):
         self.session_id = MY_SESSION.upper()
-        process = Process(self, self.scratchpad(MY_SESSION, desktop=True),
+        process = Process(self, self.scratchpad(MY_SESSION, "desktop"),
                           parent="orphan")
         result = self.stop(process.pid)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -228,9 +275,9 @@ class StopOwnTest(unittest.TestCase):
 
     def test_scratchpads_count_only_with_a_session_id(self):
         self.session_id = None
-        for desktop in (False, True):
-            with self.subTest(desktop=desktop):
-                directory = self.scratchpad(MY_SESSION, desktop)
+        for kind in ("cli", "desktop", "antigravity"):
+            with self.subTest(kind=kind):
+                directory = self.scratchpad(MY_SESSION, kind)
                 process = Process(self, directory, parent="orphan")
                 result = self.stop(process.pid)
                 self.assertEqual(result.returncode, 1)
@@ -306,17 +353,33 @@ class StopOwnTest(unittest.TestCase):
         self.assertRefused(result, process, self.theirs)
 
     def test_never_signals_its_own_ancestors(self):
-        # The shell runs in the caller's worktree, so only the rule
-        # protecting the script's ancestors refuses it.
-        result = subprocess.run(
-            ["sh", "-c", '"$0" "$1" $$; echo "rc=$?"', sys.executable, SCRIPT],
-            cwd=self.mine, env=self.environment(), capture_output=True,
-            text=True)
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "rc=1\n")
-        self.assertRegex(result.stderr,
-                         r"refused \d+, which is running this command\n"
-                         r"  cwd: .*\n  command: sh -c ")
+        # In the worktree case the shell runs in the caller's worktree;
+        # in the Antigravity case the non-platform parent carries
+        # ANTIGRAVITY_CONVERSATION_ID in KERN_PROCARGS2. Both would be
+        # accepted if not for ancestor protection.
+        cases = (
+            ("worktree", ["sh", "-c", '"$0" "$1" $$; echo "rc=$?"',
+                          sys.executable, SCRIPT],
+             self.mine, self.environment(), r"  cwd: .*\n  command: sh -c "),
+            ("antigravity",
+             [sys.executable, "-c",
+              "import os, subprocess, sys; "
+              "r = subprocess.run([sys.executable, sys.argv[1], "
+              "str(os.getpid())], stderr=subprocess.PIPE); "
+              "print(f'rc={r.returncode}'); "
+              "sys.stderr.buffer.write(r.stderr)", SCRIPT],
+             self.elsewhere, self.environment(antigravity_id=MY_SESSION),
+             r"  cwd: .*\n  command: .* -c "),
+        )
+        for kind, command, cwd, env, pattern in cases:
+            with self.subTest(kind=kind):
+                result = subprocess.run(command, cwd=cwd, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "rc=1\n")
+                self.assertRegex(
+                    result.stderr,
+                    r"refused \d+, which is running this command\n" + pattern)
 
     def test_unknown_pid_fails(self):
         gone = subprocess.Popen(["true"])
@@ -345,6 +408,109 @@ class StopOwnTest(unittest.TestCase):
         result = self.stop("--signal", "BOGUS", os.getpid())
         self.assertEqual(result.returncode, 2)
         self.assertIn("unknown signal BOGUS", result.stderr)
+
+    def test_antigravity_shared_parent_refuses_other_conversations(self):
+        # This test process stands in for the single language_server shared
+        # by all Antigravity conversations: parent PID ancestry must not
+        # authorize sibling processes.
+        self.session_id = None
+        mine = Process(self, self.elsewhere, antigravity_id=MY_SESSION)
+        orphan = Process(self, self.elsewhere, parent="orphan",
+                         antigravity_id=MY_SESSION)
+        theirs = Process(self, self.elsewhere, antigravity_id=OTHER_SESSION)
+        unrelated = Process(self, self.elsewhere)
+        result = self.stop(mine.pid, orphan.pid, theirs.pid, unrelated.pid,
+                           antigravity_id=MY_SESSION)
+        self.assertEqual(result.returncode, 1)
+        for process in (mine, orphan):
+            self.assertIn(
+                f"sent SIGTERM to {process.pid} (carries "
+                f"ANTIGRAVITY_CONVERSATION_ID {MY_SESSION})",
+                result.stdout)
+            self.assertTrue(process.finish())
+        self.assertRefused(result, theirs, self.elsewhere)
+        self.assertRefused(result, unrelated, self.elsewhere)
+
+    def test_antigravity_cli_arg_outside_scratchpad_is_refused(self):
+        self.session_id = None
+        artifact = os.path.join(self.home, ".gemini", "antigravity", "brain",
+                                MY_SESSION, "walkthrough.md")
+        wrong_scratch = os.path.join(self.elsewhere, MY_SESSION, "scratch",
+                                     "log")
+        cases = (
+            ([MY_SESSION], None),
+            ([f"ANTIGRAVITY_CONVERSATION_ID={MY_SESSION}"], None),
+            ([artifact], None),
+            ([wrong_scratch], None),
+            ([f"ANTIGRAVITY_CONVERSATION_ID={MY_SESSION}"], ""),
+        )
+        processes = [
+            Process(self, self.elsewhere, args=args, argv0=argv0,
+                    antigravity_id=OTHER_SESSION)
+            for args, argv0 in cases
+        ]
+        result = self.stop(*(p.pid for p in processes),
+                           antigravity_id=MY_SESSION)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        for process in processes:
+            self.assertRefused(result, process, self.elsewhere)
+
+    def test_antigravity_procargs2_edge_cases(self):
+        self.session_id = None
+        empty_argv0 = Process(self, self.elsewhere, argv0="",
+                              env={"ANTIGRAVITY_CONVERSATION_ID": MY_SESSION})
+        empty_env = Process(self, self.elsewhere, env={})
+        result = self.stop(empty_argv0.pid, empty_env.pid,
+                           antigravity_id=MY_SESSION)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            f"sent SIGTERM to {empty_argv0.pid} (carries "
+            f"ANTIGRAVITY_CONVERSATION_ID {MY_SESSION})",
+            result.stdout)
+        self.assertTrue(empty_argv0.finish())
+        self.assertRefused(result, empty_env, self.elsewhere)
+
+    def test_antigravity_worktree_check_still_applies(self):
+        self.session_id = None
+        in_mine = Process(self, self.mine)
+        in_theirs = Process(self, self.theirs)
+        result = self.stop(in_mine.pid, in_theirs.pid, cwd=self.mine,
+                           antigravity_id=MY_SESSION)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"sent SIGTERM to {in_mine.pid} (runs in {self.mine})",
+                      result.stdout)
+        self.assertTrue(in_mine.finish())
+        self.assertRefused(result, in_theirs, self.theirs)
+
+    def test_antigravity_env_requires_conversation_id(self):
+        self.session_id = None
+        by_env = Process(self, self.elsewhere, antigravity_id=MY_SESSION)
+        result = self.stop(by_env.pid)
+        self.assertEqual(result.returncode, 1)
+        self.assertRefused(result, by_env, self.elsewhere)
+
+    def test_antigravity_tree_judges_each_descendant(self):
+        self.session_id = None
+        same_child = Process(self, self.elsewhere, parent="wait",
+                             antigravity_id=MY_SESSION)
+        other_child = Process(self, self.elsewhere, parent="wait",
+                              antigravity_id=MY_SESSION,
+                              child_antigravity_id=OTHER_SESSION)
+        cleared_child = Process(self, self.elsewhere, parent="wait",
+                                antigravity_id=MY_SESSION,
+                                child_antigravity_id="-")
+        result = self.stop("--tree", same_child.launcher_pid,
+                           other_child.launcher_pid,
+                           cleared_child.launcher_pid,
+                           antigravity_id=MY_SESSION)
+        self.assertEqual(result.returncode, 1)
+        for p in (same_child, other_child, cleared_child):
+            self.assertIn(f"sent SIGTERM to {p.launcher_pid}", result.stdout)
+        self.assertIn(f"sent SIGTERM to {same_child.pid}", result.stdout)
+        self.assertTrue(same_child.finish())
+        self.assertRefused(result, other_child, self.elsewhere)
+        self.assertRefused(result, cleared_child, self.elsewhere)
 
 
 if __name__ == "__main__":
