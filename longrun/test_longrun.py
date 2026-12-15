@@ -5,6 +5,7 @@ FIFO that the test opens when it is ready."""
 import contextlib
 import ctypes
 import io
+import json
 import os
 import re
 import select
@@ -71,6 +72,7 @@ class Runs(unittest.TestCase):
         self.env.pop("PYTHONPATH", None)
         self.env.pop("LONGRUN_AGENT", None)
         self.env.pop("PYTHONUNBUFFERED", None)
+        self.env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         self.env["CLAUDE_CODE_SESSION_ID"] = "test-session"
         # As inside another run.
         self.env["LONGRUN_RUN"] = "/an/outer/run"
@@ -1293,10 +1295,111 @@ class Runs(unittest.TestCase):
     def test_run_outside_any_session(self):
         self.session()
         del self.env["CLAUDE_CODE_SESSION_ID"]
-        proc, rundir = self.start("sleep 300")
+        proc, rundir = self.start("--quiet", "0.04", "sleep 300")
         self.addCleanup(shutil.rmtree, rundir, True)
         self.assertEqual(os.path.dirname(rundir), longrun.base_dir(None))
         self.assertIn(os.path.basename(rundir), self.longrun("list").stdout)
+        # Hook events without a session or conversation ID ignore runs
+        # started outside any session, even after a stall.
+        self.assertEqual(self.finish(proc)[1], longrun.STALLED)
+        self.assertEqual(longrun.session_runs({}), [])
+        self.assertEqual(longrun.session_runs({"session_id": ""}), [])
+        self.assertEqual(longrun.session_runs({"conversationId": ""}), [])
+        self.assertIsNone(longrun.hook({"hook_event_name": "Stop"}))
+        self.assertIsNone(longrun.hook({"hookEventName": "Stop"}))
+        self.longrun("stop", os.path.basename(rundir))
+
+    def test_antigravity_conversations_isolate_runs_and_hooks(self):
+        conv1 = os.path.basename(self.base) + "-agy-1"
+        conv2 = os.path.basename(self.base) + "-agy-2"
+        del self.env["LONGRUN_DIR"]
+        del self.env["CLAUDE_CODE_SESSION_ID"]
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = conv1
+        self.addCleanup(shutil.rmtree, longrun.base_dir(conv1), True)
+        self.addCleanup(shutil.rmtree, longrun.base_dir(conv2), True)
+        proc1, rundir1 = self.start("--quiet", "0.04", "--freeze-on-battery",
+                                    "sleep 300")
+        self.assertEqual(os.path.dirname(rundir1), longrun.base_dir(conv1))
+        self.assertNotEqual(os.path.dirname(rundir1), longrun.base_dir(None))
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = conv2
+        proc2, rundir2 = self.start("sleep 300")
+        self.assertEqual(os.path.dirname(rundir2), longrun.base_dir(conv2))
+
+        def found(event):
+            return [path for path, _, _ in longrun.session_runs(event)]
+
+        self.assertEqual(found({"hookEventName": "Stop",
+                                "conversationId": conv1}), [rundir1])
+        self.assertEqual(found({"hookEventName": "Stop",
+                                "conversationId": conv2}), [rundir2])
+        self.assertEqual(found({"hookEventName": "Stop",
+                                "conversationId": "neither"}), [])
+        self.assertEqual(found({"hookEventName": "Stop"}), [])
+        # Sharing $LONGRUN_DIR still isolates each conversation's runs.
+        with unittest.mock.patch.dict(os.environ,
+                                      LONGRUN_DIR=os.path.dirname(rundir1)):
+            self.env["LONGRUN_DIR"] = os.path.dirname(rundir1)
+            shared2_proc, shared2 = self.start("sleep 300")
+            del self.env["LONGRUN_DIR"]
+            self.assertEqual(found({"conversationId": conv1}), [rundir1])
+            self.assertEqual(found({"conversationId": conv2}), [shared2])
+            self.assertEqual(found({"conversationId": "neither"}), [])
+            self.longrun("stop", shared2)
+            self.finish(shared2_proc)
+
+        # longrun list and short run names are scoped to the conversation.
+        name1 = os.path.basename(rundir1)
+        self.assertNotIn(name1, self.longrun("list").stdout)
+        self.assertIn("no run at", self.longrun("stop", name1).stderr)
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = conv1
+        self.assertIn(name1, self.longrun("list").stdout)
+
+        # Stall triggers Antigravity's Stop hook with decision "continue".
+        self.assertEqual(self.finish(proc1)[1], longrun.STALLED)
+        stop = {"hookEventName": "Stop", "conversationId": conv1,
+                "continuationActive": False,
+                "terminationReason": "NO_TOOL_CALL"}
+        reply = longrun.hook(stop)
+        self.assertEqual(reply["decision"], "continue")
+        self.assertIn(name1, reply["reason"])
+        self.assertEqual(longrun.hook(dict(stop, terminationReason="")), reply)
+        self.assertIsNone(longrun.hook(dict(stop, conversationId=conv2)))
+        self.assertIsNone(longrun.hook(dict(stop, continuationActive=True)))
+        self.assertIsNone(longrun.hook(dict(stop, terminationReason="ERROR")))
+        # The CLI hook subcommand emits the same JSON for Antigravity.
+        cli = subprocess.run([sys.executable, SCRIPT, "hook"],
+                             input=json.dumps(stop), capture_output=True,
+                             text=True, env=self.env, check=True)
+        self.assertEqual(json.loads(cli.stdout), reply)
+
+        # Waiting silences Stop; stopping ends the run.
+        waited = self.client("wait", name1)
+        until(rundir1, lambda: self.state(rundir1).get("waiting") == 1)
+        self.assertIsNone(longrun.hook(stop))
+        self.longrun("stop", name1)
+        self.finish(waited)
+        self.assertIsNone(longrun.hook(stop))
+
+        # Switching to battery triggers Antigravity's Stop hook for conv2.
+        self.switch("battery")
+        self.assertEqual(self.finish(proc2)[1], longrun.STALLED)
+        reply2 = longrun.hook({"hookEventName": "Stop", "conversationId": conv2})
+        self.assertEqual(reply2["decision"], "continue")
+        self.assertIn(os.path.basename(rundir2), reply2["reason"])
+        self.assertIn("switched to battery power", reply2["reason"])
+        self.longrun("stop", rundir2)
+        self.assertIsNone(longrun.hook({"hookEventName": "Stop",
+                                        "conversationId": conv2}))
+
+    def test_claude_session_takes_precedence_over_antigravity(self):
+        session = self.session()
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = session + "-agy"
+        proc, rundir = self.start("sleep 300")
+        self.assertEqual(os.path.dirname(rundir), longrun.base_dir(session))
+        self.assertEqual([r for r, _, _ in longrun.session_runs(
+            {"session_id": session})], [rundir])
+        self.assertEqual(longrun.session_runs(
+            {"conversationId": session + "-agy"}), [])
         self.longrun("stop", os.path.basename(rundir))
         self.finish(proc)
 
@@ -1432,6 +1535,14 @@ class Hooks(unittest.TestCase):
                 os.environ.pop("LONGRUN_DIR")
             else:
                 os.environ["LONGRUN_DIR"] = old
+
+    def test_antigravity_non_stop_events_are_ignored(self):
+        for event in [
+                {"hookEventName": "PreToolUse", "conversationId": "c1",
+                 "toolCall": {"name": "run_command",
+                              "args": {"CommandLine": "longrun run make"}}},
+                {"hookEventName": "PreInvocation", "conversationId": "c1"}]:
+            self.assertIsNone(longrun.hook(event), event)
 
 
 class Reports(unittest.TestCase):

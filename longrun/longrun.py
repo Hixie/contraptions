@@ -57,15 +57,16 @@ HANG = (r"(^|(?<=\.\.\.))'.*' has been running for over \((\d+m)?\d+s\)$"
         r"|^  <no Python frame>$|^(  )?\.\.\.$")
 LINE = 4096  # Bytes at the start of a line that are searched for a warning.
 FREEZE = "freeze-on-battery"  # Present in a run that is frozen on battery.
-# The Claude Code session that runs this, if any.
-SESSION = os.environ.get("CLAUDE_CODE_SESSION_ID")
+# The Claude Code session or Antigravity conversation that runs this, if any.
+SESSION = (os.environ.get("CLAUDE_CODE_SESSION_ID")
+           or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
 
 
 # Files and directories ------------------------------------------------------
 
 def base_dir(session: str | None) -> str:
-    """The directory that holds the runs of the Claude Code session with
-    the given ID, or those started outside any session if it is None:
+    """The directory that holds a session or conversation's runs, given
+    its ID, or those started outside any session if it is None:
     $LONGRUN_DIR, else a directory in the temporary directory."""
     path = os.environ.get("LONGRUN_DIR") or os.path.join(
         tempfile.gettempdir(), f"longrun-{session or os.getuid()}")
@@ -1448,9 +1449,12 @@ def runs(base: str) -> list[tuple[str, dict, dict, bool]]:
 
 
 def session_runs(event: dict) -> list[tuple[str, dict, dict]]:
-    """Each run going of the Claude Code session that sent the hook event
-    EVENT: its directory, spec and state."""
-    session = event.get("session_id")
+    """Each live run in the Claude Code session or Antigravity
+    conversation that sent the hook event EVENT: its directory, spec and
+    state."""
+    session = event.get("session_id") or event.get("conversationId")
+    if not session:
+        return []
     return [(rundir, spec, state)
             for rundir, spec, state, live in runs(base_dir(session))
             if live and spec.get("session") == session]
@@ -1479,17 +1483,25 @@ def show(base: str) -> None:
 
 
 def hook(event: dict) -> dict | None:
-    """Claude Code hooks. Before a Bash call that runs longrun, raise its
-    timeout to the largest Claude Code allows, so that the call blocks
-    instead of moving to the background, and tell runs which subagent
-    started them. In a subagent, also start the call with `sleep 0;`, which
-    Claude Code exempts from the time limit it puts on a subagent's calls
-    (see README.md). When a subagent finishes, end the runs it started
-    that nothing is waiting for. When the main agent is about to finish,
-    send it back to any run that stalled, or said the computer switched to
-    battery power, and that nothing is waiting for."""
-    name, agent = event["hook_event_name"], event.get("agent_id")
-    if name == "PreToolUse":
+    """Claude Code and Antigravity hooks. For Claude Code: before a Bash
+    call that runs longrun, raise its timeout to the largest Claude Code
+    allows, so that the call blocks instead of moving to the background,
+    and tell runs which subagent started them. In a subagent, also start
+    the call with `sleep 0;`, which Claude Code exempts from the time
+    limit it puts on a subagent's calls (see README.md). When a subagent
+    finishes, end the runs it started that nothing is waiting for. For
+    both Claude Code and Antigravity: when an agent is about to finish,
+    send it back to any run that stalled, or said the computer switched
+    to battery power, and that nothing is waiting for."""
+    if "hookEventName" in event:
+        if (event["hookEventName"] != "Stop"
+                or event.get("continuationActive")
+                or event.get("terminationReason")
+                not in (None, "", "NO_TOOL_CALL")):
+            return None
+        decision = "continue"
+    elif event["hook_event_name"] == "PreToolUse":
+        agent = event.get("agent_id")
         tool = dict(event["tool_input"])
         command = tool["command"]
         found = [call for call in re.finditer(
@@ -1516,32 +1528,41 @@ def hook(event: dict) -> dict | None:
             tool["command"] = command
         if tool == event["tool_input"]:
             return None
-        return {"hookSpecificOutput": {"hookEventName": name,
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                        "updatedInput": tool}}
-    mine = session_runs(event)
-    if name == "SubagentStop" and agent:
-        for rundir, spec, state in mine:
-            conn = spec.get("agent") == agent and connect(rundir)
-            if conn:
-                try:
-                    with conn, conn.makefile() as messages:
-                        messages.readline()
-                        conn.sendall(b"abandon\n")
-                except OSError:
-                    pass
-    if name == "Stop" and not event.get("stop_hook_active"):
-        forgotten = [f"{os.path.basename(rundir)} ({spec['display'][:80]})"
-                     for rundir, spec, state in mine
-                     if not spec.get("agent")
-                     and (state.get("stalls") or state.get("battery"))
-                     and not state.get("waiting")]
-        if forgotten:
-            return {"decision": "block", "reason": (
-                "These runs reported a stall, or that the computer switched "
-                "to battery power, and nothing is waiting for them: "
-                + "; ".join(forgotten) + ". Before you finish, run "
-                "`longrun wait RUN` to keep waiting for each, or "
-                "`longrun stop RUN` to end it.")}
+    elif event["hook_event_name"] == "SubagentStop":
+        agent = event.get("agent_id")
+        if agent:
+            for rundir, spec, state in session_runs(event):
+                conn = spec.get("agent") == agent and connect(rundir)
+                if conn:
+                    try:
+                        with conn, conn.makefile() as messages:
+                            messages.readline()
+                            conn.sendall(b"abandon\n")
+                    except OSError:
+                        pass
+        return None
+    elif (event["hook_event_name"] == "Stop"
+          and not event.get("stop_hook_active")):
+        decision = "block"
+    else:
+        return None
+    forgotten = [f"{os.path.basename(rundir)} ({spec['display'][:80]})"
+                 for rundir, spec, state in session_runs(event)
+                 if not spec.get("agent")
+                 and (state.get("stalls") or state.get("battery"))
+                 and not state.get("waiting")]
+    if forgotten:
+        return {
+            "decision": decision,
+            "reason": (
+                "These runs reported a stall, or that the computer "
+                "switched to battery power, and nothing is waiting for "
+                "them: " + "; ".join(forgotten) + ". Before you finish, "
+                "run `longrun wait RUN` to keep waiting for each, or "
+                "`longrun stop RUN` to end it."),
+        }
     return None
 
 
@@ -1593,7 +1614,8 @@ def main() -> int:
     commands.add_parser("stop", help="end a run and wait for it to "
                                      "finish").add_argument("run")
     commands.add_parser("list", help="list this session's runs")
-    commands.add_parser("hook", help="handle a Claude Code hook event")
+    commands.add_parser("hook",
+                        help="handle a Claude Code or Antigravity hook event")
     supervise = commands.add_parser("supervise")
     supervise.add_argument("rundir")
     supervise.add_argument("fd", type=int)

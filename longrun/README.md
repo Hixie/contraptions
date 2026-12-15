@@ -341,18 +341,21 @@ descended from it. It does this when:
 
 - the owner exits. The owner is the process that started the job that
   ran longrun: the parent of the outermost process that shares
-  longrun's process group. Claude Code, Codex and interactive shells
-  each start a command in a process group of its own, so the owner is
-  the agent, or the terminal's shell, and not the shell or wrappers in
-  between. `--owner PID` names another process instead;
+  longrun's process group. Claude Code, Codex, Antigravity's
+  `language_server` process and interactive shells each start a command
+  in a process group of its own, so the owner is that process, not the
+  shell or wrappers in between. All Antigravity conversations share one
+  `language_server` process, so closing a conversation while Antigravity
+  stays open does not end the runs that conversation started. `--owner
+  PID` names another process instead;
 - the `run` or `wait` call that was waiting for the command goes away
   without being told that the command stalled or ended, for instance
   because the agent's call was interrupted, and no other call is
   waiting;
 - `longrun stop RUN` asks it to;
 - the supervisor receives SIGTERM, SIGHUP, SIGINT or SIGQUIT;
-- the subagent that started the run finishes while nothing waits for
-  the run, if the hooks below are installed.
+- the Claude Code subagent that started the run finishes while nothing
+  waits for the run, if the hooks below are installed.
 
 Descendants are found through their parent processes when the run is
 ended, so a daemon, a process that has left the process group and whose
@@ -361,10 +364,10 @@ with SIGKILL, nothing ends the command, or continues it if it was
 frozen; `longrun list` shows such a run with the command's process id.
 
 A run whose stall or switch to battery was reported and that nothing
-waits for lives on until one of these happens. In a subagent, the hooks
-below end it when the subagent finishes. In the main session, they keep
-the agent from finishing its turn until it has either waited for the
-run or stopped it. A `run` or `wait` call that reports a stall or a
+waits for lives on until one of these happens. In a Claude Code subagent,
+the hooks below end it when the subagent finishes. Otherwise, they keep
+the agent from finishing its turn until it has either waited for the run
+or stopped it. A `run` or `wait` call that reports a stall or a
 switch to battery returns only after the supervisor has either recorded
 that the call no longer waits or exited, so the hooks never count a
 call that has returned as one that is still waiting for a live run.
@@ -523,6 +526,45 @@ run as it would for an interrupted call. The call then exits with status
 75 and a report that names the run, and the subagent runs `longrun wait`
 again.
 
+## Antigravity hooks
+
+Antigravity lets a backgrounded `run_command` keep running until it
+finishes, so `longrun hook` leaves `PreToolUse` calls alone for
+Antigravity. Each Antigravity conversation, including each subagent
+conversation, has its own `ANTIGRAVITY_CONVERSATION_ID`. Each
+conversation's runs therefore live in a directory of their own.
+
+`longrun hook` handles Antigravity's `Stop` hook. When a conversation is
+about to finish its turn normally (`terminationReason` unset or
+`"NO_TOOL_CALL"`, and `continuationActive` false), the hook checks that
+conversation's live runs, matching `conversationId`. If any run has
+reported a stall or a switch to battery power and nothing is waiting for
+it, the hook returns `{"decision": "continue", "reason": …}` naming the
+runs and the commands to wait for or end them. `longrun hook` ignores
+other Antigravity hook events.
+
+In `~/.gemini/config/hooks.json`:
+
+```json
+{
+  "longrun": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "longrun hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+If `longrun` is not on `PATH`, give the full path to `longrun.py`
+instead.
+
 ## Instructions for agents
 
 The hooks make a call that runs longrun block, but agents still have to
@@ -634,11 +676,13 @@ so it is not the kind of waiting that the text tells agents not to do.
 ## Where runs live
 
 Each run gets a directory in `$LONGRUN_DIR`. When that is not set, a run
-that a Claude Code session started gets one in `longrun-SESSION/` in the
-temporary directory, where SESSION is the session's ID, and any other run
-gets one in `longrun-UID/`, where UID is the user's ID. longrun takes the
-session's ID from `CLAUDE_CODE_SESSION_ID`, and the hooks take it from
-the hook event, so the hooks look where the session's runs are. longrun
+that a Claude Code session or an Antigravity conversation started gets
+one in `longrun-SESSION/` in the temporary directory, where SESSION is
+the session's or conversation's ID, and any other run gets one in
+`longrun-UID/`, where UID is the user's ID. longrun takes the ID from
+`CLAUDE_CODE_SESSION_ID` or `ANTIGRAVITY_CONVERSATION_ID`, and the hooks
+take it from `session_id` or `conversationId` in the hook event, so the
+hooks look where the session's or conversation's runs are. longrun
 refuses to use a directory that belongs to another user. `wait` and
 `stop` take either the run's directory or its name within that
 directory. A run directory holds:
