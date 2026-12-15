@@ -57,6 +57,11 @@ HANG = (r"(^|(?<=\.\.\.))'.*' has been running for over \((\d+m)?\d+s\)$"
         r"|^  <no Python frame>$|^(  )?\.\.\.$")
 LINE = 4096  # Bytes at the start of a line that are searched for a warning.
 FREEZE = "freeze-on-battery"  # Present in a run that is frozen on battery.
+NOT_FREEZING = ("Your state is 🔋, but no --freeze-on-battery longrun command "
+                "is running in this session, so nothing will continue your "
+                "work automatically. Use the state that fits your work: 🪫 "
+                "only if the computer is on battery and you are stopping "
+                "until wall power returns.")
 # The Claude Code session or Antigravity conversation that runs this, if any.
 SESSION = (os.environ.get("CLAUDE_CODE_SESSION_ID")
            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
@@ -1457,7 +1462,8 @@ def session_runs(event: dict) -> list[tuple[str, dict, dict]]:
         return []
     return [(rundir, spec, state)
             for rundir, spec, state, live in runs(base_dir(session))
-            if live and spec.get("session") == session]
+            if live and state.get("status") != "exited"
+            and spec.get("session") == session]
 
 
 def locked(rundir: str) -> bool:
@@ -1482,6 +1488,40 @@ def show(base: str) -> None:
               f"{spec['display'][:100]}")
 
 
+def footer_state(message: str | None) -> str | None:
+    """The first word of the last non-blank line of MESSAGE, or None."""
+    for line in reversed((message or "").splitlines()):
+        words = line.split(None, 1)
+        if words:
+            return words[0]
+    return None
+
+
+def last_antigravity_message(transcript_path: str | None) -> str | None:
+    """The text of the last non-blank assistant reply in an Antigravity
+    transcript.jsonl, or None when the file cannot be read or holds none."""
+    if not transcript_path:
+        return None
+    last = None
+    try:
+        with open(transcript_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(record, dict)
+                        and record.get("type") == "PLANNER_RESPONSE"):
+                    content = record.get("content")
+                    if isinstance(content, str) and content.strip():
+                        last = content
+    except OSError:
+        return None
+    return last
+
+
 def hook(event: dict) -> dict | None:
     """Claude Code and Antigravity hooks. For Claude Code: before a Bash
     call that runs longrun, raise its timeout to the largest Claude Code
@@ -1492,7 +1532,8 @@ def hook(event: dict) -> dict | None:
     finishes, end the runs it started that nothing is waiting for. For
     both Claude Code and Antigravity: when an agent is about to finish,
     send it back to any run that stalled, or said the computer switched
-    to battery power, and that nothing is waiting for."""
+    to battery power, and that nothing is waiting for; also keep it from
+    stopping in state 🔋 without a live --freeze-on-battery run."""
     if "hookEventName" in event:
         if (event["hookEventName"] != "Stop"
                 or event.get("continuationActive")
@@ -1543,26 +1584,36 @@ def hook(event: dict) -> dict | None:
                     except OSError:
                         pass
         return None
-    elif (event["hook_event_name"] == "Stop"
-          and not event.get("stop_hook_active")):
+    elif event["hook_event_name"] == "Stop":
         decision = "block"
     else:
         return None
-    forgotten = [f"{os.path.basename(rundir)} ({spec['display'][:80]})"
-                 for rundir, spec, state in session_runs(event)
-                 if not spec.get("agent")
-                 and (state.get("stalls") or state.get("battery"))
-                 and not state.get("waiting")]
-    if forgotten:
-        return {
-            "decision": decision,
-            "reason": (
-                "These runs reported a stall, or that the computer "
-                "switched to battery power, and nothing is waiting for "
-                "them: " + "; ".join(forgotten) + ". Before you finish, "
-                "run `longrun wait RUN` to keep waiting for each, or "
-                "`longrun stop RUN` to end it."),
-        }
+    if not (event.get("session_id") or event.get("conversationId")):
+        return None
+    active = session_runs(event)
+    if not event.get("stop_hook_active"):
+        forgotten = [f"{os.path.basename(rundir)} ({spec['display'][:80]})"
+                     for rundir, spec, state in active
+                     if not spec.get("agent")
+                     and (state.get("stalls") or state.get("battery"))
+                     and not state.get("waiting")]
+        if forgotten:
+            return {
+                "decision": decision,
+                "reason": (
+                    "These runs reported a stall, or that the computer "
+                    "switched to battery power, and nothing is waiting for "
+                    "them: " + "; ".join(forgotten) + ". Before you finish, "
+                    "run `longrun wait RUN` to keep waiting for each, or "
+                    "`longrun stop RUN` to end it."),
+            }
+    if not any(os.path.exists(os.path.join(rundir, FREEZE))
+               for rundir, _, _ in active):
+        message = (last_antigravity_message(event.get("transcriptPath"))
+                   if "hookEventName" in event
+                   else event.get("last_assistant_message"))
+        if footer_state(message) == "🔋":
+            return {"decision": decision, "reason": NOT_FREEZING}
     return None
 
 
@@ -1641,7 +1692,7 @@ def main() -> int:
     if args.action == "hook":
         reply = hook(json.load(sys.stdin))
         if reply:
-            json.dump(reply, sys.stdout)
+            json.dump(reply, sys.stdout, ensure_ascii=False)
         return 0
     rundir = resolve(args.run)
     request = b"stop\n" if args.action == "stop" else b""

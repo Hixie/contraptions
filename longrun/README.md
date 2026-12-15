@@ -436,7 +436,9 @@ that no stalled run is forgotten:
 - When the main agent is about to finish its turn, it sends the agent
   back once if a run the main agent started has reported a stall or a
   switch to battery and nothing is waiting for it, naming the runs and
-  the commands that continue or end them.
+  the commands that continue or end them. It also blocks stopping when
+  the agent's footer state is `🔋` and the session has no live
+  `--freeze-on-battery` run.
 
 Claude Code clamps the timeout to `BASH_MAX_TIMEOUT_MS`, so that has to
 be large as well. The settings:
@@ -540,8 +542,11 @@ about to finish its turn normally (`terminationReason` unset or
 conversation's live runs, matching `conversationId`. If any run has
 reported a stall or a switch to battery power and nothing is waiting for
 it, the hook returns `{"decision": "continue", "reason": …}` naming the
-runs and the commands to wait for or end them. `longrun hook` ignores
-other Antigravity hook events.
+runs and the commands to wait for or end them. If the last non-blank
+`PLANNER_RESPONSE` in `transcriptPath` ends with a `🔋` footer state and
+the conversation has no live `--freeze-on-battery` run, the hook returns
+`{"decision": "continue", "reason": …}` telling the agent to change its
+state. `longrun hook` ignores other Antigravity hook events.
 
 In `~/.gemini/config/hooks.json`:
 
@@ -550,12 +555,8 @@ In `~/.gemini/config/hooks.json`:
   "longrun": {
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "longrun hook"
-          }
-        ]
+        "type": "command",
+        "command": "longrun hook"
       }
     ]
   }

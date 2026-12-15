@@ -4,6 +4,7 @@ FIFO that the test opens when it is ready."""
 
 import contextlib
 import ctypes
+import fcntl
 import io
 import json
 import os
@@ -1403,6 +1404,73 @@ class Runs(unittest.TestCase):
         self.longrun("stop", os.path.basename(rundir))
         self.finish(proc)
 
+    def test_stop_hook_checks_freezing_state_for_claude_and_antigravity(self):
+        session = self.session()
+        proc, rundir = self.start("--freeze-on-battery", "sleep 300")
+        claude_stop = {"hook_event_name": "Stop", "session_id": session,
+                       "stop_hook_active": False,
+                       "last_assistant_message": "Waiting.\n🔋 0x0116"}
+        self.assertIsNone(longrun.hook(claude_stop))
+        other_stop = dict(claude_stop, session_id=session + "-other")
+        self.assertEqual(longrun.hook(other_stop),
+                         {"decision": "block", "reason": longrun.NOT_FREEZING})
+        cli = subprocess.run([sys.executable, SCRIPT, "hook"],
+                             input=json.dumps(other_stop), capture_output=True,
+                             text=True, env=self.env, check=True)
+        self.assertIn("🔋", cli.stdout)
+        self.assertEqual(json.loads(cli.stdout),
+                         {"decision": "block", "reason": longrun.NOT_FREEZING})
+        self.longrun("stop", rundir)
+        self.finish(proc)
+        self.assertEqual(longrun.hook(claude_stop),
+                         {"decision": "block", "reason": longrun.NOT_FREEZING})
+        proc2, rundir2 = self.start("sleep 300")
+        self.assertEqual(longrun.hook(claude_stop),
+                         {"decision": "block", "reason": longrun.NOT_FREEZING})
+        self.longrun("stop", rundir2)
+        self.finish(proc2)
+
+        # Antigravity conversation with a real --freeze-on-battery run.
+        conv = os.path.basename(self.base) + "-agy-freeze"
+        del self.env["CLAUDE_CODE_SESSION_ID"]
+        self.env["ANTIGRAVITY_CONVERSATION_ID"] = conv
+        self.addCleanup(shutil.rmtree, longrun.base_dir(conv), True)
+        transcript = os.path.join(self.base, "transcript.jsonl")
+        with open(transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                "content": "Working.\n🧱 0x0116"}) + "\n")
+            f.write('{"type": "PLANNER_RESPONSE"\n')
+            f.write('"PLANNER_RESPONSE"\n')
+            f.write(json.dumps({"type": "USER_INPUT",
+                                "content": "ok"}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                "content": None}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                "content": "Waiting.\n\n🔋 0x0116"}) + "\n")
+            f.write(json.dumps({"type": "USER_INPUT",
+                                "note": "PLANNER_RESPONSE",
+                                "content": "Done.\n🐤 0x0116"}) + "\n")
+        agy_stop = {"hookEventName": "Stop", "conversationId": conv,
+                    "transcriptPath": transcript,
+                    "continuationActive": False,
+                    "terminationReason": "NO_TOOL_CALL"}
+        self.assertEqual(
+            longrun.hook(agy_stop),
+            {"decision": "continue", "reason": longrun.NOT_FREEZING})
+        self.assertIsNone(longrun.hook(dict(agy_stop, continuationActive=True)))
+        self.assertIsNone(longrun.hook(dict(agy_stop,
+                                            terminationReason="USER_CANCELED")))
+        proc3, rundir3 = self.start("--freeze-on-battery", "sleep 300")
+        self.assertIsNone(longrun.hook(agy_stop))
+        self.assertEqual(
+            longrun.hook(dict(agy_stop, conversationId=conv + "-other")),
+            {"decision": "continue", "reason": longrun.NOT_FREEZING})
+        self.longrun("stop", rundir3)
+        self.finish(proc3)
+        self.assertEqual(
+            longrun.hook(agy_stop),
+            {"decision": "continue", "reason": longrun.NOT_FREEZING})
+
     def test_run_directory_of_another_user_is_refused(self):
         self.env["LONGRUN_DIR"] = "/usr"
         result = self.longrun("list")
@@ -1543,6 +1611,125 @@ class Hooks(unittest.TestCase):
                               "args": {"CommandLine": "longrun run make"}}},
                 {"hookEventName": "PreInvocation", "conversationId": "c1"}]:
             self.assertIsNone(longrun.hook(event), event)
+
+    def test_stop_hook_freezing_state_edge_cases(self):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+
+        def make_run(runs_dir, name, session, freezes, going, state=None):
+            rundir = os.path.join(runs_dir, name)
+            os.makedirs(rundir)
+            longrun.save(rundir, "spec.json",
+                         {"session": session, "display": name})
+            if state:
+                longrun.save(rundir, "state.json", state)
+            if freezes:
+                open(os.path.join(rundir, longrun.FREEZE), "w").close()
+            lock = open(os.path.join(rundir, "lock"), "w")
+            if going:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            self.addCleanup(lock.close)
+            return rundir
+
+        blocked = {"decision": "block", "reason": longrun.NOT_FREEZING}
+        cases = [
+            ("in 🔋 with no run", "Waiting.\n🔋 0x0116", False, [], blocked),
+            ("in 🔋 with no run, kept going before", "Waiting.\n🔋 0x0116",
+             True, [], blocked),
+            ("in 🔋 with trailing blank lines", "Waiting.\n🔋 0x0116\n\n",
+             False, [], blocked),
+            ("in 🔋 with a run that does not freeze", "Waiting.\n🔋 0x0116",
+             False, [(True, False, True)], blocked),
+            ("in 🔋 with another session's run that freezes",
+             "Waiting.\n🔋 0x0116", False, [(False, True, True)], blocked),
+            ("in 🔋 with a run that froze and ended", "Waiting.\n🔋 0x0116",
+             False, [(True, True, False)], blocked),
+            ("in 🔋 with a run that freezes alongside one that does not",
+             "Waiting.\n🔋 0x0116", False,
+             [(True, False, True), (True, True, True)], None),
+            ("in another state with no run", "Done.\n🐤 0x0116", False, [],
+             None),
+            ("with 🔋 above the last line", "Was 🔋.\n🐤 0x0116", False, [],
+             None),
+        ]
+        for index, (desc, message, active, specs, expected) in enumerate(cases):
+            runs_dir = os.path.join(base, f"case-{index}")
+            os.makedirs(runs_dir)
+            for run_i, (own, freezes, going) in enumerate(specs):
+                make_run(runs_dir, f"run-{run_i}",
+                         desc if own else "other", freezes, going)
+            with unittest.mock.patch.dict(os.environ, LONGRUN_DIR=runs_dir):
+                reply = longrun.hook({
+                    "hook_event_name": "Stop", "session_id": desc,
+                    "stop_hook_active": active,
+                    "last_assistant_message": message})
+            self.assertEqual(reply, expected, desc)
+
+        # A stalled freezing run triggers the forgotten-run notice first, and
+        # does not trigger NOT_FREEZING once stop_hook_active is True.
+        stalled_dir = os.path.join(base, "stalled")
+        os.makedirs(stalled_dir)
+        make_run(stalled_dir, "run-stalled", "sess", True, True,
+                 {"stalls": 1, "waiting": 0})
+        with unittest.mock.patch.dict(os.environ, LONGRUN_DIR=stalled_dir):
+            first = longrun.hook({
+                "hook_event_name": "Stop", "session_id": "sess",
+                "stop_hook_active": False,
+                "last_assistant_message": "Waiting.\n🔋 0x0116"})
+            self.assertEqual(first["decision"], "block")
+            self.assertIn("run-stalled", first["reason"])
+            second = longrun.hook({
+                "hook_event_name": "Stop", "session_id": "sess",
+                "stop_hook_active": True,
+                "last_assistant_message": "Waiting.\n🔋 0x0116"})
+            self.assertIsNone(second)
+
+        # A run whose supervisor still holds the lock after recording
+        # status="exited" is no longer treated as a live freezing run.
+        exited_dir = os.path.join(base, "exited")
+        os.makedirs(exited_dir)
+        make_run(exited_dir, "run-exited", "sess", True, True,
+                 {"status": "exited"})
+        with unittest.mock.patch.dict(os.environ, LONGRUN_DIR=exited_dir):
+            self.assertEqual(longrun.hook({
+                "hook_event_name": "Stop", "session_id": "sess",
+                "last_assistant_message": "Waiting.\n🔋 0x0116"}), blocked)
+
+        # Antigravity transcript edge cases: missing, unreadable, empty file,
+        # non-🔋 final reply after earlier 🔋, and trailing blank reply.
+        empty_dir = os.path.join(base, "empty")
+        os.makedirs(empty_dir)
+        empty_file = os.path.join(base, "empty.jsonl")
+        open(empty_file, "w", encoding="utf-8").close()
+        done_transcript = os.path.join(base, "done.jsonl")
+        with open(done_transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                "content": "Waiting.\n🔋 0x0116"}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                "content": "Done.\n🐤 0x0116"}) + "\n")
+        with unittest.mock.patch.dict(os.environ, LONGRUN_DIR=empty_dir):
+            for path in (None, "", os.path.join(base, "missing.jsonl"),
+                         base, empty_file, done_transcript):
+                self.assertIsNone(longrun.hook({
+                    "hookEventName": "Stop", "conversationId": "c1",
+                    "transcriptPath": path}), path)
+            blank_transcript = os.path.join(base, "blank.jsonl")
+            with open(blank_transcript, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                    "content": "Waiting.\n🔋 0x0116"}) + "\n")
+                f.write(json.dumps({"type": "PLANNER_RESPONSE",
+                                    "content": "   "}) + "\n")
+            self.assertEqual(
+                longrun.hook({"hookEventName": "Stop", "conversationId": "c1",
+                              "transcriptPath": blank_transcript}),
+                {"decision": "continue", "reason": longrun.NOT_FREEZING})
+            # Missing session/conversation ID fails open even in 🔋.
+            self.assertIsNone(longrun.hook({
+                "hook_event_name": "Stop",
+                "last_assistant_message": "Waiting.\n🔋 0x0116"}))
+            self.assertIsNone(longrun.hook({
+                "hookEventName": "Stop",
+                "transcriptPath": blank_transcript}))
 
 
 class Reports(unittest.TestCase):
