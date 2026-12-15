@@ -3,8 +3,8 @@ import SwiftUI
 
 // cibar: a menu bar indicator that follows every GitHub Actions job in the
 // repositories whose webhook deliveries reach a relay, flies a plane when a
-// workflow that a push started turns red or green, and starts a Codex
-// session to fix each failure.
+// workflow that a push started turns red or green, and starts a Gemini or
+// Codex session to fix each failure.
 
 let supportFolder = URL(fileURLWithPath: NSHomeDirectory())
     .appendingPathComponent("Library/Application Support/\(applicationName)", isDirectory: true)
@@ -85,9 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var dashboardPending = false
     private var savedRevision: Int
     private var writer: StateWriter!
-    private var records: [CodexRecord] = []
-    /// The jobs whose Codex sessions are being started.
-    private var sending: Set<JobKey> = []
+    private var records: [SessionRecord] = []
+    /// The jobs whose sessions are being started, and on which harness.
+    private var sending: [JobKey: Harness] = [:]
     private var settingsWindow: SettingsWindow!
     /// What the indicator shows, so that it is redrawn only when that changes.
     private var shown: Indicator?
@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.bannerOnly = bannerOnly
         UserDefaults.standard.register(defaults: ["startsSessions": true])
         watch = Watch(restoring: bannerOnly ? WatchState() : readState(from: stateURL))
-        records = bannerOnly ? [] : readState(from: recordsURL, or: [Readable<CodexRecord>]()).compactMap(\.element)
+        records = bannerOnly ? [] : readState(from: recordsURL, or: [Readable<SessionRecord>]()).compactMap(\.element)
         savedRevision = watch.revision
         super.init()
         settingsWindow = SettingsWindow(
@@ -152,7 +152,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         dashboard = DashboardModel(state: dashboardState(), actions: DashboardActions(
             setSessions: { [weak self] in self?.setStartsSessions($0) },
-            send: { [weak self] in self?.send($0) },
+            setHarness: { [weak self] in self?.setHarness($0) },
+            send: { [weak self] in self?.send($0, to: $1) },
+            openSession: { [weak self] record in
+                self?.closeDashboard()
+                switch record.harness ?? .codex {
+                case .codex:
+                    if let url = record.url { NSWorkspace.shared.open(url) }
+                case .gemini:
+                    activateAntigravityApp()
+                }
+            },
             showSettings: { [weak self] in
                 self?.closeDashboard()
                 self?.settingsWindow.show()
@@ -293,9 +303,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for turn in changes.turns {
             log("\(turn.workflowBranch.title) turned \(turn.red ? "red" : "green") in \(turn.runURL)")
         }
-        let (sessions, planes) = responses(to: changes, codex: configuration?.codex, paused: !startsSessions,
+        let (sessions, planes) = responses(to: changes, sessions: configuration?.sessions, paused: !startsSessions,
                                            records: records)
-        respond(to: sessions)
+        respond(to: sessions, on: configuration?.sessions?.harness)
         for (text, red) in planes {
             flyby.show(text, trim: red ? flybyRed : flybyRacingGreen, from: statusItem.button)
         }
@@ -320,65 +330,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Starts a session for each failure that calls for one, and notes why
     /// each other did not.
-    private func respond(to sessions: [(job: JobKey, response: Response)]) {
+    private func respond(to sessions: [(job: JobKey, response: Response)], on harness: Harness?) {
         for (job, response) in sessions {
             switch response {
             case .start(let request):
-                startSession(request, for: job)
-            case .skip(let reason):
-                log("not sending \(job.workflowBranch.title): \(describe(job: job.job)) to Codex: \(reason)")
-                remember(.notSent(reason: reason), for: job)
+                guard let harness else { continue }
+                startSession(request, for: job, on: harness)
+            case .skip(let reason, let skipHarness):
+                let target = skipHarness.map { " to \($0.displayName)" } ?? ""
+                log("not sending \(job.workflowBranch.title): \(describe(job: job.job))\(target): \(reason)")
+                remember(.notSent(reason: reason), harness: skipHarness, for: job)
             }
         }
     }
 
-    private func remember(_ outcome: CodexRecord.Outcome, for job: JobKey) {
+    private func remember(_ outcome: SessionRecord.Outcome, harness: Harness?, for job: JobKey) {
         records.removeAll { $0.job == job }
-        records.append(CodexRecord(job: job, at: Date(), outcome: outcome))
+        records.append(SessionRecord(job: job, at: Date(), harness: harness, outcome: outcome))
         write(records, to: recordsURL)
         changed()
     }
 
-    /// Starts a Codex session for a failing job that someone sent by hand,
-    /// unless one is already starting for it.
-    private func send(_ job: JobKey) {
-        guard !sending.contains(job),
-              let request = handSentRequest(for: job, in: watch, codex: configuration?.codex, records: records) else {
+    /// Starts a session on `harness` for a failing job that someone sent by
+    /// hand, unless one is already starting for it.
+    private func send(_ job: JobKey, to harness: Harness) {
+        guard sending[job] == nil,
+              let request = handSentRequest(for: job, in: watch, sessions: configuration?.sessions,
+                                            records: records) else {
             return
         }
-        log("sending \(request.target) to Codex by hand")
-        startSession(request, for: job)
+        log("sending \(request.target) to \(harness.displayName) by hand")
+        startSession(request, for: job, on: harness)
     }
 
-    /// Starts a Codex session for `job`, off the main thread, as that takes
-    /// a few seconds, and remembers when, and which thread it is.
-    private func startSession(_ request: SessionRequest, for job: JobKey) {
-        guard let tool = installedCodexTool() else {
-            log("could not start a Codex session for \(request.target): the Codex app is not installed")
-            remember(.notSent(reason: "Codex not installed"), for: job)
-            return
-        }
-        sending.insert(job)
-        changed()
-        Thread { [weak self] in
-            let started = Result {
-                try startCodexSession(tool: tool, request) { url in
-                    DispatchQueue.main.async { wakeInCodex(url) }
+    /// Starts a session on `harness` for `job`, off the main thread, and
+    /// remembers when and its identifier.
+    private func startSession(_ request: SessionRequest, for job: JobKey, on harness: Harness) {
+        guard sending[job] == nil else { return }
+        let run: () async -> Result<String, Error>
+        switch harness {
+        case .codex:
+            guard let tool = installedCodexTool() else {
+                log("could not start a Codex session for \(request.target): the Codex app is not installed")
+                remember(.notSent(reason: "Codex not installed"), harness: .codex, for: job)
+                return
+            }
+            // Codex spawning blocks on posix_spawn, pipe reads, and waitpid, so
+            // run it on a dedicated OS thread rather than the cooperative pool.
+            run = {
+                await withCheckedContinuation { continuation in
+                    Thread {
+                        let result = Result {
+                            try startCodexSession(tool: tool, request) { url in
+                                DispatchQueue.main.async { wakeInCodex(url) }
+                            }
+                        }
+                        continuation.resume(returning: result)
+                    }.start()
                 }
             }
-            DispatchQueue.main.async { self?.sessionStarted(request, for: job, started) }
-        }.start()
+        case .gemini:
+            run = {
+                await Task.detached {
+                    do {
+                        return .success(try await startGeminiSession(request))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+            }
+        }
+        sending[job] = harness
+        changed()
+        Task { @MainActor [weak self] in
+            let started = await run()
+            self?.sessionStarted(request, for: job, on: harness, started)
+        }
     }
 
-    private func sessionStarted(_ request: SessionRequest, for job: JobKey, _ started: Result<String, Error>) {
-        sending.remove(job)
+    private func sessionStarted(_ request: SessionRequest, for job: JobKey, on harness: Harness,
+                                _ started: Result<String, Error>) {
+        sending[job] = nil
         switch started {
-        case .success(let thread):
-            log("started the Codex session \(thread) for \(request.target)")
-            remember(.sent(thread: thread), for: job)
+        case .success(let id):
+            log("started the \(harness.displayName) session \(id) for \(request.target)")
+            remember(.sent(id: id), harness: harness, for: job)
         case .failure(let error):
-            log("could not start a Codex session for \(request.target): \(error)")
-            remember(.notSent(reason: "Codex failed to start"), for: job)
+            log("could not start a \(harness.displayName) session for \(request.target): \(error)")
+            let reason: String
+            if case GeminiSessionError.notRunning = error {
+                reason = "Gemini not running"
+            } else {
+                reason = "\(harness.displayName) failed to start"
+            }
+            remember(.notSent(reason: reason), harness: harness, for: job)
         }
     }
 
@@ -404,7 +449,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let indicator = Indicator(connected: connected, defaultBranchesRed: watch.defaultBranchesRed,
                                   running: watch.runningCount(defaultBranchesOnly: !includesPullRequests),
                                   failing: watch.failingJobCount,
-                                  paused: !startsSessions || configuration?.codex == nil)
+                                  paused: !startsSessions || configuration?.sessions == nil,
+                                  harness: configuration?.sessions?.harness)
         guard indicator != shown else { return }
         shown = indicator
         indicator.show(on: button)
@@ -412,8 +458,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setStartsSessions(_ starts: Bool) {
         startsSessions = starts
-        log(starts ? "Codex sessions resumed" : "Codex sessions paused")
+        log(starts ? "automatic sessions resumed" : "automatic sessions paused")
         changed()
+    }
+
+    private func setHarness(_ harness: Harness) {
+        guard let current = configuration?.sessions?.harness, current != harness else { return }
+        do {
+            var settings = try Settings(
+                text: String(contentsOf: configurationURL, encoding: .utf8),
+                name: configurationURL.lastPathComponent)
+            guard settings.sessions != nil else { return }
+            settings.sessions?.harness = harness
+            let updated = try Configuration(settings, name: configurationURL.lastPathComponent)
+            try settings.text.write(to: configurationURL, atomically: true, encoding: .utf8)
+            configuration = updated
+            if settingsWindow.isVisible {
+                settingsWindow.selectedHarness = harness
+            }
+            log("automatic sessions switched to \(harness.displayName)")
+            changed()
+        } catch {
+            log("cannot save session harness: \(error)")
+        }
     }
 
     // MARK: The dashboard
@@ -471,7 +538,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             lateness: lateness,
             deliveryProblem: deliveryProblem, refreshing: refreshing, refreshProgress: refreshProgress,
             refreshProblem: awaitingToken ? "Waiting for the login shell to give a GitHub token" : refreshProblem,
-            sessions: configuration?.codex == nil ? nil : startsSessions, codex: configuration?.codex,
+            sessions: configuration?.sessions == nil ? nil : startsSessions,
+            sessionSettings: configuration?.sessions,
             records: records, sending: sending, includesPullRequests: includesPullRequests, showsRunners: showsRunners,
             runners: runners.filter { watch.owners.isEmpty || watch.owners.contains($0.key) }
                 .sorted { $0.key < $1.key }.flatMap(\.value),
@@ -518,7 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Quiet repositories are read when they are red, so that what made
         // them so can be found to be gone.
         let red = Set(watch.redWorkflowBranches.map(\.repository))
-        // So that each failure can be sent to Codex by hand.
+        // So that each failure can be sent by hand.
         let missing = watch.unknownFailingRuns
         let lookup = token()
         Task { @MainActor [weak self] in
@@ -584,8 +652,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // What was read starts nothing, since sessions and planes are
             // for what happens while cibar listens; but a failure delivered
             // while reading, of a run cibar had not yet heard of, did.
-            respond(to: responses(to: Changes(turns: [], failures: failures), codex: configuration?.codex,
-                                  paused: !startsSessions, records: records).sessions)
+            respond(to: responses(to: Changes(turns: [], failures: failures), sessions: configuration?.sessions,
+                                  paused: !startsSessions, records: records).sessions,
+                    on: configuration?.sessions?.harness)
             save()
         }
         if refreshAgain {

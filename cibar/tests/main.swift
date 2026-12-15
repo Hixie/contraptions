@@ -1,10 +1,11 @@
 import AppKit
 import SwiftUI
 import Network
+import SQLite3
 
 // Tests for reading the configuration, reading deliveries from the relay,
-// following jobs and runs from deliveries, and running Codex sessions. Run
-// them with `make test`.
+// following jobs and runs from deliveries, and running Gemini and Codex
+// sessions. Run them with `make test`.
 
 var failures = 0
 
@@ -113,9 +114,10 @@ do {
     expect(configuration.host == "relay.example.com" && configuration.port == 8081,
            "the relay's host and port are read from its address")
     expect(configuration.owners == ["octo", "other"], "owners are split on commas and trimmed")
-    expect(configuration.codex?.folder.path == NSHomeDirectory() + "/projects",
-           "a relative folder is taken from the home folder")
-    expect(configuration.codex?.prompt == "Fix {branch}.\n\n{report} \\n",
+    expect(configuration.sessions?.harness == .codex
+           && configuration.sessions?.folder.path == NSHomeDirectory() + "/projects",
+           "a legacy codex section uses Codex and a relative folder is taken from the home folder")
+    expect(configuration.sessions?.prompt == "Fix {branch}.\n\n{report} \\n",
            "\\n in a value is a line break, and \\\\ a backslash")
 } catch {
     expect(false, "a valid configuration is read: \(error)")
@@ -126,12 +128,14 @@ do {
     expect(configuration.host == "[::1]" && configuration.port == 9,
            "an address splits at its last colon")
     expect(configuration.owners.isEmpty, "no owners means every owner")
-    expect(configuration.codex?.folder.path == NSHomeDirectory() + "/x"
-           && configuration.codex?.prompt == defaultCodexPrompt,
-           "a codex section without a request uses the default request, and ~ is the home folder")
-    var codexChanged = configuration
-    codexChanged.codex = nil
-    expect(configuration.connectsLike(codexChanged), "changing only what Codex is sent connects to the relay alike")
+    expect(configuration.sessions?.harness == .codex
+           && configuration.sessions?.folder.path == NSHomeDirectory() + "/x"
+           && configuration.sessions?.prompt == defaultSessionPrompt,
+           "a legacy codex section without a request uses the default request, and ~ is the home folder")
+    var sessionsChanged = configuration
+    sessionsChanged.sessions = nil
+    expect(configuration.connectsLike(sessionsChanged),
+           "changing only what sessions are sent connects to the relay alike")
     for change in [{ (c: inout Configuration) in c.host = "other" }, { $0.port = 10 }, { $0.owners = ["octo"] }] {
         var changed = configuration
         change(&changed)
@@ -139,7 +143,16 @@ do {
                "changing the relay or the owners needs a new connection: \(changed)")
     }
     let without = try Configuration(text: "[relay]\naddress = h:1\n")
-    expect(without.codex == nil, "without a codex section, no sessions are started")
+    expect(without.sessions == nil, "without a sessions or codex section, no sessions are started")
+
+    let gemini = try Configuration(text: "[relay]\naddress = h:1\n[sessions]\nharness = Gemini\nfolder = ~/cf\n")
+    expect(gemini.sessions?.harness == .gemini
+           && gemini.sessions?.folder.path == NSHomeDirectory() + "/cf"
+           && gemini.sessions?.prompt == defaultSessionPrompt,
+           "a [sessions] section selects its harness case-insensitively")
+    let omittedHarness = try Configuration(text: "[relay]\naddress = h:1\n[sessions]\nfolder = ~/cf\n")
+    expect(omittedHarness.sessions?.harness == .gemini,
+           "a [sessions] section without harness defaults to Gemini")
 } catch {
     expect(false, "a minimal configuration is read: \(error)")
 }
@@ -153,6 +166,9 @@ for (text, problem) in [
     ("[relays]\naddress = h:1\n", "there is no section [relays]"),
     ("address = h:1\n", "address is not in a section"),
     ("[relay]\naddress h:1\n", "expected `key = value`"),
+    ("[relay]\naddress = h:1\n[sessions]\nharness = other\n", "unknown harness 'other'"),
+    ("[relay]\naddress = h:1\n[sessions]\nharness =\n", "unknown harness ''"),
+    ("[relay]\naddress = h:1\n[sessions]\nharness = gemini\n[codex]\nfolder = ~\n", "sets both [sessions] and [codex]"),
 ] {
     do {
         _ = try Configuration(text: text)
@@ -826,7 +842,7 @@ do {
     expect(false, "deliveries are read: \(error)")
 }
 
-// MARK: - Codex sessions
+// MARK: - Sessions (Gemini and Codex)
 
 let failure = Failure(job: "test (1/2)", url: "https://example.com/job/1", context: Transition(
     workflowBranch: WorkflowBranch(repository: "octo/repo", workflow: "CI", path: "", branch: "fix/{report}"),
@@ -851,8 +867,12 @@ expect(expand("{report}", for: failure) == """
 var told = failure
 told.failedBefore = ["lint"]
 told.passedURL = "https://github.com/octo/repo/actions/runs/5"
-let earlier = CodexRecord(job: JobKey(workflowBranch: failure.context.workflowBranch, job: "lint"), at: Date(), outcome: .sent(thread: "t-1"))
-let elsewhere = CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "test (1/2)"), at: Date(), outcome: .sent(thread: "t-2"))
+let earlier = SessionRecord(job: JobKey(workflowBranch: failure.context.workflowBranch, job: "lint"), at: Date(),
+                            harness: .codex, outcome: .sent(id: "t-1"))
+let earlierGemini = SessionRecord(job: JobKey(workflowBranch: failure.context.workflowBranch, job: "lint"), at: Date(),
+                                  harness: .gemini, outcome: .sent(id: "conv-1"))
+let elsewhere = SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "test (1/2)"), at: Date(),
+                              harness: .codex, outcome: .sent(id: "t-2"))
 expect(expand("{report}", for: told, records: [earlier, elsewhere]) == """
        Failed: test (1/2): https://example.com/job/1
        Failing on this branch:
@@ -864,6 +884,16 @@ expect(expand("{report}", for: told, records: [earlier, elsewhere]) == """
        Started by: push
        """, "the report says which failures were sent to Codex already, which failed before the job was made, "
        + "and which run passed the same commit, and nothing of sessions elsewhere")
+expect(expand("{report}", for: told, records: [earlierGemini, elsewhere]) == """
+       Failed: test (1/2): https://example.com/job/1
+       Failing on this branch:
+       - lint: https://example.com/job/0 (already sent to a Gemini session: conv-1)
+       - test (1/2): https://example.com/job/1
+       Failed earlier in the same run, before this job was made, so this job may need them: lint
+       The same workflow passed the same commit on this branch: https://github.com/octo/repo/actions/runs/5
+       Commit: abc123
+       Started by: push
+       """, "the report names the Gemini conversation ID when a failure was already sent to Gemini")
 
 /// A stand-in for the Codex command-line tool, which records how it is run,
 /// with its folder, and what it is sent, and answers as `codex app-server`
@@ -1004,18 +1034,57 @@ do {
            && !FileManager.default.fileExists(atPath: url.path),
            "a file that cannot be read is moved aside, so that saving does not replace it")
     let sessions = folder.appendingPathComponent("sessions.json")
-    let sent = [CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "test"), at: Date(timeIntervalSince1970: 9),
-                            outcome: .sent(thread: "t")),
-                CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: Date(timeIntervalSince1970: 10),
-                            outcome: .notSent(reason: "Codex paused"))]
-    expect(readState(from: sessions, or: [CodexRecord]()).isEmpty, "with nothing saved, nothing is known")
+    let sent = [
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "test"), at: Date(timeIntervalSince1970: 9),
+                      harness: .codex, outcome: .sent(id: "t")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "deploy"), at: Date(timeIntervalSince1970: 9.5),
+                      harness: .gemini, outcome: .sent(id: "conv-1")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: Date(timeIntervalSince1970: 10),
+                      harness: .codex, outcome: .notSent(reason: "Codex paused")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "fmt"), at: Date(timeIntervalSince1970: 11),
+                      harness: nil, outcome: .notSent(reason: "sessions not set up")),
+    ]
+    expect(readState(from: sessions, or: [SessionRecord]()).isEmpty, "with nothing saved, nothing is known")
     write(sent, to: sessions)
-    expect(readState(from: sessions, or: [Readable<CodexRecord>]()).compactMap(\.element) == sent,
+    expect(readState(from: sessions, or: [Readable<SessionRecord>]()).compactMap(\.element) == sent,
            "what cibar did about each job, sent or not, is read back exactly")
-    let entries = try! JSONSerialization.jsonObject(with: Data(contentsOf: sessions)) as! [Any]
-    try! JSONSerialization.data(withJSONObject: [["from": "a later cibar"]] + entries).write(to: sessions)
-    expect(readState(from: sessions, or: [Readable<CodexRecord>]()).compactMap(\.element) == sent,
-           "a record that cannot be read is left out, and the rest kept")
+    // Backwards compatibility with legacy Codex-only sessions.json records
+    // (no harness field, outcome.sent.thread instead of outcome.sent.id).
+    let legacyEntries: [[String: Any]] = [
+        [
+            "job": ["workflowBranch": ["repository": "octo/repo", "workflow": "CI",
+                                       "path": ".github/workflows/CI.yml", "branch": "main"], "job": "test"],
+            "at": 9,
+            "outcome": ["sent": ["thread": "legacy-thread"]],
+        ],
+        [
+            "job": ["workflowBranch": ["repository": "octo/repo", "workflow": "CI",
+                                       "path": ".github/workflows/CI.yml", "branch": "main"], "job": "lint"],
+            "at": 10,
+            "outcome": ["notSent": ["reason": "Codex paused"]],
+        ],
+    ]
+    try! JSONSerialization.data(withJSONObject: legacyEntries).write(to: sessions)
+    let legacyRead = readState(from: sessions, or: [Readable<SessionRecord>]()).compactMap(\.element)
+    expect(legacyRead == [
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "test"), at: Date(timeIntervalSinceReferenceDate: 9),
+                      harness: .codex, outcome: .sent(id: "legacy-thread")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: Date(timeIntervalSinceReferenceDate: 10),
+                      harness: .codex, outcome: .notSent(reason: "Codex paused")),
+    ] && legacyRead.first?.url?.absoluteString == "codex://threads/legacy-thread",
+           "legacy Codex-only sessions.json entries decode as Codex records: \(legacyRead)")
+
+    let entries = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(sent)) as! [Any]
+    let unknownHarness: [String: Any] = [
+        "job": ["workflowBranch": ["repository": "octo/repo", "workflow": "CI", "path": "ci.yml",
+                                   "branch": "main"], "job": "x"],
+        "at": 12,
+        "harness": "future",
+        "outcome": ["sent": ["id": "x"]],
+    ]
+    try! JSONSerialization.data(withJSONObject: [["from": "a later cibar"], unknownHarness] + entries).write(to: sessions)
+    expect(readState(from: sessions, or: [Readable<SessionRecord>]()).compactMap(\.element) == sent,
+           "a record that cannot be read or uses an unknown harness is left out, and the rest kept")
 }
 
 // MARK: - Deliveries that overlap or go astray
@@ -1138,7 +1207,8 @@ do {
 // MARK: - What failures and turns call for
 
 do {
-    let codex = CodexSettings(folder: URL(fileURLWithPath: "/work"), prompt: "Fix {job} on {branch}.")
+    let sessionSettings = SessionSettings(harness: .gemini, folder: URL(fileURLWithPath: "/work"),
+                                          prompt: "Fix {job} on {branch}.")
     func onMain(_ failure: Failure) -> Failure {
         var failure = failure
         failure.context.workflowBranch.branch = "main"
@@ -1164,7 +1234,7 @@ do {
     rollUp.job = "status"
     rollUp.failedBefore = ["test (1/2)"]
     let all = Changes(turns: changes.turns, failures: changes.failures + [rollUp])
-    let (sessions, planes) = responses(to: all, codex: codex)
+    let (sessions, planes) = responses(to: all, sessions: sessionSettings)
     let fix = SessionRequest(target: "repo CI on main: test (1/2)", prompt: "Fix test (1/2) on main.",
                              folder: URL(fileURLWithPath: "/work"))
     let build = SessionRequest(target: "repo CI on main: build", prompt: "Fix build on main.",
@@ -1182,14 +1252,18 @@ do {
     expect(planes.map(\.text) == ["repo CI is red", "repo CI is green"],
            "every turn on a default branch by a run a push started calls for a plane: \(planes.map(\.text))")
     expect(planes.map(\.red) == [true, false], "the plane is red or green as the workflow turned")
-    let reasons = { (codex: CodexSettings?, paused: Bool) in
-        responses(to: Changes(failures: [main]), codex: codex, paused: paused).sessions.map(\.response)
+    let reasons = { (settings: SessionSettings?, paused: Bool) in
+        responses(to: Changes(failures: [main]), sessions: settings, paused: paused).sessions.map(\.response)
     }
-    var blank = codex
+    var blank = sessionSettings
     blank.prompt = " \n"
-    expect(reasons(nil, false) == [.skip("Codex not set up")] && reasons(codex, true) == [.skip("Codex paused")]
+    var codexSettings = sessionSettings
+    codexSettings.harness = .codex
+    expect(reasons(nil, false) == [.skip("sessions not set up")]
+           && reasons(sessionSettings, true) == [.skip("Gemini paused", harness: .gemini)]
+           && reasons(codexSettings, true) == [.skip("Codex paused", harness: .codex)]
            && reasons(blank, false) == [.skip("request is empty")],
-           "without Codex settings, while sessions are paused, or with an empty request, no session is started, "
+           "without session settings, while sessions are paused, or with an empty request, no session is started, "
            + "and the failure says why")
     let watch = Watch()
     _ = try watch.handle(event: "workflow_run", body: run(1, status: "in_progress"))
@@ -1200,29 +1274,266 @@ do {
     _ = try watch.handle(event: "workflow_job", body: job(20, run: 2, name: "test", status: "completed",
                                                           conclusion: "failure"))
     let test = JobKey(workflowBranch: on("CI"), job: "test")
-    expect(handSentRequest(for: test, in: watch, codex: codex, records: [])
+    expect(handSentRequest(for: test, in: watch, sessions: sessionSettings, records: [])
                == SessionRequest(target: "repo CI on main: test", prompt: "Fix test on main.",
                                  folder: URL(fileURLWithPath: "/work")),
            "a failing job sent by hand starts a session, though sessions may be paused")
-    expect(handSentRequest(for: JobKey(workflowBranch: on("Target"), job: "test"), in: watch, codex: codex,
-                           records: []) == nil
-           && handSentRequest(for: test, in: watch, codex: nil, records: []) == nil
-           && handSentRequest(for: JobKey(workflowBranch: on("CI"), job: "lint"), in: watch, codex: codex,
-                              records: []) == nil
-           && handSentRequest(for: test, in: watch, codex: codex,
-                              records: [CodexRecord(job: test, at: Date(), outcome: .sent(thread: "t"))]) == nil,
-           "a failure strangers could word, a job that is not failing, one already sent, or one without Codex "
-           + "settings, cannot be sent by hand")
+    expect(handSentRequest(for: JobKey(workflowBranch: on("Target"), job: "test"), in: watch,
+                           sessions: sessionSettings, records: []) == nil
+           && handSentRequest(for: test, in: watch, sessions: nil, records: []) == nil
+           && handSentRequest(for: JobKey(workflowBranch: on("CI"), job: "lint"), in: watch,
+                              sessions: sessionSettings, records: []) == nil
+           && handSentRequest(for: test, in: watch, sessions: sessionSettings,
+                              records: [SessionRecord(job: test, at: Date(), harness: .codex,
+                                                      outcome: .sent(id: "t"))]) == nil
+           && handSentRequest(for: test, in: watch, sessions: sessionSettings,
+                              records: [SessionRecord(job: test, at: Date(), harness: .gemini,
+                                                      outcome: .sent(id: "conv"))]) == nil,
+           "a failure strangers could word, a job that is not failing, one already sent to either harness, or "
+           + "one without session settings, cannot be sent by hand")
     _ = try watch.handle(event: "workflow_run", body: run(3, branch: "feature", status: "in_progress"))
     _ = try watch.handle(event: "workflow_job", body: job(30, run: 3, name: "test", status: "completed",
                                                           conclusion: "failure"))
     expect(watch.failure(of: "test", on: on("CI", "feature")) != nil
-           && handSentRequest(for: JobKey(workflowBranch: on("CI", "feature"), job: "test"), in: watch, codex: codex,
-                              records: []) == nil
+           && handSentRequest(for: JobKey(workflowBranch: on("CI", "feature"), job: "test"), in: watch,
+                              sessions: sessionSettings, records: []) == nil
            && !watch.state.failedRuns.map(\.run).contains(3),
            "a failure off a default branch cannot be sent by hand, and what its run said is not saved")
 } catch {
     expect(false, "deliveries are read: \(error)")
+}
+
+// MARK: - Antigravity (Gemini) sessions
+
+/// Records HTTP requests and answers them for `startGeminiSession` tests.
+final class StandInAntigravity: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) static var handler: ((URLRequest, Data?) -> Result<(Int, Data), Error>)?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var bodyData = request.httpBody
+        if bodyData == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            var collected = Data()
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                collected.append(buffer, count: read)
+            }
+            bodyData = collected
+        }
+        let handler = Self.lock.withLock { Self.handler }
+        let outcome = handler?(request, bodyData) ?? .success((500, Data()))
+        switch outcome {
+        case .success(let (status, data)):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
+                                           headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case .failure(let error):
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+do {
+    let folder = temporaryFolder()
+    let daemon = folder.appendingPathComponent("daemon", isDirectory: true)
+    try! FileManager.default.createDirectory(at: daemon, withIntermediateDirectories: true)
+
+    // Hub discovery ignores dead PIDs, malformed/invalid hubs, and non-hub files and picks the newest live hub.
+    try! Data(#"{"pid": 111, "httpPort": 1111, "csrfToken": "dead-token"}"#.utf8)
+        .write(to: daemon.appendingPathComponent("hub_1111.json"))
+    try! Data(#"{"pid": 222, "httpPort": 2222, "csrfToken": "live-old"}"#.utf8)
+        .write(to: daemon.appendingPathComponent("hub_2222.json"))
+    try! Data(#"{"pid": 333, "httpPort": 3333, "csrfToken": "live-new"}"#.utf8)
+        .write(to: daemon.appendingPathComponent("hub_3333.json"))
+    try! Data(#"{"pid": 444, "httpPort": 4444, "csrfToken": "ignored"}"#.utf8)
+        .write(to: daemon.appendingPathComponent("other_4444.json"))
+    try! Data("{not json".utf8).write(to: daemon.appendingPathComponent("hub_bad.json"))
+    try! Data(#"{"pid": 333, "httpPort": 0, "csrfToken": "zero-port"}"#.utf8)
+        .write(to: daemon.appendingPathComponent("hub_0.json"))
+    try! Data(#"{"pid": 333, "httpPort": 70000, "csrfToken": "high-port"}"#.utf8)
+        .write(to: daemon.appendingPathComponent("hub_70000.json"))
+    try! Data(#"{"pid": 333, "httpPort": 5555, "csrfToken": ""}"#.utf8)
+        .write(to: daemon.appendingPathComponent("hub_5555.json"))
+    try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)],
+                                           ofItemAtPath: daemon.appendingPathComponent("hub_2222.json").path)
+    try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 200)],
+                                           ofItemAtPath: daemon.appendingPathComponent("hub_3333.json").path)
+
+    let liveHubs = runningAntigravityHubs(in: daemon) { $0 == 222 || $0 == 333 }
+    expect(liveHubs.map(\.httpPort) == [3333, 2222],
+           "hub discovery skips dead PIDs, invalid entries, and non-hub files and orders live hubs newest first: \(liveHubs)")
+    expect(runningAntigravityHubs(in: daemon) { _ in false }.isEmpty,
+           "no hubs are returned when every recorded PID is dead")
+
+    // Project ID resolution matches workspace_uris after symlink and trailing-slash normalization.
+    let realWorkspace = folder.appendingPathComponent("real-workspace", isDirectory: true)
+    try! FileManager.default.createDirectory(at: realWorkspace, withIntermediateDirectories: true)
+    let symlinkWorkspace = folder.appendingPathComponent("link-workspace", isDirectory: true)
+    try! FileManager.default.createSymbolicLink(at: symlinkWorkspace, withDestinationURL: realWorkspace)
+    let otherFolder = folder.appendingPathComponent("unrelated", isDirectory: true)
+    try! FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: true)
+
+    let dbURL = folder.appendingPathComponent("conversation_summaries.db")
+    expect(resolveAntigravityProjectID(for: realWorkspace, databaseURL: dbURL) == nil,
+           "missing database yields nil projectId")
+
+    // Corrupt non-SQLite database returns nil cleanly.
+    let corruptDB = folder.appendingPathComponent("corrupt.db")
+    try! Data("not a sqlite db".utf8).write(to: corruptDB)
+    expect(resolveAntigravityProjectID(for: realWorkspace, databaseURL: corruptDB) == nil,
+           "corrupt database yields nil projectId")
+
+    // Database missing conversation_summaries table returns nil cleanly.
+    let emptyDB = folder.appendingPathComponent("empty.db")
+    var emptyHandle: OpaquePointer?
+    expect(sqlite3_open(emptyDB.path, &emptyHandle) == SQLITE_OK, "empty sqlite database opens")
+    sqlite3_close(emptyHandle)
+    expect(resolveAntigravityProjectID(for: realWorkspace, databaseURL: emptyDB) == nil,
+           "database without conversation_summaries table yields nil projectId")
+
+    var db: OpaquePointer?
+    expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK, "test sqlite database opens")
+    let createSQL = """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            workspace_uris TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            last_modified_time TEXT NOT NULL
+        );
+        """
+    expect(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK, "test table created")
+    let realURI = realWorkspace.absoluteString + "/"
+    let insertSQL = """
+        INSERT INTO conversation_summaries VALUES
+            ('c1', '["file:///some/other","\(realURI)"]', 'proj-old', '2026-01-01T00:00:00Z'),
+            ('c2', '["\(realURI)"]', 'proj-new', '2026-02-01T00:00:00Z'),
+            ('c3', '["file:///empty"]', '', '2026-03-01T00:00:00Z'),
+            ('c4', 'not-json', 'proj-bad-json', '2026-04-01T00:00:00Z'),
+            ('c5', '["https://example.com/repo"]', 'proj-http', '2026-05-01T00:00:00Z');
+        """
+    expect(sqlite3_exec(db, insertSQL, nil, nil, nil) == SQLITE_OK, "test rows inserted")
+    sqlite3_close(db)
+
+    expect(resolveAntigravityProjectID(for: symlinkWorkspace, databaseURL: dbURL) == "proj-new",
+           "resolves most recent matching projectId across symlinks and trailing slashes")
+    expect(resolveAntigravityProjectID(for: otherFolder, databaseURL: dbURL) == nil,
+           "unmatched folder yields nil projectId")
+
+    // CreateConversation wire format and error handling.
+    let antigravitySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StandInAntigravity.self]
+        return URLSession(configuration: config)
+    }()
+
+    let capturedRequests = Record<URLRequest>()
+    let capturedBodies = Record<Data?>()
+    StandInAntigravity.handler = { req, body in
+        capturedRequests.add(req)
+        capturedBodies.add(body)
+        return .success((200, Data(#"{"conversation":{"id":"conv-abc"}}"#.utf8)))
+    }
+
+    let geminiRequest = SessionRequest(target: "repo CI on main: test", prompt: "Fix test.",
+                                       folder: symlinkWorkspace)
+    let created = awaited {
+        try await startGeminiSession(
+            geminiRequest, daemonFolder: daemon, databaseURL: dbURL,
+            isProcessAlive: { $0 == 333 }, session: antigravitySession)
+    }
+    let capturedRequest = capturedRequests.values.last
+    let capturedBody = (capturedBodies.values.last ?? nil).flatMap {
+        try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+    }
+    expect((try? created.get()) == "conv-abc"
+           && capturedRequest?.url?.absoluteString == "http://127.0.0.1:3333/product.v1.ConversationService/CreateConversation"
+           && capturedRequest?.httpMethod == "POST"
+           && capturedRequest?.value(forHTTPHeaderField: "Content-Type") == "application/json"
+           && capturedRequest?.value(forHTTPHeaderField: "Connect-Protocol-Version") == "1"
+           && capturedRequest?.value(forHTTPHeaderField: "x-antigravity-csrf-token") == "live-new"
+           && capturedBody?["title"] as? String == "repo CI on main: test"
+           && capturedBody?["projectId"] as? String == "proj-new"
+           && (capturedBody?["prompt"] as? [[String: Any]])?.first?["text"] as? String == "Fix test.",
+           "CreateConversation sends expected headers, endpoint, and JSON payload with resolved projectId")
+
+    // Multi-hub fallback: if newest live hub fails transport, falls back to the next live hub.
+    let portsTried = Record<Int>()
+    StandInAntigravity.handler = { req, _ in
+        let port = req.url?.port ?? 0
+        portsTried.add(port)
+        if port == 3333 {
+            return .failure(URLError(.cannotConnectToHost))
+        }
+        return .success((200, Data(#"{"conversation":{"id":"conv-fallback"}}"#.utf8)))
+    }
+    let fallbackResult = awaited {
+        try await startGeminiSession(
+            geminiRequest, daemonFolder: daemon, databaseURL: dbURL,
+            isProcessAlive: { $0 == 222 || $0 == 333 }, session: antigravitySession)
+    }
+    expect((try? fallbackResult.get()) == "conv-fallback" && portsTried.values == [3333, 2222],
+           "falls back to older live hub on transport error: \(portsTried.values)")
+
+    // Without a matching projectId, projectId is omitted and flat {"id": ...} still decodes.
+    StandInAntigravity.handler = { _, body in
+        capturedBodies.add(body)
+        return .success((200, Data(#"{"id":"conv-flat"}"#.utf8)))
+    }
+    let withoutProject = awaited {
+        try await startGeminiSession(
+            SessionRequest(target: "t", prompt: "p", folder: otherFolder),
+            daemonFolder: daemon, databaseURL: dbURL,
+            isProcessAlive: { $0 == 333 }, session: antigravitySession)
+    }
+    let flatBody = (capturedBodies.values.last ?? nil).flatMap {
+        try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+    }
+    expect((try? withoutProject.get()) == "conv-flat" && flatBody?["projectId"] == nil,
+           "CreateConversation omits projectId when unmatched and accepts top-level id")
+
+    // Dead PIDs fail with GeminiSessionError.notRunning.
+    let deadResult = awaited {
+        try await startGeminiSession(
+            geminiRequest, daemonFolder: daemon, databaseURL: dbURL,
+            isProcessAlive: { _ in false }, session: antigravitySession)
+    }
+    if case .failure(let error) = deadResult, case GeminiSessionError.notRunning = error {
+        // expected
+    } else {
+        expect(false, "dead Antigravity PIDs fail with GeminiSessionError.notRunning: \(deadResult)")
+    }
+
+    // Non-2xx status, malformed JSON, missing/empty id, and transport failure fail cleanly.
+    for (outcome, substring) in [
+        (Result<(Int, Data), Error>.success((403, Data("invalid csrf".utf8))), "403"),
+        (.success((200, Data("{not json".utf8))), "unreadable JSON"),
+        (.success((200, Data(#"{"conversation":{"id":""}}"#.utf8))), "no conversation ID"),
+        (.failure(URLError(.cannotConnectToHost)), "CreateConversation failed"),
+    ] {
+        StandInAntigravity.handler = { _, _ in outcome }
+        let failureResult = awaited {
+            try await startGeminiSession(
+                geminiRequest, daemonFolder: daemon, databaseURL: dbURL,
+                isProcessAlive: { $0 == 333 }, session: antigravitySession)
+        }
+        if case .failure(let error) = failureResult, case GeminiSessionError.failed(let message) = error {
+            expect(message.contains(substring),
+                   "error reports \(substring): \(message)")
+        } else {
+            expect(false, "expected GeminiSessionError.failed(\(substring)): \(failureResult)")
+        }
+    }
 }
 
 // MARK: - The settings window
@@ -1234,6 +1545,8 @@ do {
     window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
     settings.prompt.string = "first line\nsecond line"
     window.contentView?.layoutSubtreeIfNeeded()
+    expect(settings.grid?.cell(for: settings.harnessPopup) != nil,
+           "settings window places the harness dropdown in its grid")
     for text in [settings.prompt] {
         let label = text.enclosingScrollView.flatMap { settings.grid?.cell(for: $0)?.row?.cell(at: 0).contentView }
         let firstLine = text.layoutManager.map { text.textContainerOrigin.y + $0.defaultBaselineOffset(for: text.font!) }
@@ -1253,18 +1566,31 @@ do {
     let url = temporaryFolder().appendingPathComponent("config.ini")
     var settings = Settings()
     settings.address = "relay.example.com:8081"
-    settings.codex?.prompt = "Fix {job}."
+    settings.sessions?.harness = .codex
+    settings.sessions?.prompt = "Fix {job}."
     settings.maximums = ["autoscaled": "300"]
     try settings.text.write(to: url, atomically: true, encoding: .utf8)
     let window = SettingsWindow(url: url, startsSessions: { false }, setStartsSessions: { _ in })
     var saves = 0
     window.onSave = { saves += 1 }
     window.fillIn()
+    expect(window.selectedHarness == .codex
+           && window.harnessPopup.itemTitles == ["Gemini", "Codex"],
+           "settings window dropdown lists Gemini and Codex and loads saved harness")
+    window.selectedHarness = .gemini
     window.prompt.string = "Fix {job} now."
     window.save()
-    settings.codex?.prompt = "Fix {job} now."
+    settings.sessions?.harness = .gemini
+    settings.sessions?.prompt = "Fix {job} now."
     expect(try Settings(text: String(contentsOf: url, encoding: .utf8)) == settings,
-           "saving the settings window changes what it shows, and keeps the maximums, which it does not")
+           "saving the settings window changes what it shows, including harness, and keeps the maximums")
+    let legacyURL = temporaryFolder().appendingPathComponent("legacy.ini")
+    try "[relay]\naddress = relay.example.com:8081\n[codex]\nfolder = ~/work\n".write(
+        to: legacyURL, atomically: true, encoding: .utf8)
+    let legacyWindow = SettingsWindow(url: legacyURL, startsSessions: { true }, setStartsSessions: { _ in })
+    legacyWindow.fillIn()
+    expect(legacyWindow.selectedHarness == .codex,
+           "a legacy [codex] file opens with Codex selected in the dropdown")
     let misspelt = settings.text.replacingOccurrences(of: "prompt", with: "promt")
     try misspelt.write(to: url, atomically: true, encoding: .utf8)
     window.save()
@@ -1295,11 +1621,17 @@ do {
     settings.maximums = ["GitHub-hosted": "500", "autoscaled": "300", "macos-*": "50"]
     settings.address = "relay.example.com:8081"
     settings.owners = "octo, other"
-    settings.codex = Settings.Codex(folder: "~/work", prompt: "Fix {job}.\n\nC:\\path\\n is not a break")
+    settings.sessions = Settings.Sessions(harness: .codex, folder: "~/work",
+                                          prompt: "Fix {job}.\n\nC:\\path\\n is not a break")
     let read = try Settings(text: settings.text)
     expect(read == settings, "settings written to the file are read back exactly: \(read)")
+    var geminiSettings = settings
+    geminiSettings.sessions?.harness = .gemini
+    expect(try Settings(text: geminiSettings.text) == geminiSettings,
+           "Gemini settings round-trip through the file")
     let configuration = try Configuration(text: settings.text)
-    expect(configuration.codex?.prompt == "Fix {job}.\n\nC:\\path\\n is not a break"
+    expect(configuration.sessions?.harness == .codex
+           && configuration.sessions?.prompt == "Fix {job}.\n\nC:\\path\\n is not a break"
            && configuration.owners == ["octo", "other"],
            "a request with line breaks and backslashes survives the file")
     expect(configuration.maximums == ["github-hosted": 500, "autoscaled": 300, "macos-*": 50],
@@ -1321,14 +1653,18 @@ do {
         .appendingPathComponent("config.example.ini")
     expect(try Configuration(contentsOf: example).maximums["github-hosted"] == 500,
            "the example configuration can be used, and has maximums")
-    settings.codex?.prompt = ""
-    expect(try Settings(text: settings.text).codex?.prompt == "" && (try Configuration(settings)).codex?.prompt == "",
+    settings.sessions?.prompt = ""
+    expect(try Settings(text: settings.text).sessions?.prompt == ""
+           && (try Configuration(settings)).sessions?.prompt == "",
            "an empty request stays empty, in the file and as cibar uses it")
-    settings.codex = nil
-    expect(try Settings(text: settings.text).codex == nil && (try Configuration(text: settings.text)).codex == nil,
-           "settings without Codex sessions say so in the file")
-    expect(Settings().codex == Settings.Codex() && Settings().codex?.prompt == defaultCodexPrompt,
-           "new settings start Codex sessions with the default request")
+    settings.sessions = nil
+    expect(try Settings(text: settings.text).sessions == nil
+           && (try Configuration(text: settings.text)).sessions == nil,
+           "settings without sessions say so in the file")
+    expect(Settings().sessions == Settings.Sessions()
+           && Settings().sessions?.harness == .gemini
+           && Settings().sessions?.prompt == defaultSessionPrompt,
+           "new settings default to Gemini with the default request")
     do {
         _ = try Configuration(Settings(), name: "the settings")
         expect(false, "settings without a relay are refused")
@@ -1627,7 +1963,7 @@ do {
                == URL(string: "https://github.com/octo/repo/actions/runs/1/job/10")
            && state.failingJobs == 1,
            "the dashboard shows what fails on default branches, and nothing that fails elsewhere: \(state.failing)")
-    expect(state.failing.first?.jobs.first?.codex == nil, "a job cibar did nothing about has nothing recorded")
+    expect(state.failing.first?.jobs.first?.session == nil, "a job cibar did nothing about has nothing recorded")
     expect(state.failing.first?.jobs.first?.rerun == nil, "a failed job not run again says so")
     let again = Watch()
     _ = try again.turns(event: "workflow_run", body: run(1, status: "in_progress"), at: now)
@@ -1644,18 +1980,21 @@ do {
                url: URL(string: "https://github.com/octo/repo/actions/runs/2/job/20")!, running: false)],
            "a failed job queued or running in a later run is running again there, and another is not: \(rerun)")
     _ = try again.turns(event: "workflow_job", body: job(20, run: 2, name: "test", status: "in_progress"), at: now)
-    let codex = CodexSettings(folder: URL(fileURLWithPath: "/work"), prompt: "Fix {job}.")
+    let sessionSettings = SessionSettings(harness: .gemini, folder: URL(fileURLWithPath: "/work"),
+                                          prompt: "Fix {job}.")
     let unsent = DashboardState(
-        watch: again, at: now, connection: .connected, sessions: false, codex: codex,
-        records: [CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: now,
-                              outcome: .notSent(reason: "Codex paused"))],
-        sending: [JobKey(workflowBranch: on("CI"), job: "test")], includesPullRequests: false).failing.first?.jobs ?? []
-    expect(unsent.map(\.sendable) == [true, true] && unsent.map(\.sending) == [false, true]
-           && unsent.last?.rerun?.running == true,
-           "a failing job not sent to Codex, or that cibar missed, can be sent by hand, and one being sent "
-           + "says so: \(unsent)")
+        watch: again, at: now, connection: .connected, sessions: false, sessionSettings: sessionSettings,
+        records: [SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: now,
+                                harness: .gemini, outcome: .notSent(reason: "Gemini paused"))],
+        sending: [JobKey(workflowBranch: on("CI"), job: "test"): .gemini], includesPullRequests: false)
+    let unsentJobs = unsent.failing.first?.jobs ?? []
+    expect(unsent.harness == .gemini && unsentJobs.map(\.sendable) == [true, true]
+           && unsentJobs.map(\.sending) == [nil, .gemini]
+           && unsentJobs.last?.rerun?.running == true,
+           "a failing job not sent, or that cibar missed, can be sent by hand, and one being sent "
+           + "says which harness: \(unsentJobs)")
     expect(state.failing.first?.jobs.map(\.sendable) == [false],
-           "without Codex settings, nothing can be sent by hand")
+           "without session settings, nothing can be sent by hand")
     let sentWatch = Watch()
     _ = try sentWatch.turns(event: "workflow_run", body: run(1, status: "in_progress"), at: now)
     for (id, name) in [(10, "test"), (11, "build")] {
@@ -1666,20 +2005,26 @@ do {
     _ = try sentWatch.turns(event: "workflow_job", body: job(20, run: 2, name: "test", status: "completed",
                                                              conclusion: "failure"), at: now)
     let sessions = [
-        CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "test"), at: now - 60, outcome: .sent(thread: "a/b c")),
-        CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "build"), at: now - 600, outcome: .sent(thread: "b")),
-        CodexRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: now, outcome: .sent(thread: "not failing")),
-        CodexRecord(job: JobKey(workflowBranch: on("CI", "feature"), job: "test"), at: now, outcome: .sent(thread: "elsewhere")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "test"), at: now - 60, harness: .codex,
+                      outcome: .sent(id: "a/b c")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "build"), at: now - 600, harness: .gemini,
+                      outcome: .sent(id: "conv-b")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "lint"), at: now, harness: .codex,
+                      outcome: .sent(id: "not failing")),
+        SessionRecord(job: JobKey(workflowBranch: on("CI", "feature"), job: "test"), at: now, harness: .gemini,
+                      outcome: .sent(id: "elsewhere")),
     ]
-    let jobs = DashboardState(watch: sentWatch, at: now, connection: .connected, sessions: true, codex: codex,
-                              records: sessions, includesPullRequests: false).failing.first?.jobs ?? []
-    expect(jobs.map(\.name) == ["build", "test"] && jobs.map(\.codex) == [sessions[1], sessions[0]]
+    let jobs = DashboardState(watch: sentWatch, at: now, connection: .connected, sessions: true,
+                              sessionSettings: sessionSettings, records: sessions,
+                              includesPullRequests: false).failing.first?.jobs ?? []
+    expect(jobs.map(\.name) == ["build", "test"] && jobs.map(\.session) == [sessions[1], sessions[0]]
            && jobs.allSatisfy { !$0.sendable },
            "each failing job shows what cibar did about it, and nothing about another, and one already sent "
            + "cannot be sent again: \(jobs)")
-    let sent = jobs.last?.codex
-    expect(sent?.url?.absoluteString == "codex://threads/a/b%20c",
-           "a session opens in the Codex app at its thread: \(String(describing: sent?.url))")
+    expect(jobs.first?.session?.url == nil && jobs.first?.session?.sessionID == "conv-b",
+           "a Gemini session has no deep-link URL and keeps its conversation ID")
+    expect(jobs.last?.session?.url?.absoluteString == "codex://threads/a/b%20c",
+           "a Codex session opens in the Codex app at its thread: \(String(describing: jobs.last?.session?.url))")
     expect(state.branches.map { "\($0.repository) \($0.branch) \($0.red)" } == ["octo/repo main true"]
            && state.branches.first?.url?.absoluteString == "https://github.com/octo/repo/actions?query=branch:main",
            "the dashboard lists each default branch worth listing, opening its runs: \(state.branches)")
@@ -1846,7 +2191,17 @@ do {
     panel.tearOff()
     panel.cancelOperation(nil)
     expect(!panel.isTornOff && !panel.styleMask.contains(.titled), "and so does Escape")
-    for state in [state, disconnected, crowded] {
+    let codexSending = DashboardState(
+        watch: again, at: now, connection: .connected, sessions: true, sessionSettings: sessionSettings,
+        sending: [JobKey(workflowBranch: on("CI"), job: "test"): .codex], includesPullRequests: false)
+    expect(codexSending.failing.first?.jobs.last?.sending == .codex,
+           "dashboard records an in-flight Codex send")
+    let sentDashboard = DashboardState(watch: sentWatch, at: now, connection: .connected, sessions: true,
+                                       sessionSettings: sessionSettings, records: sessions,
+                                       includesPullRequests: false)
+    var codexUnsent = unsent
+    codexUnsent.harness = .codex
+    for state in [state, disconnected, crowded, unsent, codexUnsent, codexSending, sentDashboard] {
         let model = DashboardModel(state: state, actions: DashboardActions())
         let fitted = NSHostingController(rootView: DashboardView(model: model)).sizeThatFits(in: size)
         expect(fitted == size, "the dashboard fills its size exactly, whatever it shows: \(fitted)")

@@ -1,10 +1,10 @@
 import AppKit
 
 /// A window for editing the configuration file, and for starting and
-/// stopping Codex sessions. Saving checks the settings, writes the file, and
-/// tells `onSave`, keeping the settings it does not show as the file has them;
-/// settings that are wrong, or a file that cannot be read, are not written
-/// over, and the window says why.
+/// stopping automatic sessions. Saving checks the settings, writes the file,
+/// and tells `onSave`, keeping the settings it does not show as the file has
+/// them; settings that are wrong, or a file that cannot be read, are not
+/// written over, and the window says why.
 final class SettingsWindow: NSObject, NSWindowDelegate {
     var onSave: () -> Void = {}
     private let url: URL
@@ -13,8 +13,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let address = NSTextField()
     private let owners = NSTextField()
-    private let sessions = NSButton(checkboxWithTitle: "Start a Codex session for each failure on a default branch",
+    private let sessions = NSButton(checkboxWithTitle: "Automatically send main failures to",
                                     target: nil, action: nil)
+    let harnessPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let folder = NSTextField()
     let prompt = NSTextView()
     /// Where the settings and their labels are laid out.
@@ -24,10 +25,26 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     /// could not be.
     private var unread: Problem?
 
+    var selectedHarness: Harness {
+        get {
+            let index = harnessPopup.indexOfSelectedItem
+            return index >= 0 && index < Harness.allCases.count ? Harness.allCases[index] : .gemini
+        }
+        set {
+            if let index = Harness.allCases.firstIndex(of: newValue) {
+                harnessPopup.selectItem(at: index)
+            }
+        }
+    }
+
     init(url: URL, startsSessions: @escaping () -> Bool, setStartsSessions: @escaping (Bool) -> Void) {
         self.url = url
         self.startsSessions = startsSessions
         self.setStartsSessions = setStartsSessions
+        super.init()
+        harnessPopup.addItems(withTitles: Harness.allCases.map(\.displayName))
+        harnessPopup.controlSize = .small
+        harnessPopup.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     }
 
     var isVisible: Bool {
@@ -66,9 +83,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
         address.stringValue = settings.address
         owners.stringValue = settings.owners
-        let codex = settings.codex ?? Settings.Codex()
-        folder.stringValue = codex.folder
-        prompt.string = codex.prompt
+        let sessionsConfig = settings.sessions ?? Settings.Sessions()
+        selectedHarness = sessionsConfig.harness
+        folder.stringValue = sessionsConfig.folder
+        prompt.string = sessionsConfig.prompt
         sessions.state = startsSessions() ? .on : .off
         problem.stringValue = unread?.description ?? ""
     }
@@ -106,10 +124,14 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             + "{run_url}, {checks_url} and {report} are filled in. An empty request starts no session.")
         placeholders.textColor = .secondaryLabelColor
         problem.textColor = .systemRed
+        let sessionsRow = NSStackView(views: [sessions, harnessPopup])
+        sessionsRow.orientation = .horizontal
+        sessionsRow.alignment = .firstBaseline
+        sessionsRow.spacing = 6
         let grid = NSGridView(views: [
             [label("Relay:"), address],
             [label("Owners:"), owners],
-            [NSGridCell.emptyContentView, sessions],
+            [NSGridCell.emptyContentView, sessionsRow],
             [label("Session folder:"), folder],
             [label("Request:"), scrolling(prompt, height: 260)],
             [NSGridCell.emptyContentView, placeholders],
@@ -149,7 +171,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             var settings = try saved()
             settings.address = address.stringValue.trimmingCharacters(in: .whitespaces)
             settings.owners = owners.stringValue.trimmingCharacters(in: .whitespaces)
-            settings.codex = Settings.Codex(
+            settings.sessions = Settings.Sessions(
+                harness: selectedHarness,
                 folder: folder.stringValue.trimmingCharacters(in: .whitespaces),
                 prompt: prompt.string)
             _ = try Configuration(settings, name: "the settings")

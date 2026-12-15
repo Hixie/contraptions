@@ -25,13 +25,14 @@ func symbol(_ name: String, _ description: String, color: NSColor? = nil) -> NSI
 /// default branch is green, or a red cross, followed by how many jobs last
 /// failed on default branches, when one is red, or a warning triangle when
 /// cibar is not connected to the relay; then how many jobs are running; then,
-/// when no Codex sessions start, a pause sign.
+/// when no automatic sessions start, a pause sign.
 struct Indicator: Equatable {
     var connected: Bool
     var defaultBranchesRed: Bool
     var running: Int
     var failing: Int
     var paused: Bool
+    var harness: Harness? = nil
 
     func show(on button: NSButton) {
         if !connected {
@@ -64,13 +65,14 @@ struct Indicator: Equatable {
         add(connected && failing > 0 ? "  " : " ")
         add(symbol: "play.fill", "running")
         add(connected ? "\u{2009}\(running)" : "\u{2009}–")
+        let pausedText = harness.map { "\($0.displayName) sessions paused" } ?? "sessions paused"
         if paused {
             add("  ")
-            add(symbol: "pause.fill", "Codex sessions paused")
+            add(symbol: "pause.fill", pausedText)
         }
         button.attributedTitle = title
         button.toolTip = (connected
             ? "\(running) jobs running, \(failing) failing on default branches" : "not connected")
-            + (paused ? "; Codex sessions paused" : "")
+            + (paused ? "; \(pausedText)" : "")
     }
 }

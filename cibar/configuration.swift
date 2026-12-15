@@ -26,7 +26,7 @@ struct Problem: Error, CustomStringConvertible {
     let description: String
 }
 
-let defaultCodexPrompt = """
+let defaultSessionPrompt = """
     Select an appropriate worktree and fix the failing {job} job of the {workflow} workflow \
     on the {branch} branch of {repository}: {job_url}
 
@@ -36,15 +36,17 @@ let defaultCodexPrompt = """
 /// The settings as the configuration file holds them, each as the text the
 /// settings window edits.
 struct Settings: Equatable {
-    struct Codex: Equatable {
+    struct Sessions: Equatable {
+        var harness: Harness = .gemini
         var folder = "~"
-        var prompt = defaultCodexPrompt
+        var prompt = defaultSessionPrompt
     }
 
     var address = ""
     var owners = ""
-    /// The `[codex]` section's settings, or nothing when the file has none.
-    var codex: Codex? = Codex()
+    /// The `[sessions]` or `[codex]` section's settings, or nothing when
+    /// the file has neither.
+    var sessions: Sessions? = Sessions()
     /// How many jobs some kinds of runner can run at once, by name.
     var maximums: [String: String] = [:]
 
@@ -53,6 +55,7 @@ struct Settings: Equatable {
     static let keys: [String: Set<String>?] = [
         "relay": ["address"],
         "github": ["owners"],
+        "sessions": ["harness", "folder", "prompt"],
         "codex": ["folder", "prompt"],
         "maximums": nil,
     ]
@@ -96,8 +99,23 @@ struct Settings: Equatable {
         }
         address = values["relay"]?["address"] ?? ""
         owners = values["github"]?["owners"] ?? ""
-        codex = values["codex"].map {
-            Codex(folder: $0["folder"] ?? "~", prompt: $0["prompt"] ?? defaultCodexPrompt)
+        if values["sessions"] != nil && values["codex"] != nil {
+            throw Problem(description: "\(name) sets both [sessions] and [codex]")
+        }
+        if let section = values["sessions"] ?? values["codex"] {
+            let defaultHarness: Harness = values["sessions"] != nil ? .gemini : .codex
+            let harness = try section["harness"].map { raw in
+                guard let parsed = Harness(rawValue: raw.lowercased()) else {
+                    throw Problem(description: "\(name) has unknown harness '\(raw)' in [sessions]")
+                }
+                return parsed
+            } ?? defaultHarness
+            sessions = Sessions(
+                harness: harness,
+                folder: section["folder"] ?? "~",
+                prompt: section["prompt"] ?? defaultSessionPrompt)
+        } else {
+            sessions = nil
         }
         maximums = values["maximums"] ?? [:]
     }
@@ -117,18 +135,19 @@ struct Settings: Equatable {
             owners = \(escape(owners))
 
             """
-        if let codex {
+        if let sessions {
             text += """
 
-                # What to do when a job fails: the folder each Codex session starts
-                # in, and the request it is sent. An empty request starts no
-                # session. Without this section, no sessions start. In the request,
-                # \\n is a line break, \\\\ is a backslash, and {repository}, {branch},
-                # {workflow}, {job}, {job_url}, {event}, {sha}, {run_url},
+                # What to do when a job fails: the harness (gemini or codex), the folder
+                # each session starts in, and the request it is sent. An empty request
+                # starts no session. Without this section, no sessions start. In the
+                # request, \\n is a line break, \\\\ is a backslash, and {repository},
+                # {branch}, {workflow}, {job}, {job_url}, {event}, {sha}, {run_url},
                 # {checks_url} and {report} are filled in.
-                [codex]
-                folder = \(escape(codex.folder))
-                prompt = \(escape(codex.prompt))
+                [sessions]
+                harness = \(sessions.harness.rawValue)
+                folder = \(escape(sessions.folder))
+                prompt = \(escape(sessions.prompt))
 
                 """
         }
@@ -150,9 +169,10 @@ struct Settings: Equatable {
     }
 }
 
-/// What to do when something fails: start a Codex session in `folder`, and
-/// send it `prompt`, unless it is empty.
-struct CodexSettings: Equatable {
+/// What to do when something fails: start a session on `harness` in
+/// `folder`, and send it `prompt`, unless it is empty.
+struct SessionSettings: Equatable {
+    var harness: Harness
     var folder: URL
     var prompt: String
 }
@@ -163,9 +183,9 @@ struct Configuration: Equatable {
     var port: UInt16
     /// The repository owners whose deliveries count. Empty means every owner.
     var owners: Set<String>
-    /// What to do when something fails, or nothing when the file has no
-    /// `[codex]` section.
-    var codex: CodexSettings?
+    /// What to do when something fails, or nothing when the file has neither
+    /// `[sessions]` nor `[codex]`.
+    var sessions: SessionSettings?
     /// How many jobs some kinds of runner can run at once, by name, in
     /// lowercase.
     var maximums: [String: Int] = [:]
@@ -201,13 +221,14 @@ struct Configuration: Equatable {
         self.port = port
         owners = Set(settings.owners.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
-        codex = settings.codex.map { codex in
-            CodexSettings(
-                folder: URL(fileURLWithPath: NSString(string: codex.folder).expandingTildeInPath,
+        sessions = settings.sessions.map { sessions in
+            SessionSettings(
+                harness: sessions.harness,
+                folder: URL(fileURLWithPath: NSString(string: sessions.folder).expandingTildeInPath,
                             isDirectory: true,
                             relativeTo: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
                     .standardizedFileURL,
-                prompt: codex.prompt)
+                prompt: sessions.prompt)
         }
         for (runners, text) in settings.maximums {
             guard let maximum = Int(text), maximum > 0 else {

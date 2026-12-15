@@ -22,11 +22,11 @@ struct DashboardState: Equatable {
         var running: Bool
         var url: URL?
         /// What cibar did about the job, if it failed and cibar did anything.
-        var codex: CodexRecord? = nil
-        /// Whether, having failed and not been sent to Codex, it can be sent
-        /// by hand, and whether it is being sent.
+        var session: SessionRecord? = nil
+        /// Whether, having failed and not been sent, it can be sent by hand,
+        /// and which harness it is currently being sent to.
         var sendable = false
-        var sending = false
+        var sending: Harness? = nil
         /// The job in a later run, if, having failed, it is queued or
         /// running again.
         var rerun: Rerun? = nil
@@ -94,8 +94,10 @@ struct DashboardState: Equatable {
     var refreshing = false
     var refreshProgress: RefreshProgress?
     var refreshProblem: String?
-    /// Whether Codex sessions start, or nil when the settings have none.
+    /// Whether automatic sessions start, or nil when the settings have none.
     var sessions: Bool?
+    /// Which harness receives automatic sessions.
+    var harness: Harness = .gemini
     /// Whether what runs on branches other than default ones, such as pull
     /// requests', is shown and counted. What fails on them never is.
     var includesPullRequests = false
@@ -216,7 +218,8 @@ extension DashboardState {
     init(watch: Watch, at now: Date, connection: Connection, lateness: Lateness = Lateness(),
          deliveryProblem: String? = nil,
          refreshing: Bool = false, refreshProgress: RefreshProgress? = nil, refreshProblem: String? = nil,
-         sessions: Bool?, codex: CodexSettings? = nil, records: [CodexRecord] = [], sending: Set<JobKey> = [],
+         sessions: Bool?, sessionSettings: SessionSettings? = nil, records: [SessionRecord] = [],
+         sending: [JobKey: Harness] = [:],
          includesPullRequests: Bool,
          showsRunners: Bool = false, runners: [Runner] = [], larger: [LargerRunner] = [],
          maximums: [String: Int] = [:], runnersProblem: String? = nil) {
@@ -227,6 +230,7 @@ extension DashboardState {
         self.refreshProgress = refreshProgress
         self.refreshProblem = refreshProblem
         self.sessions = sessions
+        self.harness = sessionSettings?.harness ?? .gemini
         self.includesPullRequests = includesPullRequests
         self.showsRunners = showsRunners
         self.runnersProblem = runnersProblem
@@ -245,10 +249,10 @@ extension DashboardState {
                                        name: failure.name == wholeWorkflow ? "the run" : failure.name.abbreviatingHashes,
                                        running: false,
                                        url: URL(string: failure.url),
-                                       codex: record,
-                                       sendable: handSentRequest(for: key, in: watch, codex: codex,
+                                       session: record,
+                                       sendable: handSentRequest(for: key, in: watch, sessions: sessionSettings,
                                                                  records: records) != nil,
-                                       sending: sending.contains(key),
+                                       sending: sending[key],
                                        rerun: watch.rerun(of: failure.name, on: workflowBranch).flatMap { job in
                                            URL(string: job.url).map { Rerun(url: $0, running: job.running) }
                                        })
@@ -296,7 +300,9 @@ struct RefreshProgress: Equatable {
 /// What the dashboard's controls do.
 struct DashboardActions {
     var setSessions: (Bool) -> Void = { _ in }
-    var send: (JobKey) -> Void = { _ in }
+    var setHarness: (Harness) -> Void = { _ in }
+    var send: (JobKey, Harness) -> Void = { _, _ in }
+    var openSession: (SessionRecord) -> Void = { _ in }
     var showSettings: () -> Void = {}
     var flyBanners: () -> Void = {}
     var quit: () -> Void = {}
@@ -629,17 +635,30 @@ struct DashboardView: View {
     }
 
     private var sessionsSwitch: some View {
-        Toggle("Automatically send main failures to Codex", isOn: Binding(
-            get: { state.sessions ?? false },
-            set: { actions.setSessions($0) }))
-            .toggleStyle(SwitchFirst())
-            .lineLimit(1)
-            .disabled(state.sessions == nil)
-            .help(state.sessions == nil
-                  ? "The configuration file has no [codex] section, which says where sessions start and what "
-                    + "they are asked, so cibar starts none."
-                  : "Whether each job that fails on a default branch starts a Codex session to fix it as it "
-                    + "fails. A failure not sent can be sent by hand from its line.")
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Toggle("Automatically send main failures to", isOn: Binding(
+                get: { state.sessions ?? false },
+                set: { actions.setSessions($0) }))
+                .toggleStyle(SwitchFirst())
+                .lineLimit(1)
+            Picker("", selection: Binding(
+                get: { state.harness },
+                set: { actions.setHarness($0) })) {
+                ForEach(Harness.allCases, id: \.self) { harness in
+                    Text(harness.displayName).tag(harness)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .disabled(state.sessions == nil)
+        .help(state.sessions == nil
+              ? "The configuration file has no [sessions] or [codex] section, which says where sessions start "
+                + "and what they are asked, so cibar starts none."
+              : "Whether each job that fails on a default branch starts a \(state.harness.displayName) session "
+                + "to fix it as it fails. A failure not sent can be sent by hand from its line.")
     }
 
     /// The Running column's heading, which stays put as the column scrolls.
@@ -852,8 +871,8 @@ private struct FailingCard: View, Equatable {
                     .buttonStyle(.plain)
                     .help("Open the job on GitHub")
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        CodexLine(job: job, open: actions.open) {
-                            actions.send(JobKey(workflowBranch: failing.workflowBranch, job: job.id))
+                        SessionLine(job: job, openSession: actions.openSession) { harness in
+                            actions.send(JobKey(workflowBranch: failing.workflowBranch, job: job.id), harness)
                         }
                         if let rerun = job.rerun {
                             Button {
@@ -883,38 +902,56 @@ private struct FailingCard: View, Equatable {
     }
 }
 
-/// What cibar did about a job that failed: that it is sending it to Codex;
+/// What cibar did about a job that failed: that it is sending it;
 /// when it sent it, in words the system keeps up to date without the
-/// dashboard being drawn again, opening the session in the Codex app; or a
-/// button that sends it, if it can be sent; or why it was not sent.
-private struct CodexLine: View {
+/// dashboard being drawn again, opening the session in Codex or activating
+/// Antigravity; buttons that send it to Gemini or Codex, if it can be sent;
+/// or why it was not sent.
+private struct SessionLine: View {
     var job: DashboardState.Job
-    var open: (URL) -> Void
-    var send: () -> Void
+    var openSession: (SessionRecord) -> Void
+    var send: (Harness) -> Void
 
-    private var record: CodexRecord? { job.codex }
+    private var record: SessionRecord? { job.session }
 
     var body: some View {
-        if job.sending {
-            Text("sending to Codex…").font(.caption).foregroundStyle(.secondary)
-        } else if let record, let url = record.url {
+        if let sendingHarness = job.sending {
+            Text("sending to \(sendingHarness.displayName)…").font(.caption).foregroundStyle(.secondary)
+        } else if let record, let id = record.sessionID,
+                  (record.harness ?? .codex) == .gemini || record.url != nil {
+            let harness = record.harness ?? .codex
             let ago = Text(.currentDate, format: .reference(to: record.at, allowedFields: [.minute, .hour, .day, .week],
                                                             maxFieldCount: 1, thresholdField: .week))
             Button {
-                open(url)
+                openSession(record)
             } label: {
-                Text("sent to Codex \(ago)").font(.caption).foregroundStyle(.link)
+                Text("sent to \(harness.displayName) \(ago)").font(.caption).foregroundStyle(.link)
             }
             .buttonStyle(.plain)
-            .help("Open the session in Codex")
+            .help(harness == .codex
+                  ? "Open the session in Codex"
+                  : "Open Antigravity (conversation \(id))")
         } else if job.sendable {
-            Button(action: send) {
-                Text("send to Codex").font(.caption).foregroundStyle(.link)
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text("send to ").foregroundStyle(.secondary)
+                ForEach(Array(Harness.allCases.enumerated()), id: \.element) { index, harness in
+                    if index > 0 {
+                        Text(" · ").foregroundStyle(.secondary)
+                    }
+                    Button {
+                        send(harness)
+                    } label: {
+                        Text(harness.displayName).foregroundStyle(.link)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Start a \(harness.displayName) session to fix this job, which was not sent: \(reason).")
+                }
             }
-            .buttonStyle(.plain)
-            .help("Start a Codex session to fix this job, which was not sent: \(reason).")
+            .font(.caption)
+        } else if let harness = record?.harness {
+            Text("(not sent to \(harness.displayName); \(reason))").font(.caption).foregroundStyle(.secondary)
         } else {
-            Text("(not sent to Codex; \(reason))").font(.caption).foregroundStyle(.secondary)
+            Text("(not sent; \(reason))").font(.caption).foregroundStyle(.secondary)
         }
     }
 

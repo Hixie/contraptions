@@ -6,8 +6,8 @@ a glance how many jobs are running and how many last failed on default
 branches. When a workflow on a repository's default branch, in a run that a
 push started, turns red or green, a plane flies across the screen towing a
 banner that says so. Whenever a job on a default branch fails, cibar starts
-a Codex session to fix it. A pull request's runs start nothing: they are its
-author's to look after.
+a Gemini or Codex session to fix it. A pull request's runs start nothing:
+they are its author's to look after.
 
 cibar reads what is going on from GitHub's API when it starts, and when
 asked to refresh, and from then on learns everything from GitHub's webhook
@@ -27,8 +27,8 @@ The indicator has up to four parts.
 - **▶︎ and a number** is how many jobs are running on default branches, and,
   when the dashboard's **Include PRs** is ticked, on every other branch too.
   While cibar is not connected to the relay, the number is a dash.
-- **⏸︎** says that no Codex sessions start, because they are paused or the
-  settings have none.
+- **⏸︎** says that no automatic sessions start, because they are paused or
+  the settings have none.
 
 Workflows are told apart by the files that define them, so two workflows of
 the same name are two workflows, and a workflow renamed is the same
@@ -110,12 +110,13 @@ Below them, two columns, each half the width. On the left, **Failing on
 Default Branches**: every workflow on a default branch that is red, with its
 failing jobs, the branch going without saying, each of which opens its page
 on GitHub, and beside each, what cibar did about it: how long ago it sent
-the job to Codex, which the system keeps up to date, opening the session in
-the Codex app; "sending to Codex…" while a session is starting for it;
-"send to Codex", which starts a session for it, when cibar did not send it,
-for example because Codex sessions were paused or it failed while cibar was
-not listening; or, in brackets, why it cannot be sent, such as "from a
-fork". When a later run of the job is under way, which will replace its
+the job to Gemini or Codex, which the system keeps up to date, activating
+Antigravity when sent to Gemini or opening the thread in the Codex app when
+sent to Codex; "sending to Gemini…" or "sending to Codex…" while a session
+is starting for it; "send to Gemini · Codex", which starts a session on the
+chosen runner, when cibar did not send it, for example because automatic
+sessions were paused or it failed while cibar was not listening; or, in
+brackets, why it cannot be sent, such as "from a fork". When a later run of the job is under way, which will replace its
 failure, the job's symbol from the Running column follows, a play sign if
 the job is running and a clock if it is queued, which opens that run's job.
 Then
@@ -124,9 +125,11 @@ a workflow finished on in the last day, the busiest first:
 the one most workflows have finished on, each counting half as much for
 every five days since it finished, which changes little from one finish to
 the next, each opening the branch's runs on GitHub. Under them,
-**Automatically send main failures to Codex**, which says whether each job
-that fails on a default branch starts a Codex session as it fails, and turns
-that on or off; cibar remembers it from one run to the next.
+**Automatically send main failures to**, followed by a dropdown choosing
+**Gemini** or **Codex**, which says whether each job that fails on a default
+branch starts a session on that runner as it fails, and lets you switch
+runners or pause automatic sending; cibar remembers both from one run to
+the next.
 
 On the right, **Running**: every run with jobs queued or running, the newest
 first, each named by its repository, its branch's open pull request if it
@@ -446,8 +449,8 @@ are under way. Then it reads the jobs of each run that is under way, and of
 the latest run of each workflow on each branch to pass or fail, when it
 failed. Last, it reads each run that a job still failing on a default
 branch failed in, with its jobs, when cibar knows nothing of the run and the
-runs it read do not include it, so that the failure can be sent to Codex by
-hand. It reads four repositories at a time, starting another as each is
+runs it read do not include it, so that the failure can be sent by hand. It
+reads four repositories at a time, starting another as each is
 done, and six runs' jobs at a time. That is four or five requests for each
 repository, one for each run whose jobs it reads, and two for each run it
 reads on its own. It keeps GitHub's answers in
@@ -466,9 +469,9 @@ the token has no requests left, cibar stops reading, and says until when.
 Deliveries that arrive while cibar reads, and in the minute before, in case
 GitHub's answers lag behind, are taken in as usual, and taken in again once
 what it read has been, since they may be newer. What it reads starts no
-Codex sessions and flies no planes, and nor does what it takes in again,
-except a failure of a run it had not heard of before the read, which starts
-the session the failure would have.
+sessions and flies no planes, and nor does what it takes in again, except a
+failure of a run it had not heard of before the read, which starts the
+session the failure would have.
 
 cibar asks the API with a token, which it gets from the login shell, as a
 terminal would, the first time it reads, and again after a read fails, in
@@ -498,11 +501,11 @@ Running `cibar --banner` sends a red plane and a green plane round straight
 away, and quits once both have landed. It has no dashboard, and does not
 connect to the relay, so it can run beside the copy that does.
 
-## Codex sessions
+## Sessions
 
-Whenever a job fails on a repository's default branch, cibar starts a Codex
-session to fix it, unless the settings have no Codex sessions or they are
-paused. It starts one for each job, as soon as the job's failure is
+Whenever a job fails on a repository's default branch, cibar starts a
+session on the chosen runner (`Gemini` or `Codex`) to fix it, unless the
+settings have no sessions section or automatic sessions are paused. It starts one for each job, as soon as the job's failure is
 delivered, so a workflow whose shards fail one after another starts a
 session for each, and a job its workflow allows to fail starts one too. A
 run that fails without any of its jobs failing starts one for the run. A
@@ -514,10 +517,11 @@ and not do the same work twice. A failure that does not count, because a
 later run has already passed the job, or because GitHub delivered it again,
 starts none.
 
-A failing job that did not start a session can be sent to Codex by hand
-from the dashboard, whether or not sessions are paused, which starts one as
-the failure would have, with the same request. For that, cibar saves, with
-each job that last failed on a default branch, what its run said.
+A failing job that did not start a session can be sent to either `Gemini` or
+`Codex` by hand from the dashboard, whether or not automatic sessions are
+paused, which starts one as the failure would have, with the same request.
+For that, cibar saves, with each job that last failed on a default branch,
+what its run said.
 
 Only runs started by a push, a pull request, a merge queue, a schedule, a
 person starting the workflow by hand, another workflow, or a repository
@@ -527,7 +531,20 @@ Runs started by other events, such as `pull_request_target` or
 comment; and a fork's owner chose its branch, its workflow file and its job
 names. Those would all go into the request.
 
-The Codex app runs the session as it runs its own, with the tools it gives
+For `Gemini`, cibar connects directly to Antigravity's local HTTP server.
+Because `cibar` runs under `launchd` outside any Antigravity shell, it
+reads the running server's port and CSRF token from
+`~/.gemini/antigravity/daemon/hub_*.json` after verifying that the
+recorded process ID is still alive. It resolves the configured session
+folder to an Antigravity `projectId` by matching `file://` URIs in
+`~/.gemini/antigravity/conversation_summaries.db` with symbolic links
+resolved and trailing slashes removed. It then starts the conversation with
+`POST /product.v1.ConversationService/CreateConversation`. Because
+Antigravity has no verified `antigravity://` deep link for a conversation
+ID, clicking a sent Gemini session in the dashboard activates Antigravity
+and shows the conversation ID in its tooltip.
+
+For `Codex`, the Codex app runs the session as it runs its own, with the tools it gives
 them, such as for naming a session, but without coming to the front. A
 session run through Codex's program interface, `codex app-server`, from
 the Codex command-line tool that ships inside the app, is not one the app
@@ -545,8 +562,8 @@ nothing in it.
 
 The request names the job that failed, its workflow, branch and repository,
 and the job's page, followed by a report: the job again; every job failing
-on the branch, its page, and the Codex session cibar already started for
-it, if any; the jobs of the same run that had failed before GitHub made
+on the branch, its page, and the Gemini or Codex session cibar already
+started for it, if any; the jobs of the same run that had failed before GitHub made
 this one, which it may need, as GitHub makes a job that needs others only
 once they have finished, but the jobs of a matrix together, however long
 they then wait for a runner; the run of the same workflow that passed the
@@ -607,9 +624,10 @@ quitting. A file there that cannot be read is moved aside, with
 `.unreadable` added to its name, and cibar starts afresh; an entry in it
 that cannot be read, as one a later version of cibar wrote may not be, is
 left out. What cibar did about each job that failed on a default branch,
-and when, which thread each session it started is, or why it started none,
-is saved beside it, in `sessions.json`, until the job next passes; an entry
-there that cannot be read is left out too.
+and when, which harness and session identifier each session it started has,
+or why it started none, is saved beside it, in `sessions.json`, until the
+job next passes; older Codex-only entries without a harness field decode as
+Codex, and an entry there that cannot be read is left out.
 
 Waking the computer connects again straight away if cibar is not connected.
 TCP keepalive notices a connection that died without closing within about a
@@ -623,13 +641,16 @@ run than the one that last finished it changes nothing either.
 ## Settings
 
 The settings window sets the relay, the repository owners to follow, whether
-Codex sessions start, the folder each session starts in, and the request,
-which can span several lines. In it, `{repository}`, `{branch}`,
+automatic sessions start and which runner (`Gemini` or `Codex`) receives
+them, the folder each session starts in, and the request, which can span
+several lines. In it, `{repository}`, `{branch}`,
 `{workflow}`, `{job}`, `{job_url}`, `{event}`, `{sha}`, `{run_url}`,
 `{checks_url}` and `{report}` are filled in. An empty request starts no
 session. Until it is set, the request names the job that failed and gives
 the report. **Save** checks the settings, writes them to the configuration
-file, and, when the relay or the owners changed, opens a new connection to
+file (writing `[sessions]` with `harness`, `folder`, and `prompt`; existing
+files with `[codex]` are also accepted and read as Codex), and, when the
+relay or the owners changed, opens a new connection to
 the relay, which reads from GitHub's API again; settings that are wrong are
 not saved, and the window says why. The window opens by itself when there is
 no configuration file.
@@ -657,8 +678,10 @@ Reading and writing the configuration is in `configuration.swift`, keeping
 the connection to the relay open is in `connection.swift`, reading
 deliveries from it is in `relay.swift`, following jobs and runs is in
 `watch.swift`, deciding what a failure or a workflow turning calls for and
-running Codex sessions is in `codex.swift`, and saving what cibar knows is
-in `state.swift`. The dashboard is `dashboard.swift`, its runners board
+formatting session records is in `sessions.swift`, running Codex sessions is
+in `codex.swift`, running Gemini sessions through Antigravity is in
+`gemini.swift`, and saving what cibar knows is in `state.swift`. The
+dashboard is `dashboard.swift`, its runners board
 `runners.swift`, the heaps of its queues `heap.swift`, the paths of its
 circles that move on their own `motion.swift`, and the plane is
 `flyby.swift`.
@@ -669,8 +692,9 @@ make            # builds ./cibar
 make test       # tests everything but the menu bar, its windows, and drawing
 ```
 
-The tests run a stand-in relay on the loopback interface and a stand-in
-Codex tool. A test has no time limit: it waits until what it is waiting for
+The tests run a stand-in relay on the loopback interface, a stand-in
+Codex tool, and a stand-in Antigravity `ConversationService` endpoint. A
+test has no time limit: it waits until what it is waiting for
 happens. With `TRACE_WAITS` set in the environment, each wait prints its
 line number, so a test that never finishes shows where it stopped.
 
@@ -680,7 +704,7 @@ and waits for the first to quit before it starts, rather than exiting, which
 would make launchd start it again and again.
 
 cibar logs each connection to the relay and each time it ends, each workflow
-that turns, each delivery it cannot read, each Codex session it starts or
+that turns, each delivery it cannot read, each session it starts or
 does not start and why, and each plane it flies, with where on the screen it
 starts from. The lines go to standard error and to the system log:
 
@@ -702,9 +726,9 @@ This copies the binary to `~/.local/bin/cibar`, generates a launchd user
 agent at `~/Library/LaunchAgents/local.cibar.plist` from the template in
 this directory, and starts it. The agent starts cibar at login and restarts
 it if it crashes. Running `make install` again rebuilds, reinstalls, and
-restarts it; the Codex sessions it started go on. The agent's process type
+restarts it; the sessions it started go on. The agent's process type
 is Interactive, so launchd does not limit the processor time or disk
-bandwidth of cibar or of the commands it runs to start Codex sessions, as it
+bandwidth of cibar or of the commands it runs to start sessions, as it
 does for a job that names no process type.
 
 ```sh
