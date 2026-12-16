@@ -339,10 +339,10 @@ signed-in account.  It first deletes each custom section the list does
 not name, and each custom section that repeats the name of one before
 it, so that the signed-in account ends up with the other account's
 sections and no others, each name meaning one section.  Then it creates
-each section that is missing, files the sessions, and sets each
-section's sorting and grouping where they differ.  Each account gives
-its custom sections identifiers of its own, so the instructions name a
-custom section by its label, and Claude looks up its identifier with
+each section that is missing, files the sessions, and gives each section
+its grouping, sorting and details.  Each account gives its custom
+sections identifiers of its own, so the instructions name a custom
+section by its label, and Claude looks up its identifier with
 `list_sections`.
 
 The instructions list every custom section and group of the other
@@ -367,20 +367,22 @@ showed as pinned.  The tool that lists groups says that a pinned session
 keeps its group, so pinning a session after filing it is taken not to
 undo the filing.  Neither has been checked by filing a pinned session.
 
+The instructions give a `set_view` call for each section that has
+settings the tool makes: its grouping, what it is sorted by and in which
+direction, and, for custom sections and Sessions, which details its rows
+show.  `set_view` changes only the values that differ, so the
+instructions give every call rather than having Claude compare them
+first.  The tool sets the Sessions section's settings when it is given
+no section.  It makes none of Pinned's, whose sessions the user orders
+by dragging them.
+
 The instructions list the changes the tools cannot make, for Claude to
 ask the user to make in the sidebar:
 
 - the order of the sections;
-- whether each section is shown, whether it is collapsed, and whether
-  it is sorted ascending or descending;
-- which details each section's rows show;
+- whether each section is shown, and whether it is collapsed;
+- any setting that `set_view` refuses or reports it did not apply;
 - filing any item that is not a Code session.
-
-`list_sections` does not report which details a section's rows show.
-For those, the instructions compare with the signed-in account's copy
-in `claude_desktop_config.json`.  A section that copy does not have is
-assumed to show no details.  This is a guess, based on every custom
-section on the machine this was written for showing none.
 
 Deleting a section the other account does not have takes the sessions
 filed in it out of every section.  Otherwise the instructions leave
@@ -391,14 +393,16 @@ the other account filed it in, and the instructions name the group it
 leaves.
 
 `list_sections` reported a section with no recorded grouping as grouped
-by nothing, for custom sections and for Pinned and Routines, and the
-instructions list such a section that way.  The Sessions section is
-different.  With no grouping recorded for it, `list_sections` reported
-it as grouped by folder on the machine this was written for.  The
-`set_view` tool describes the grouping of the Sessions section as that
-of the whole list, so that is taken to be where the grouping came from.
-The instructions give no grouping for such a Sessions section, so the
-signed-in account's grouping of it stays as it is.
+by nothing, for custom sections and for Routines, and the instructions
+list such a section that way.  `list_sections` reports only whether
+Pinned is shown and whether it is collapsed, and the instructions list Pinned the same
+way.  The Sessions section is different.  With no grouping recorded
+for it, `list_sections` reported it as grouped by folder on the machine
+this was written for.  The `set_view` tool describes the grouping of the
+Sessions section as that of the whole list, so that is taken to be where
+the grouping came from.  The instructions give no grouping for such a
+Sessions section, so the signed-in account's grouping of it stays as it
+is.
 
 ## Recovering sessions the app failed to save
 
@@ -588,6 +592,26 @@ Verified on a real switch between two accounts:
   creating any, and come before messaging any session, and
   `test-move.sh` checks that `move` records the account `for-claude`
   copies from, and that a second `move` keeps it.
+- In version 19.28495.1, `list_sections` reported, for Routines, custom
+  sections and Sessions, how each is grouped and what it is sorted by in
+  which direction.  It reported which details rows show for custom
+  sections and Sessions, and only whether it is shown and collapsed for
+  Pinned.  `set_view`, given the values each section already had,
+  accepted each of those settings for Routines and for a custom section
+  by their ids, and for Sessions with no section, and reported that
+  nothing changed.  Showing metadata in one custom section changed
+  only that section in what `list_sections` then reported, and showing
+  metadata or side chats with no section given changed only the
+  Sessions section.  Both
+  were then switched off again.  `set_view` also accepted a direction
+  without what to sort by.  For Pinned it refused, saying the user
+  orders pins by dragging them.  The description of `set_view` says
+  that only the user shows or hides a section.  No sidebar tool
+  collapses a section or changes the order of sections.  `for-claude`
+  then gave the calls described under "Steps for Claude".
+  `test-steps.py` checks those calls on made-up records, and
+  `test-move.sh` checks one for a record whose built-in sections have
+  no name.
 - In version 18.35363.2, `delete_section` removed a custom section and
   left its sessions in the Sessions section, and `move_sessions` then
   filed them in another section.

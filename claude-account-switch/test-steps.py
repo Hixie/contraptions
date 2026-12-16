@@ -12,6 +12,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 A = "aaaaaaaa-0000-0000-0000-000000000001/aaaaaaaa-0000-0000-0000-0000000000a0"
 B = "bbbbbbbb-0000-0000-0000-000000000002/bbbbbbbb-0000-0000-0000-0000000000b0"
+C = "cccccccc-0000-0000-0000-000000000003/cccccccc-0000-0000-0000-0000000000c0"
 FAILURES = []
 
 
@@ -75,9 +76,9 @@ def main():
                              section("manual", 2, "Blocked", groupBy="date", collapsed=True,
                                      show={"metadata": True}),
                              section("manual", 3, "Later"),
-                             section("manual", 4, "Done", show={"metadata": True}),
+                             section("manual", 4, "Done", ascending=True, show={"metadata": True}),
                              section("future", 5, "From a later version"),
-                             section("sessions", 6, sortBy="created")]},
+                             section("sessions", 6, groupBy="project", sortBy="created")]},
             B: {"sections": [section("pinned", 0), section("routines", 1, shown=False),
                              section("sessions", 2), section("manual", 3, "Later", groupBy="date"),
                              section("manual", 4, "Mine")]},
@@ -99,19 +100,24 @@ def main():
         check(code, 0, "succeeds")
         check(out.splitlines()[3:5], ["  Signed in as: " + B, "  Copy from:    a@example.com (%s)" % A],
               "names both accounts")
-        default = {"sort_by": "recency", "ascending": False, "collapsed": False, "shown": True}
-        check(rows(out), [
-            ("pinned", dict(default, group_by="none")),
-            ("routines", dict(default, group_by="none", shown=False)),
-            ('"Blocked"', dict(default, group_by="date", collapsed=True)),
-            ('"Later"', dict(default, group_by="none")),
-            ('"Done"', dict(default, group_by="none")),
-            ("sessions", dict(default, sort_by="created")),
-            ('"Unlisted"', {}),
-            ('"Unlisted and done"', {}),
-        ], "lists the sections in order with their settings, taking no recorded grouping as "
-           "none except for Sessions, ignoring sections of kinds it does not know, and listing "
-           "a custom section or group holding nothing the sidebar shows")
+        fixed = {"collapsed": False, "shown": True}
+        view = {"group_by": "none", "sort_by": "recency", "ascending": False}
+        check([(r, list(settings.items())) for r, settings in rows(out)], [
+            ("pinned", list(fixed.items())),
+            ("routines", list(dict(fixed, shown=False, **view).items())),
+            ('"Blocked"', list(dict(fixed, collapsed=True, **dict(view, group_by="date"),
+                                    show_metadata=True).items())),
+            ('"Later"', list(dict(fixed, **view, show_metadata=False).items())),
+            ('"Done"', list(dict(fixed, **dict(view, ascending=True), show_metadata=True).items())),
+            ("sessions", list(dict(fixed, group_by="project", sort_by="created", ascending=False,
+                                   show_metadata=False, show_empty_groups=False,
+                                   show_side_chats=False).items())),
+            ('"Unlisted"', []),
+            ('"Unlisted and done"', []),
+        ], "lists the sections in order with the settings list_sections reports for each kind, "
+           "taking no recorded grouping as none except for Sessions, ignoring sections of kinds "
+           "it does not know, and listing a custom section or group holding nothing the "
+           "sidebar shows")
         check(out.index("before you send any session a message") < out.index("\n\n1. "), True,
               "says to finish the steps before messaging any session")
         check(step(out, 1), ["Call list_sections."], "starts by listing the sections")
@@ -135,15 +141,34 @@ def main():
         ], "files the sessions, leaving out archived ones, including one already in its "
            "section in case that section is a duplicate the steps delete, naming the group a "
            "session leaves but not one it stays in, and pins pinned ones again")
-        check("set_view" in step(out, 5)[1], True, "then sets what set_view can set")
-        check(step(out, 6)[-4:], [
-            '- File this in the section "Blocked": chat item  [c9]',
-            '- File this in the section "Later": chat item  [c5]',
-            '- Make the section "Blocked": shows metadata yes (this account: no)',
-            '- Make the section "Done": shows metadata yes (this account: no)',
-        ], "asks the user for what the tools cannot do, including filing an item where it "
-           "already is in case that section is a duplicate the steps delete, and taking a new "
-           "section to show no details")
+        check(step(out, 5)[3:], [
+            'set_view {"section_id": "routines", "group_by": "none", "sort_by": "recency", '
+            '"ascending": false}',
+            'set_view {"section_id": <id of "Blocked">, "group_by": "date", '
+            '"sort_by": "recency", "ascending": false, "show_metadata": true}',
+            'set_view {"section_id": <id of "Later">, "group_by": "none", '
+            '"sort_by": "recency", "ascending": false, "show_metadata": false}',
+            'set_view {"section_id": <id of "Done">, "group_by": "none", '
+            '"sort_by": "recency", "ascending": true, "show_metadata": true}',
+            'set_view {"group_by": "project", "sort_by": "created", "ascending": false, '
+            '"show_metadata": false, "show_empty_groups": false, "show_side_chats": false}',
+        ], "then sets the grouping, sorting, direction and details of each section that takes "
+           "them, Sessions with no section_id, and nothing for Pinned or a section with no "
+           "recorded settings")
+        check(step(out, 5)[0].startswith("Call list_sections again."), True,
+              "and lists the sections first, to know the ids of those just created")
+        check(" ".join(step(out, 6)), "Call list_sections again.  The sidebar tools cannot "
+              "change the order of the sections, nor whether a section is collapsed or shown.  "
+              "Ask the user to make the changes below in the sidebar, by dragging sections and "
+              "from each section's menu: - Put the sections in the order above, if "
+              "list_sections reports them in a different order relative to each other. "
+              "- Make collapsed and shown what they are above, for each section where "
+              "list_sections reports a different value. - Make each setting above that set_view "
+              "refused or named in not_applied, if any. "
+              '- File this in the section "Blocked": chat item  [c9] '
+              '- File this in the section "Later": chat item  [c5]',
+              "asks the user for only what the tools cannot do, including filing an item where "
+              "it already is in case that section is a duplicate the steps delete")
         check(step(out, 7), ["Tell the user what changed, and what is left for them to do."],
               "ends by reporting to the user")
         check('"Mine"' in dict(rows(out)), False,
@@ -154,8 +179,16 @@ def main():
         print("== an account named only by its directory")
         code, out, _ = run(support, B, A)
         check((code, "Copy from:    %s\n" % B in out), (0, True), "names it by its directory")
-        check([line for line in step(out, 6) if "Make the section" in line], [],
-              "asks for no details that already match, nor for a new section's that show none")
+        check(step(out, 5)[3:], [
+            'set_view {"section_id": "routines", "group_by": "none", "sort_by": "recency", '
+            '"ascending": false}',
+            'set_view {"sort_by": "recency", "ascending": false, "show_metadata": false, '
+            '"show_empty_groups": false, "show_side_chats": false}',
+            'set_view {"section_id": <id of "Later">, "group_by": "date", '
+            '"sort_by": "recency", "ascending": false, "show_metadata": false}',
+            'set_view {"section_id": <id of "Mine">, "group_by": "none", '
+            '"sort_by": "recency", "ascending": false, "show_metadata": false}',
+        ], "sets that account's own settings, in its own order")
 
         print("== accounts it cannot copy from")
         code, out, err = run(support, A + "x", B)
@@ -193,6 +226,22 @@ def main():
               "a section named like a built-in one is told apart from it, and one holding "
               "only items that are not Code sessions is listed")
         layouts[A]["sections"].pop()
+        layouts[A]["sections"].append(section("manual", 7, "📡 ✅"))
+        write_config(support, layouts, filings)
+        code, out, _ = run(support, A, B)
+        check(('"📡 ✅"' in dict(rows(out)), 'set_view {"section_id": <id of "📡 ✅">' in out,
+               "\\u" in out), (True, True, False),
+              "writes a name outside ASCII as list_sections does, not as escapes")
+        layouts[A]["sections"].pop()
+
+        print("== an account with groups but no recorded layout")
+        filings[C] = {"groups": [{"id": "k1", "name": "Mine"}], "assignments": {"code:local_s3": "k1"}}
+        write_config(support, layouts, filings)
+        code, out, _ = run(support, C, B)
+        check((code, rows(out), "set_view" in out), (0, [('"Mine"', {})], False),
+              "lists its groups with no settings, and gives no set_view call nor asks the user "
+              "for a value set_view refused")
+        del filings[C]
 
         print("== many sessions to file")
         for i in range(101):

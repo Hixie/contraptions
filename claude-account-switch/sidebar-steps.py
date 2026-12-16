@@ -35,20 +35,50 @@ groups = load("sidebar-groups")
 layout = load("sidebar-layout")
 
 BATCH = 100
+# The settings set_view makes for each kind of section, under the names
+# list_sections reports them by.  list_sections also reports whether each
+# section is collapsed and whether it is shown, which no tool changes.
+SETTABLE = {"pinned": (),
+            "routines": ("group_by", "sort_by", "ascending"),
+            "manual": ("group_by", "sort_by", "ascending", "show_metadata"),
+            "sessions": ("group_by", "sort_by", "ascending", "show_metadata",
+                         "show_empty_groups", "show_side_chats")}
+FIXED = ("collapsed", "shown")
+
+
+def fields(section):
+    """A section's settings as list_sections reports them."""
+    values = layout.fields(section)
+    return {k: values[k] for k in FIXED + SETTABLE[section["kind"]] if k in values}
+
+
+def view(section, values):
+    """The set_view call that gives a section these settings.  The Sessions
+    section's are those set_view sets when given no section_id."""
+    kind = section["kind"]
+    where = {} if kind == "sessions" else {
+        "section_id": quote(kind) if kind in layout.BUILT_IN else section_id(section["name"])}
+    return call("set_view", **where, **{k: quote(v) for k, v in values.items()})
+
+
+def quote(value):
+    """A value as JSON, with any character outside ASCII written as itself,
+    as list_sections writes it."""
+    return json.dumps(value, ensure_ascii=False)
 
 
 def ref(section):
     """How the steps write a section: a built-in one by its id, and a custom
     one by its name in quotes."""
-    return section["kind"] if section["kind"] in layout.BUILT_IN else json.dumps(section["name"])
+    return section["kind"] if section["kind"] in layout.BUILT_IN else quote(section["name"])
 
 
 def section_id(name):
-    return "<id of %s>" % json.dumps(name)
+    return "<id of %s>" % quote(name)
 
 
 def call(tool, **args):
-    return "%s {%s}" % (tool, ", ".join("%s: %s" % (json.dumps(k), v) for k, v in args.items()))
+    return "%s {%s}" % (tool, ", ".join("%s: %s" % (quote(k), v) for k, v in args.items()))
 
 
 def main():
@@ -64,14 +94,14 @@ def main():
         sys.exit("nothing is recorded about the sidebar of %s" % source)
     want = sections.get(source, [])
     refs = [ref(s) for s in want]
-    named = [json.dumps(name) for name, _ in scopes.get(source, [])]
+    named = [quote(name) for name, _ in scopes.get(source, [])]
     for names in (refs, named):
         twice = sorted({r for r in names if names.count(r) > 1})
         if twice:
             sys.exit("%s has more than one section named %s; rename all but one so the "
                      "steps can tell them apart" % (who, ", ".join(twice)))
     # Every group is a section too, whether or not the layout's copy lists it.
-    rows = [(r, layout.fields(s)) for r, s in zip(refs, want)]
+    rows = [(r, fields(s)) for r, s in zip(refs, want)]
     rows += [(r, {}) for r in named if r not in refs]
     # Every filing is listed, not only those the signed-in account lacks, so
     # that a session in a section the steps delete is filed again.
@@ -83,29 +113,21 @@ def main():
         code = [m[len("code:"):] for m in members if m.startswith("code:")]
         for i in range(0, len(code), BATCH):
             moves.append((call("move_sessions", section_id=section_id(name),
-                               session_ids=json.dumps(code[i:i + BATCH])),
+                               session_ids=quote(code[i:i + BATCH])),
                           ["%s  %s%s" % (sid, known["code:" + sid].get("title") or "(untitled)",
-                                          "  (leaving %s)" % json.dumps(filed["code:" + sid])
+                                          "  (leaving %s)" % quote(filed["code:" + sid])
                                           if filed.get("code:" + sid, name) != name else "")
                            for sid in code[i:i + BATCH]]))
-        pins += [call("set_pinned", session_id=json.dumps(sid), pinned="true")
+        pins += [call("set_pinned", session_id=quote(sid), pinned="true")
                  for sid in code if known["code:" + sid].get("isStarred")]
-        by_hand += ["File this in the section %s: %s" % (json.dumps(name), groups.describe(m, known))
+        by_hand += ["File this in the section %s: %s" % (quote(name), groups.describe(m, known))
                     for m in members if not m.startswith("code:")]
 
-    # list_sections does not report which details a section's rows show, so
-    # these come from the signed-in account's record.  A section it has no
-    # record of is taken to show none.
-    have = {}
-    for s in sections.get(target, []):
-        have.setdefault(ref(s), s)
-    for r, s in zip(refs, want):
-        mine = dict(layout.settings(have.get(r, {"kind": "manual",
-                                                 "show": {k: False for k in layout.DETAILS}})))
-        by_hand += ["Make the section %s: %s %s (this account: %s)" % (
-                        r, setting, value, mine.get(setting, "not set"))
-                    for setting, value in layout.settings(s)
-                    if setting.startswith("shows ") and mine.get(setting) != value]
+    views = [view(s, values) for s in want
+             if (values := {k: v for k, v in fields(s).items() if k not in FIXED})]
+    if views:
+        by_hand.insert(0, "Make each setting above that set_view refused or named in\n"
+                          "     not_applied, if any.")
 
     print("Steps for Claude: make the Code sidebar of the account the Claude app is")
     print("signed in as match the layout and grouping of another account.")
@@ -126,7 +148,7 @@ def main():
     print()
     width = max(len(r) for r, _ in rows) if rows else 0
     for r, settings in rows:
-        print("  %-*s  %s" % (width, r, json.dumps(settings)))
+        print("  %-*s  %s" % (width, r, quote(settings)))
     steps = [["Call list_sections."]]
     steps.append(["For each section of kind \"manual\" that list_sections reports, call",
                   "   delete_section with its id, unless its name is written in quotes",
@@ -146,16 +168,19 @@ def main():
             step += ["   move_sessions unpins each pinned session it moves.  Pin these again:"]
             step += ["   " + line for line in pins]
         steps.append(step)
-    steps.append(["Call list_sections again.  For each section above whose group_by or",
-                  "   sort_by differs from what list_sections reports, call set_view with",
-                  "   its section_id and the values above that differ."])
-    steps.append(["Call list_sections again.  The sidebar tools cannot make the changes",
-                  "   below.  Ask the user to make them in the sidebar, by dragging sections",
-                  "   and from each section's menu:",
+    if views:
+        steps.append(["Call list_sections again.  Give the sections their grouping, sorting",
+                      "   and details.  set_view changes only the values that differ.  It sets",
+                      "   the sessions section's values when given no section_id."] +
+                     ["   " + line for line in views])
+    steps.append(["Call list_sections again.  The sidebar tools cannot change the order",
+                  "   of the sections, nor whether a section is collapsed or shown.  Ask",
+                  "   the user to make the changes below in the sidebar, by dragging",
+                  "   sections and from each section's menu:",
                   "   - Put the sections in the order above, if list_sections reports them",
                   "     in a different order relative to each other.",
-                  "   - Make ascending, collapsed and shown what they are above, for each",
-                  "     section where list_sections reports a different value."] +
+                  "   - Make collapsed and shown what they are above, for each section",
+                  "     where list_sections reports a different value."] +
                  ["   - " + line for line in by_hand])
     steps.append(["Tell the user what changed, and what is left for them to do."])
     for i, step in enumerate(steps, 1):

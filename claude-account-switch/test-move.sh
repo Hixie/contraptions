@@ -137,6 +137,8 @@ check "$(grep -c 'for-claude' "$T/out")" 1 "and points at the steps for Claude"
 check "$(grep -c "Copy from:    $A/$AO" "$T/steps")" 1 "for-claude names the account the list came from"
 check "$(grep -c '^  sessions *{.*"sort_by": "created"' "$T/steps")" 1 \
   "and gives the setting to make"
+check "$(grep -c '^   set_view {"sort_by": "created"}$' "$T/steps")" 1 \
+  "and the call that makes it, reading built-in sections that record no name"
 move; check $? 0 "a second move succeeds"
 "$T/as.sh" for-claude > "$T/steps" 2>&1
 check "$(grep -c "Copy from:    $A/$AO" "$T/steps")" 1 "and for-claude still names the account the list came from"

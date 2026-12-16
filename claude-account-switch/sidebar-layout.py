@@ -28,11 +28,15 @@ import sys
 BUILT_IN = {"pinned": "Pinned", "routines": "Routines", "sessions": "Sessions"}
 GROUPINGS = {"date": "date", "project": "folder", "state": "state", "none": "nothing"}
 SORTS = {"recency": "last activity", "created": "date created", "alpha": "name"}
-DETAILS = {"metadata": "metadata", "emptyGroups": "empty groups", "sideChats": "side chats"}
 # A section's settings, by the key its record holds each under and the name
 # the app's list_sections tool gives it.
 FIELDS = (("shown", "shown"), ("collapsed", "collapsed"), ("groupBy", "group_by"),
           ("sortBy", "sort_by"), ("ascending", "ascending"))
+# The details a section's rows show, by the key its record's "show" holds
+# each under, the name list_sections gives it, and the word its menu uses.
+SHOW = (("metadata", "show_metadata", "metadata"),
+        ("emptyGroups", "show_empty_groups", "empty groups"),
+        ("sideChats", "show_side_chats", "side chats"))
 
 
 def sections(support):
@@ -79,6 +83,8 @@ def fields(section):
     list_sections reports a section with no recorded grouping as grouped by
     nothing, unless it is Sessions, whose grouping is then the whole list's."""
     result = {name: section[key] for key, name in FIELDS if key in section}
+    result.update((name, section["show"][key])
+                  for key, name, _ in SHOW if key in section.get("show", {}))
     if section["kind"] != "sessions":
         result.setdefault("group_by", "none")
     return result
@@ -98,9 +104,9 @@ def settings(section):
         result.append(("sorted by", SORTS.get(values["sort_by"], values["sort_by"])))
     if "ascending" in values:
         result.append(("order", "ascending" if values["ascending"] else "descending"))
-    for key, name in DETAILS.items():
-        if key in section.get("show", {}):
-            result.append(("shows " + name, "yes" if section["show"][key] else "no"))
+    for _, name, word in SHOW:
+        if name in values:
+            result.append(("shows " + word, "yes" if values[name] else "no"))
     return result
 
 
