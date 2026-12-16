@@ -1,11 +1,12 @@
 from compression import zstd
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 import io
 import json
 import os
 import re
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -66,6 +67,33 @@ def codex_message(offset, text, client_id=None):
     return {'type': 'event_msg', 'timestamp': iso(offset), 'payload': {'type': 'item_completed', 'item': item}}
 
 
+def agy_user(offset, text, step=0, source='USER_EXPLICIT', media=None,
+             content=None, extra_tags='\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>', **extra):
+    row = {'step_index': step, 'type': 'USER_INPUT', 'status': 'DONE', 'created_at': iso(offset),
+           'content': content if content is not None else f'<USER_REQUEST>\n{text}\n</USER_REQUEST>{extra_tags}',
+           **extra}
+    if source is not None:
+        row['source'] = source
+    if media is not None:
+        row['media'] = media
+    return row
+
+
+def agy_system(offset, content, step=1, source='SYSTEM'):
+    return {'step_index': step, 'source': source, 'type': 'SYSTEM_MESSAGE',
+            'status': 'DONE', 'created_at': iso(offset), 'content': content}
+
+
+def agy_planner(offset, step=2, content=''):
+    return {'step_index': step, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
+            'status': 'DONE', 'created_at': iso(offset), 'content': content}
+
+
+def agy_generic(offset, content, step=3):
+    return {'step_index': step, 'source': 'MODEL', 'type': 'GENERIC',
+            'status': 'DONE', 'created_at': iso(offset), 'content': content}
+
+
 V4 = '3f9b2c1d-7e4a-4b6c-9d8e-1a2b3c4d5e6f'
 V4_OTHER = '8c0de4a1-1f2b-4c3d-9e8f-0a1b2c3d4e5f'
 V7 = '01890a5d-ac96-774b-bcce-b302099a8057'
@@ -79,9 +107,42 @@ class PromptReportTest(unittest.TestCase):
         self.projects = self.home / '.claude/projects/-work'
         self.desktop = self.home / 'Library/Application Support/Claude/claude-code-sessions/account/org'
         self.codex = self.home / '.codex'
+        self.agy = self.home / '.gemini/antigravity'
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def agy_db(self, *rows):
+        db_path = self.agy / 'conversation_summaries.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS conversation_summaries ('
+                       'conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT "", '
+                       'nesting_depth INTEGER NOT NULL DEFAULT 0, '
+                       'parent_conversation_id TEXT NOT NULL DEFAULT "")')
+            db.executemany('INSERT OR REPLACE INTO conversation_summaries '
+                           '(conversation_id, title, nesting_depth, parent_conversation_id) VALUES (?, ?, ?, ?)',
+                           rows)
+
+    def agy_conv_db(self, cid, source=1):
+        db_path = self.agy / 'conversations' / f'{cid}.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute('DROP TABLE IF EXISTS trajectory_meta')
+            db.execute('CREATE TABLE trajectory_meta ('
+                       'trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, '
+                       'trajectory_type INTEGER, source INTEGER)')
+            if source is not None:
+                db.execute('INSERT INTO trajectory_meta VALUES (?, ?, 4, ?)', (cid, cid, source))
+
+    def agy_transcript(self, cid, rows, full_rows=None, source=1):
+        if source is not None:
+            self.agy_conv_db(cid, source)
+        logs = self.agy / 'brain' / cid / '.system_generated/logs'
+        write_jsonl(logs / 'transcript.jsonl', rows)
+        if full_rows is not None:
+            write_jsonl(logs / 'transcript_full.jsonl', full_rows)
+        return logs / 'transcript.jsonl'
 
     def desktop_session(self, sid, cli, title, created, prior=(), folder=None):
         folder = folder or self.desktop
@@ -352,6 +413,191 @@ class PromptReportTest(unittest.TestCase):
                 finally:
                     path.unlink()
 
+    def test_antigravity_counts_typed_prompts_and_ignores_system_and_subagents(self):
+        self.agy_db(
+            ('agy-main', 'Main conversation', 0, ''),
+            ('agy-untitled', '', 0, ''),
+            ('agy-quiet', 'Quiet conversation', 0, ''),
+            ('agy-old', 'Old conversation', 0, ''),
+            ('agy-sub-depth', 'Subagent by depth', 1, ''),
+            ('agy-sub-parent', 'Subagent by parent', 0, 'agy-main'),
+        )
+        truncated = {**agy_user(40, 'short', step=6), 'truncated_fields': ['content']}
+        full_row = agy_user(40, 'full prompt from transcript_full', step=6)
+        self.agy_transcript('agy-main', [
+            agy_user(10, 'first prompt', step=0,
+                     extra_tags='\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nset\n</USER_SETTINGS_CHANGE>'),
+            agy_system(11, '<SYSTEM_MESSAGE>\n[Message] sender=other content=hi\n</SYSTEM_MESSAGE>', step=1, source='SYSTEM_SDK'),
+            agy_planner(12, step=2, content='Working on it.'),
+            agy_generic(13, 'Command exited with code 0.', step=3),
+            {'step_index': 4, 'source': 'SYSTEM', 'type': 'CHECKPOINT', 'status': 'DONE', 'created_at': iso(14), 'content': 'summary'},
+            {'step_index': 5, 'source': 'SYSTEM', 'type': 'ERROR_MESSAGE', 'status': 'DONE', 'created_at': iso(15), 'error': 'oops'},
+            agy_user(20, 'mentions <USER_REQUEST>x</USER_REQUEST> inside', step=5),
+            agy_user(25, 'mentions <USER_REQUEST>x</USER_REQUEST> inside', step=5),
+            agy_user(30, 'see screenshot', step=6, media=[{'mime_type': 'image/png', 'uri': '/tmp/a.png'}]),
+            agy_user(35, '', step=7, media=[{'mime_type': 'image/jpeg', 'uri': '/tmp/b.jpg'}]),
+            truncated,
+            agy_user(50, '', step=8),
+        ], full_rows=[
+            agy_user(10, 'first prompt', step=0),
+            full_row,
+        ])
+        self.agy_transcript('agy-untitled', [agy_user(15, 'from untitled')])
+        self.agy_transcript('agy-quiet', [agy_user(-100, 'before window'), agy_planner(5, step=1, content='pong')])
+        old = self.agy_transcript('agy-old', [agy_user(-100, 'old')], source=None)
+        age(old, 10)
+        self.agy_transcript('agy-sub-depth', [agy_user(15, 'subagent prompt')], source=None)
+        self.agy_transcript('agy-sub-parent', [agy_user(15, 'subagent prompt 2')], source=None)
+        self.assertEqual(self.prompts(), {
+            ('antigravity', 'Main conversation'): [
+                'first prompt',
+                'mentions <USER_REQUEST>x</USER_REQUEST> inside',
+                'mentions <USER_REQUEST>x</USER_REQUEST> inside',
+                'see screenshot\n[image]',
+                '[image]',
+                'full prompt from transcript_full',
+            ],
+            ('antigravity', 'agy-untitled'): ['from untitled'],
+            ('antigravity', 'Quiet conversation'): [],
+        })
+
+    def test_antigravity_spawned_briefs_are_not_counted(self):
+        brief = 'Do the first task.'
+        self.agy_db(
+            ('spawned-only', 'Spawned only', 0, ''),
+            ('spawned-followup', 'Spawned with follow-up', 0, ''),
+            ('spawned-rewound', 'Rewound spawned', 0, ''),
+            ('spawned-old-open', 'Spawned before window', 0, ''),
+            ('human-same-text', 'Human opening with same text', 0, ''),
+        )
+        self.agy_transcript('spawned-only', [
+            agy_user(10, brief, step=0),
+            agy_planner(12, step=1, content='Done.'),
+        ], source=19)
+        self.agy_transcript('spawned-followup', [
+            agy_user(12, brief, step=0),
+            agy_user(30, 'human follow-up', step=10),
+            agy_user(35, brief, step=20),
+        ], source=19)
+        self.agy_transcript('spawned-rewound', [
+            agy_user(12, brief, step=0),
+            agy_user(40, 'rewound by human', step=0),
+        ], source=19)
+        self.agy_transcript('spawned-old-open', [
+            agy_user(-86400, brief, step=0),
+            agy_user(20, 'resumed in window', step=10),
+        ], source=19)
+        self.agy_transcript('human-same-text', [
+            agy_user(15, brief, step=0),
+        ], source=1)
+        self.assertEqual(self.prompts(), {
+            ('antigravity', 'Spawned only'): [],
+            ('antigravity', 'Spawned with follow-up'): ['human follow-up', brief],
+            ('antigravity', 'Rewound spawned'): ['rewound by human'],
+            ('antigravity', 'Spawned before window'): ['resumed in window'],
+            ('antigravity', 'Human opening with same text'): [brief],
+        })
+
+    def test_antigravity_malformed_inputs_fail_loudly(self):
+        db_path = self.agy / 'conversation_summaries.db'
+        conv_db = self.agy / 'conversations/agy-bad.db'
+        transcript = self.agy / 'brain/agy-bad/.system_generated/logs/transcript.jsonl'
+        write_jsonl(transcript, [agy_user(10, 'hello')])
+        with self.assertRaisesRegex(ValueError, 'missing database'):
+            prompt_reports.analyse(self.home, START, END)
+
+        db_path.write_text('not a sqlite database')
+        with self.assertRaises(sqlite3.DatabaseError):
+            prompt_reports.analyse(self.home, START, END)
+        db_path.unlink()
+
+        for bad_row in [
+            ('', 'title', 0, ''),
+            ('agy-bad', None, 0, ''),
+            ('agy-bad', 'title', -1, ''),
+            ('agy-bad', 'title', 'abc', ''),
+            ('agy-bad', 'title', 0, None),
+        ]:
+            with self.subTest(bad_row=bad_row):
+                with closing(sqlite3.connect(db_path)) as db, db:
+                    db.execute('DROP TABLE IF EXISTS conversation_summaries')
+                    db.execute('CREATE TABLE conversation_summaries ('
+                               'conversation_id TEXT, title TEXT, nesting_depth INTEGER, parent_conversation_id TEXT)')
+                    db.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)', bad_row)
+                with self.assertRaises(ValueError):
+                    prompt_reports.analyse(self.home, START, END)
+        db_path.unlink()
+
+        self.agy_db(('agy-other', 'Other', 0, ''))
+        with self.assertRaisesRegex(ValueError, 'is not in conversation_summaries.db'):
+            prompt_reports.analyse(self.home, START, END)
+
+        self.agy_db(('agy-bad', 'Bad', 0, ''))
+        with self.assertRaisesRegex(ValueError, 'missing conversation database'):
+            prompt_reports.analyse(self.home, START, END)
+
+        conv_db.parent.mkdir(parents=True, exist_ok=True)
+        conv_db.write_text('not a sqlite database')
+        with self.assertRaises(sqlite3.DatabaseError):
+            prompt_reports.analyse(self.home, START, END)
+        conv_db.unlink()
+
+        self.agy_conv_db('agy-bad', source=None)
+        with self.assertRaisesRegex(ValueError, 'unexpected trajectory_meta rows'):
+            prompt_reports.analyse(self.home, START, END)
+
+        with closing(sqlite3.connect(conv_db)) as db, db:
+            db.executemany('INSERT INTO trajectory_meta VALUES (?, ?, 4, ?)',
+                           [('t1', 'agy-bad', 1), ('t2', 'agy-bad', 1)])
+        with self.assertRaisesRegex(ValueError, 'unexpected trajectory_meta rows'):
+            prompt_reports.analyse(self.home, START, END)
+
+        for bad_source in ('abc', 1.5):
+            with self.subTest(bad_source=bad_source):
+                self.agy_conv_db('agy-bad', source=bad_source)
+                with self.assertRaisesRegex(ValueError, 'unexpected trajectory_meta rows'):
+                    prompt_reports.analyse(self.home, START, END)
+
+        with closing(sqlite3.connect(conv_db)) as db, db:
+            db.execute('UPDATE trajectory_meta SET source = NULL')
+        with self.assertRaisesRegex(ValueError, 'unexpected trajectory_meta rows'):
+            prompt_reports.analyse(self.home, START, END)
+
+        self.agy_conv_db('agy-bad', source=2)
+        with self.assertRaisesRegex(ValueError, 'unexpected trajectory_meta.source'):
+            prompt_reports.analyse(self.home, START, END)
+
+        self.agy_conv_db('agy-bad', source=1)
+        cases = [
+            ('not JSON\n', 'Expecting value'),
+            (json.dumps({**agy_user(10, 'x'), 'created_at': None}) + '\n', 'no created_at'),
+            (json.dumps({k: v for k, v in agy_generic(10, 'ok').items() if k != 'created_at'}) + '\n', 'no created_at'),
+            (json.dumps({**agy_user(10, 'x'), 'created_at': 'yesterday'}) + '\n', 'Invalid isoformat'),
+            (json.dumps({**agy_user(10, 'x'), 'source': 'AUTO'}) + '\n', 'unexpected USER_INPUT source'),
+            (json.dumps({k: v for k, v in agy_user(10, 'x').items() if k != 'source'}) + '\n', "'source'"),
+            (json.dumps({k: v for k, v in agy_user(10, 'x').items() if k != 'type'}) + '\n', "'type'"),
+            (json.dumps({k: v for k, v in agy_user(10, 'x').items() if k != 'content'}) + '\n', "'content'"),
+            (json.dumps(agy_user(10, 'x', content=123)) + '\n', 'must be a string'),
+            (json.dumps(agy_user(10, 'x', content='plain text')) + '\n', 'unexpected format'),
+            (json.dumps(agy_user(10, 'x', media='not-a-list')) + '\n', 'media must be a list'),
+            (json.dumps(agy_user(10, 'x', media=[{}])) + '\n', 'media item has unexpected format'),
+            (json.dumps(agy_user(10, 'x', media=[{'mime_type': '/png'}])) + '\n', 'media item has unexpected format'),
+            (json.dumps({**agy_user(10, 'x'), 'truncated_fields': ['content']}) + '\n', 'truncated'),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                transcript.write_text(text)
+                with self.assertRaisesRegex(Exception, message):
+                    prompt_reports.analyse(self.home, START, END)
+        write_jsonl(transcript.with_name('transcript_full.jsonl'), [
+            {**agy_user(10, 'x'), 'truncated_fields': ['content']},
+        ])
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            prompt_reports.analyse(self.home, START, END)
+        transcript.with_name('transcript_full.jsonl').write_text('not JSON\n')
+        with self.assertRaisesRegex(ValueError, 'Expecting value'):
+            prompt_reports.analyse(self.home, START, END)
+
     def test_times_follow_daylight_saving(self):
         pacific = ZoneInfo('America/Los_Angeles')
         before, after = '2026-10-31T12:00', '2026-11-02T12:00'
@@ -407,9 +653,10 @@ class PromptReportTest(unittest.TestCase):
         self.assertEqual(prompt_reports.length_histogram([])[2], [])
 
     def test_empty_window(self):
+        self.assertEqual(prompt_reports.analyse(self.home, START, END), [])
         for render in (prompt_reports.render_markdown, prompt_reports.render_html):
             reports = render([], START, END, UTC, raw=False)
-            self.assertIn('0 prompts in 0 sessions (0 Claude, 0 Codex). 0 sessions had no typed prompts.',
+            self.assertIn('0 prompts in 0 sessions (0 Claude, 0 Codex, 0 Antigravity). 0 sessions had no typed prompts.',
                           reports['counts'])
         idle = prompt_reports.Session('claude', 'idle', first=START, last=START)
         self.assertIn('| 0 | – | Claude | (untitled) | `idle` |',
@@ -423,7 +670,7 @@ class PromptReportTest(unittest.TestCase):
         sessions = prompt_reports.analyse(self.home, START, END)
         reports = prompt_reports.render_markdown(sessions, START, END, UTC, raw=False)
         counts, listing, lengths = reports['counts'], reports['prompts'], reports['by-length']
-        self.assertIn('4 prompts in 2 sessions (2 Claude, 0 Codex). 1 session had no typed prompts.', counts)
+        self.assertIn('4 prompts in 2 sessions (2 Claude, 0 Codex, 0 Antigravity). 1 session had no typed prompts.', counts)
         self.assertIn('| 0 | 1 | 50.0% | ' + '█' * 40 + ' |\n| 1 | 0 | 0.0% |  |\n| 2 | 0 | 0.0% |  |\n'
                       '| 3–4 | 1 | 50.0% | ' + '█' * 40 + ' |\n', counts)
         self.assertIn('## Sessions with at most each number of typed prompts\n\n| Prompts | Sessions | Share | |\n'
@@ -454,6 +701,22 @@ class PromptReportTest(unittest.TestCase):
                              prompt_reports.local(START, UTC)[:10]):
                 self.assertNotIn(metadata, text)
 
+    def test_antigravity_in_reports(self):
+        self.agy_db(('agy-1', 'Antigravity session', 0, ''))
+        self.agy_transcript('agy-1', [agy_user(10, 'typed in antigravity')])
+        sessions = prompt_reports.analyse(self.home, START, END)
+        md = prompt_reports.render_markdown(sessions, START, END, UTC, raw=False)
+        self.assertIn('1 prompt in 1 session (0 Claude, 0 Codex, 1 Antigravity). 0 sessions had no typed prompts.',
+                      md['counts'])
+        self.assertIn('| 1 | 100.0% | Antigravity | Antigravity session | `agy-1` |', md['counts'])
+        when = re.sub(r'([-:])', r'\\\1', prompt_reports.local(START + 10, UTC))
+        self.assertIn(f'[ℹ️](counts.md "{when}\\, Antigravity\\: Antigravity session")', md['prompts'])
+        pages = prompt_reports.render_html(sessions, START, END, UTC, raw=False)
+        self.assertIn('<tr id="agy-1"><td class="number">1<td class="number">100.0%<td>Antigravity'
+                      '<td>Antigravity session<td><code>agy-1</code>', pages['counts'])
+        self.assertIn(f'{prompt_reports.local(START + 10, UTC)}, Antigravity: Antigravity session</span></a>',
+                      pages['prompts'])
+
     def test_html_reports(self):
         self.desktop_session('local_a', 'cli-a', 'Fix <b>bold</b> & more', 0)
         write_jsonl(self.projects / 'cli-a.jsonl', [user(10, 'is <script>alert(1)</script> safe?\nsecond line'),
@@ -466,7 +729,7 @@ class PromptReportTest(unittest.TestCase):
             self.assertTrue(page.startswith('<!doctype html>'))
             self.assertNotIn('<script>', page)
             self.assertNotIn('<b>', page)
-        self.assertIn('<p>3 prompts in 2 sessions (2 Claude, 0 Codex). 1 session had no typed prompts.', counts)
+        self.assertIn('<p>3 prompts in 2 sessions (2 Claude, 0 Codex, 0 Antigravity). 1 session had no typed prompts.', counts)
         self.assertIn('<tr id="local_a"><td class="number">3<td class="number">100.0%<td>Claude'
                       '<td>Fix &lt;b&gt;bold&lt;/b&gt; &amp; more<td><code>local_a</code>', counts)
         self.assertLess(counts.index('id="local_a"'), counts.index('id="idle"'))

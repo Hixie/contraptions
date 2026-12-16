@@ -1,8 +1,8 @@
 # Prompt reports
 
-Lists the prompts a person typed into Claude and Codex sessions during a time
-window. It finds every session with activity in the window and writes three
-reports:
+Lists the prompts a person typed into Claude, Codex, and Antigravity sessions
+during a time window. It finds every session with activity in the window and
+writes three reports:
 
 - `counts.md`: two histograms and a table. The first histogram shows how many
   sessions had each number of typed prompts, in bins that double in width after
@@ -59,7 +59,7 @@ follow the timezone's daylight saving rules.
 
 A transcript line that is not a JSON object, a timestamp that is not ISO 8601,
 a message with no timestamp, or a record without a field the script reads stops
-the command with an error rather than being skipped, so a change in either
+the command with an error rather than being skipped, so a change in any
 program's format cannot silently change the counts. The one exception is an
 unterminated last line, which a running session is still writing. A Claude
 message in the window from a Claude Code version older than 2.1.197, the oldest
@@ -161,6 +161,41 @@ whatever their age to tell the copies apart.
 An answer to a question that Codex asks through the app is recorded as a typed
 message wrapped in `<send_user_message_question_reply>`. It is a choice made in
 a form rather than a prompt, as with Claude, and is not counted.
+
+### Antigravity
+
+Conversation metadata comes from
+`~/.gemini/antigravity/conversation_summaries.db`, which holds each
+conversation's title, nesting depth, and parent conversation identifier.
+Subagent conversations, which have `nesting_depth` above 0 or a non-empty
+`parent_conversation_id`, are not reported. Each conversation's transcript is
+at `~/.gemini/antigravity/brain/ID/.system_generated/logs/transcript.jsonl`,
+with untruncated copies of long fields in `transcript_full.jsonl` beside it. If
+Antigravity transcripts exist without the database, or a transcript modified in
+the window is missing from the database, the command stops with an error.
+
+A prompt is counted when its record has `type` set to `USER_INPUT` and `source`
+set to `USER_EXPLICIT`; any other `source` value stops the command with an
+error. Messages from other sessions, subagent replies, background task
+notifications, and hook injections are recorded as `SYSTEM_MESSAGE` records and
+are not counted. Each `USER_INPUT` holds the prompt inside
+`<USER_REQUEST>...</USER_REQUEST>`, followed by metadata or settings-change
+tags that are stripped. Any attached `media` items appear as `[image]` or the
+leading MIME type in brackets. When `transcript.jsonl` truncates a prompt's
+content or media, the full record is read from `transcript_full.jsonl`, or the
+command stops with an error if no full copy is available.
+
+An agent that starts a top-level conversation through Antigravity's
+`CreateConversation` endpoint (such as with `antigravity-session start`) also
+causes Antigravity to record the agent-written brief as a `USER_INPUT` with
+`source` set to `USER_EXPLICIT`. Each conversation's database in
+`~/.gemini/antigravity/conversations/ID.db` records how the conversation was
+created in `trajectory_meta.source`: `1` for a conversation started in the
+Antigravity interface, and `19` for one created programmatically. A
+conversation's opening `USER_INPUT` is skipped when `trajectory_meta.source` is
+`19`, while later prompts that a person types into that conversation are
+counted. A missing conversation database, an unexpected row count in
+`trajectory_meta`, or any other `source` value stops the command with an error.
 
 ## Tests
 

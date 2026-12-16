@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""List the prompts a person typed into Claude and Codex sessions.
+"""List the prompts a person typed into Claude, Codex, and Antigravity sessions.
 
 Reads the local transcripts of Claude Code (including the Claude desktop
-app's session records) and of Codex, finds every session with activity in a
-time window, and writes reports of how many prompts the person typed into
-each session, of every such prompt in chronological order, and of every
-distinct prompt, shortest first. Messages that
-another program wrote into a session are not counted; see README.md.
+app's session records), Codex, and Antigravity, finds every session with
+activity in a time window, and writes reports of how many prompts the person
+typed into each session, of every such prompt in chronological order, and of
+every distinct prompt, shortest first. Messages that another program wrote
+into a session are not counted; see README.md.
 """
 
 import argparse
 from collections import Counter
+from contextlib import closing
 import html
 from compression import zstd
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 import uuid
@@ -34,6 +36,14 @@ ANSWER = '<send_user_message_question_reply>'
 THREAD_SOURCES = {'user': True, 'agent_created_thread': True, 'subagent': False, 'guardian_review': False}
 # The oldest Claude Code version known to record each message's origin.
 ORIGIN_VERSION = (2, 1, 197)
+# Whether an Antigravity conversation with each `trajectory_meta.source` value
+# opened with a prompt typed by a person (1: UI; 19: CreateConversation).
+ANTIGRAVITY_TRAJECTORY_SOURCES = {1: True, 19: False}
+ANTIGRAVITY_USER_REQUEST = re.compile(
+    r'^<USER_REQUEST>(?:\n(.*))?\n</USER_REQUEST>(?:\n<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|\Z)',
+    re.S,
+)
+SERVICES = ('claude', 'codex', 'antigravity')
 
 
 @dataclass(eq=False)
@@ -294,11 +304,126 @@ def read_codex(home, window):
                                             if p.key not in inherited.get(parents.get(p.session.id), ())])
 
 
+def antigravity_records(path):
+    """The records of an Antigravity `transcript.jsonl`, replacing any
+    truncated record with its copy from `transcript_full.jsonl` when present."""
+    full = None
+    for record in records(path):
+        if record.get('truncated_fields'):
+            if full is None:
+                full_path = path.with_name('transcript_full.jsonl')
+                full = {(r.get('type'), r.get('step_index'), r.get('created_at')): r
+                        for r in records(full_path)} if full_path.exists() else {}
+            record = full.get((record.get('type'), record.get('step_index'), record.get('created_at')), record)
+        yield record
+
+
+def antigravity_conversations(home, transcripts):
+    """The Antigravity conversation_summaries rows as {id: (title,
+    is_subagent)}."""
+    db_path = home / '.gemini/antigravity/conversation_summaries.db'
+    if not db_path.exists() and not db_path.is_symlink():
+        if transcripts:
+            raise ValueError(f'{db_path}: missing database for Antigravity transcripts')
+        return {}
+    conversations = {}
+    with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True)) as db:
+        rows = db.execute(
+            'SELECT conversation_id, title, nesting_depth, parent_conversation_id '
+            'FROM conversation_summaries'
+        )
+        for cid, title, depth, parent in rows:
+            if not (isinstance(cid, str) and cid and isinstance(title, str)
+                    and type(depth) is int and depth >= 0 and isinstance(parent, str)):
+                raise ValueError(f'{db_path}: unexpected conversation_summaries row {(cid, title, depth, parent)!r}')
+            conversations[cid] = (title, depth > 0 or bool(parent))
+    return conversations
+
+
+def antigravity_opening_is_human(home, cid):
+    """Whether Antigravity conversation `cid` was started by a person in the
+    UI, from its `trajectory_meta.source` value."""
+    db_path = home / '.gemini/antigravity/conversations' / f'{cid}.db'
+    if not db_path.exists() and not db_path.is_symlink():
+        raise ValueError(f'{db_path}: missing conversation database for {cid}')
+    with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True)) as db:
+        rows = db.execute('SELECT source FROM trajectory_meta').fetchall()
+    if len(rows) != 1 or type(rows[0][0]) is not int:
+        raise ValueError(f'{db_path}: unexpected trajectory_meta rows {rows!r}')
+    source = rows[0][0]
+    if source not in ANTIGRAVITY_TRAJECTORY_SOURCES:
+        raise ValueError(f'{db_path}: unexpected trajectory_meta.source {source!r}')
+    return ANTIGRAVITY_TRAJECTORY_SOURCES[source]
+
+
+def antigravity_prompt(record, path):
+    """The formatted prompt text (including media tags) from an Antigravity
+    `USER_INPUT` record."""
+    if record['source'] != 'USER_EXPLICIT':
+        raise ValueError(f"{path}: unexpected USER_INPUT source {record['source']!r}")
+    if {'content', 'media'} & set(record.get('truncated_fields') or ()):
+        raise ValueError(f'{path}: USER_INPUT content is truncated')
+    raw = record['content']
+    if not isinstance(raw, str):
+        raise ValueError(f'{path}: USER_INPUT content must be a string')
+    match = ANTIGRAVITY_USER_REQUEST.match(raw)
+    if not match:
+        raise ValueError(f'{path}: USER_INPUT content has unexpected format')
+    request_text = (match.group(1) or '').strip()
+    media = record.get('media')
+    if media is not None and not isinstance(media, list):
+        raise ValueError(f'{path}: USER_INPUT media must be a list')
+    media_tags = []
+    for item in media or ():
+        if not isinstance(item, dict) or not isinstance(item.get('mime_type'), str):
+            raise ValueError(f'{path}: USER_INPUT media item has unexpected format')
+        leading = item['mime_type'].split('/', 1)[0]
+        if not leading:
+            raise ValueError(f'{path}: USER_INPUT media item has unexpected format')
+        media_tags.append(f'[{leading}]')
+    return '\n'.join(part for part in (request_text, *media_tags) if part)
+
+
+def read_antigravity(home, window):
+    start = window[0]
+    brain = home / '.gemini/antigravity/brain'
+    transcripts = list(brain.glob('*/.system_generated/logs/transcript.jsonl'))
+    conversations = antigravity_conversations(home, transcripts)
+    sessions, prompts = [], []
+    for path in recent(transcripts, start):
+        cid = path.parents[2].name
+        if cid not in conversations:
+            raise ValueError(f'{path}: conversation {cid} is not in conversation_summaries.db')
+        title, is_subagent = conversations[cid]
+        if is_subagent:
+            continue
+        opening_is_human = antigravity_opening_is_human(home, cid)
+        session = Session('antigravity', cid, title)
+        sessions.append(session)
+        opening = True
+        for record in antigravity_records(path):
+            kind = record['type']
+            ts = stamp(record.get('created_at'))
+            if ts is None:
+                raise ValueError(f'{path}: a {kind} record has no created_at')
+            extend(session, ts, window)
+            if kind != 'USER_INPUT':
+                continue
+            text = antigravity_prompt(record, path)
+            if opening:
+                opening = False
+                if not opening_is_human:
+                    continue
+            if text:
+                prompts.append(Prompt(ts, text, None, session))
+    return sessions, prompts
+
+
 def analyse(home, start, end):
     """The sessions with activity in [start, end), each with the prompts the
     person typed into it in that interval."""
     sessions, prompts = [], []
-    for reader in (read_claude, read_codex):
+    for reader in (read_claude, read_codex, read_antigravity):
         found, typed = reader(home, (start, end))
         sessions += found
         prompts += typed
@@ -343,9 +468,9 @@ def overview(sessions, start, end, zone):
     both."""
     window = f"{local(start, zone)} to {local(end, zone)} ({zone or 'local time'})"
     prompts = sorted((p for s in sessions for p in s.prompts), key=lambda p: p.time)
-    services = {svc: sum(1 for s in sessions if s.service == svc) for svc in ('claude', 'codex')}
-    summary = (f"{count(len(prompts), 'prompt')} in {count(len(sessions), 'session')} "
-               f'({services["claude"]} Claude, {services["codex"]} Codex). '
+    services = {svc: sum(1 for s in sessions if s.service == svc) for svc in SERVICES}
+    breakdown = ', '.join(f'{services[svc]} {svc.capitalize()}' for svc in SERVICES)
+    summary = (f"{count(len(prompts), 'prompt')} in {count(len(sessions), 'session')} ({breakdown}). "
                f"{count(sum(1 for s in sessions if not s.prompts), 'session')} had no typed prompts.")
     return window, prompts, summary
 
