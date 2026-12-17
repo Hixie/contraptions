@@ -125,9 +125,9 @@ so name only paths that are the same for both versions.
   `info/attributes` files and its own settings for line endings,
   filters and diff drivers, so git there treats the files the same
   way.
-- Each patch is made by comparing its two versions in the order the
-  reviewer sees them, not by reversing the other patch, so its file
-  headers read the ordinary way round.
+- Each patch and follow-up location list is made by comparing its two
+  versions in the order the reviewer sees them, not by reversing the
+  other patch, so its headers and hunk choices match that order.
 - The command checks that the two trees it clones the reviewers' trees
   from hold exactly the paths of their versions, each a file, an
   executable file or a symbolic link as the version records, and no
@@ -146,25 +146,38 @@ After fixing what a review found, stage the change again with
 ```
 
 Each reviewer directory then also has
-`changed-since-previous-round.txt`. It lists, by file and line numbers
-in both `before/` and `after/`, the hunks of the patch that the
-previous staging from this worktree did not have. A hunk that only moved
-because lines above it changed is not listed. The list says which parts
-of the patch changed, but not on which side, so a reviewer that did not
-see the previous round cannot tell the direction from it. A reviewer
-that remembers the previous round's patch can, because the fixes land
-on the side holding the version as made. Use new reviewers, with new
-names, for each round. A reviewer that is named again keeps the
-orientation it had in the staging compared with, so that a reviewer
-continued from that round still sees the patch the same way round.
+`changed-since-previous-round.txt`. The packet's two trees are the
+previously reviewed candidate and the current candidate, presented in
+anonymous order. `patch.diff` compares those candidates, and the list
+gives the exact affected line ranges in those same trees. A one-line
+correction to a file introduced in an earlier round therefore selects
+one line in each version, rather than the entire file. Removed lines
+leave a gap location. Reverts are included even when the change no
+longer appears in the branch's cumulative patch. Binary and
+metadata-only changes name the whole file.
+
+Read the list first, then select source ranges or patch excerpts. The
+initial baseline is not included in a follow-up packet: a precise
+location against that baseline can disclose which side was edited.
+Both versions in the follow-up packet instead participate in the
+intervening change, without identifying the newer candidate. Use new
+reviewers, with new names, for blind review. A reviewer that remembers
+the previous candidate can recognize it. A name used again keeps its
+orientation from the selected staging.
+
+Omit `--since-last` or `--since` to request another complete review
+against the original baseline. In follow-up rounds, `--base` continues
+to choose the baseline of the recovery patch kept in the repository;
+the packet compares the selected previous candidate with the current
+one. An unchanged candidate produces identical trees and an empty
+patch.
 
 The command prints which staging it compared with: the directory it was
 staged into, when, and how many files it covered. It then prints how
-many of the patch's hunks the list holds.
+many regions the list holds.
 
-A mistaken staging, for example one with the wrong `--base`, is
-recorded like any other. Its reviewers never saw it, so the next round
-should be compared with the round before it. To do that, use `--since`
+A staging that reviewers did not see is recorded like any other. To
+compare with the last candidate they actually reviewed, use `--since`
 in place of `--since-last`, naming the directory that round was staged
 into:
 
@@ -225,8 +238,9 @@ paths are given by `git rev-parse --git-path review-stage.json` and
   reviewer's orientation, for `--since-last` and `--since`.
 - `review-stage.patch` is the change as made, in a form `git apply`
   accepts, binary files included. With the default `--head`, it is a
-  copy of the working tree's changes, from which the worktree can be
-  rebuilt if anything damages it.
+  copy of the working tree's changes from its original baseline, even
+  for a follow-up packet, so the worktree can be rebuilt if anything
+  damages it.
 
 When the working tree is staged, the command stores its files' contents
 in the repository's object database without referring to them from any

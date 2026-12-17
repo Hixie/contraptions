@@ -213,7 +213,7 @@ def build_masters(source, base, head, copied, scratch):
     when = int(time.time())
     # Every step made once for each version takes the versions in this
     # order, so that the order in which things were written says nothing.
-    order = [base, head]
+    order = list(dict.fromkeys((base, head)))
     _random.shuffle(order)
     trees = {v: os.path.join(scratch, v) for v in (base, head)}
     dirs = {v: os.path.join(scratch, v + ".git") for v in (base, head)}
@@ -352,28 +352,23 @@ def build_tree(master, git_dir, dst, added):
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def hunks(patch):
-    """Split a patch into (file, key, line numbers) triples, one per hunk.
-    The key is the file's header and the hunk's lines, without the line
-    numbers or the index and similarity lines, which change whenever
-    anything else in the file does. A file section with no hunks (a
-    binary or mode change) keeps its index line and is one item with no
-    line numbers."""
-    out = []
+def file_changes(patch):
+    """Yield each file's two names and zero-based, half-open hunk ranges.
+    Missing text hunks denote a binary or metadata-only change."""
     for section in re.split(rb"(?m)^(?=diff --git )", patch):
         if not section:
             continue
         head, *parts = re.split(rb"(?m)^(?=@@ )", section)
-        lines = head.splitlines(keepends=True)
-        name = file_name(lines)
-        if not parts:
-            out.append((name, head, None))
-            continue
-        key = b"".join(l for l in lines if not l.startswith(
-            (b"index ", b"similarity index ", b"dissimilarity index ")))
-        out.extend((name, key + p.split(b"\n", 1)[-1], HUNK.match(p))
-                   for p in parts)
-    return out
+        ranges = []
+        for part in parts:
+            values = HUNK.match(part).groups()
+            pair = []
+            for start, count in (values[:2], values[2:]):
+                start, count = int(start), 1 if count is None else int(count)
+                start -= bool(count)
+                pair.append((start, start + count))
+            ranges.append(tuple(pair))
+        yield file_names(head.splitlines(keepends=True)), ranges or None
 
 
 QUOTED = re.compile(rb'"(?:[^"\\]|\\.)*"')
@@ -387,58 +382,61 @@ def unquote(name):
         chr(c) if c < 128 else f"\\x{c:02x}" for c in name))
 
 
-def file_name(lines):
-    """The name of the file a patch section is about: the name after the
-    change, unless the change deletes the file."""
+def file_names(lines):
+    """The file's name in each tree, with None for an absent file."""
     names = {}
     for line in lines:
-        for prefix in (b"+++ ", b"--- ", b"rename to "):
+        for prefix in (b"+++ ", b"--- ", b"rename from ", b"rename to "):
             if line.startswith(prefix):
                 names[prefix] = unquote(
                     line[len(prefix):].rstrip(b"\n").rstrip(b"\t"))
-    for prefix in (b"+++ ", b"--- "):
-        if names.get(prefix, b"/dev/null") != b"/dev/null":
-            return os.fsdecode(names[prefix][2:])
-    if b"rename to " in names:
-        return os.fsdecode(names[b"rename to "])
+    if b"--- " in names and b"+++ " in names:
+        return tuple(None if names[p] == b"/dev/null"
+                     else os.fsdecode(names[p][2:])
+                     for p in (b"--- ", b"+++ "))
+    if b"rename from " in names and b"rename to " in names:
+        return tuple(os.fsdecode(names[p]) for p in
+                     (b"rename from ", b"rename to "))
     pair = lines[0][len(b"diff --git "):].rstrip(b"\n")
     quoted = QUOTED.match(pair)
     if quoted:
-        return os.fsdecode(unquote(quoted.group())[2:])
-    half = len(pair) // 2
-    if pair[half:half + 3] == b" b/" and pair[2:half] == pair[half + 3:]:
-        return os.fsdecode(pair[2:half])
-    return os.fsdecode(pair)
+        name = os.fsdecode(unquote(quoted.group())[2:])
+    else:
+        half = len(pair) // 2
+        if pair[half:half + 3] != b" b/" or pair[2:half] != pair[half + 3:]:
+            raise Failure("cannot read file names from " + os.fsdecode(lines[0]))
+        name = os.fsdecode(pair[2:half])
+    return (None if any(line.startswith(b"new file mode ") for line in lines)
+            else name,
+            None if any(line.startswith(b"deleted file mode ") for line in lines)
+            else name)
 
 
-def describe(name, match):
-    if not match:
-        return name + ": the whole file"
+def changed_ranges(patch):
+    """Describe the exact locations in an oriented patch."""
 
-    def span(side, start, count):
-        start, count = int(start), 1 if count is None else int(count)
-        if count == 0:
+    def describe(side, name, span):
+        if name is None:
             return f"no {side} lines"
-        if count == 1:
-            return f"{side} line {start}"
-        return f"{side} lines {start}-{start + count - 1}"
-    a, b, c, d = match.groups()
-    return f"{name}: {span('before', a, b)}, {span('after', c, d)}"
+        start, end = span
+        if start == end:
+            return (f"{side} gap after line {start}" if start
+                    else f"{side} gap before line 1")
+        if end == start + 1:
+            return f"{side} line {end}"
+        return f"{side} lines {start + 1}-{end}"
 
-
-def changed_hunks(previous, current):
-    """Describe the hunks of the current patch that the previous patch
-    does not have."""
-    seen = {}
-    for _, key, _ in hunks(previous):
-        seen[key] = seen.get(key, 0) + 1
-    changed = []
-    for name, key, match in hunks(current):
-        if seen.get(key):
-            seen[key] -= 1
+    listed = []
+    for names, ranges in file_changes(patch):
+        name = names[1] or names[0]
+        if ranges is None:
+            listed.append(name + ": the whole file")
         else:
-            changed.append(describe(name, match))
-    return changed
+            for spans in ranges:
+                listed.append(name + ": " + ", ".join(
+                    describe(label, n, span) for label, n, span in
+                    zip(("before", "after"), names, spans)))
+    return sorted(listed)
 
 
 def well_formed(staging):
@@ -470,9 +468,12 @@ def readme(changes):
 """
     if changes:
         body += f"""\
-- `{CHANGES}` lists the parts of the patch that are new or
-  different since the previous round of review. The rest of the patch
-  is the same as in that round.
+- `{CHANGES}` lists the regions affected since the previous
+  round of review, with locations in both trees. This packet compares
+  two candidate versions in anonymous order. A gap marks the location
+  of removed lines. Read this list first, then select source ranges or
+  patch excerpts. The complete
+  patch is available as context.
 """
     body += """
 Each tree has its own git repository whose history is one commit
@@ -551,6 +552,9 @@ def stage(args):
     except Failure:
         raise Failure(f"{args.base or '@{upstream}'} and"
                       f" {args.head or 'HEAD'} share no history")
+    recovery_base = base
+    if previous:
+        base = previous["head"]
     try:
         os.mkdir(out)
     except OSError as e:
@@ -564,7 +568,7 @@ def stage(args):
         else:
             progress("Reading the working tree")
             head = source.worktree_tree(scratch)
-        if base == head:
+        if base == head and not previous:
             raise Failure("the base and the head are the same, so there is"
                           " nothing to review")
         trees, dirs, changes = build_masters(source, base, head, copied,
@@ -580,14 +584,13 @@ def stage(args):
         assignment = {n: kept[n] if n in kept else made.pop()
                       for n in args.names}
         progress("Comparing the two versions")
-        patches = {True: source.diff(base, head),
-                   False: source.diff(head, base)}
+        versions = {True: (base, head), False: (head, base)}
+        patches = {f: source.diff(*pair) for f, pair in versions.items()}
         if previous:
-            old = (previous["base"], previous["head"])
-            listed = {f: changed_hunks(source.diff(*(old if f else old[::-1])),
-                                       patches[f]) for f in (True, False)}
+            listed = {f: changed_ranges(source.diff(*pair, "-U0", "--no-textconv"))
+                      for f, pair in versions.items()}
         for name, forward in assignment.items():
-            before, after = (base, head) if forward else (head, base)
+            before, after = versions[forward]
             place = os.path.join(out, name)
             progress(f"Making {name}'s directory")
             os.mkdir(place)
@@ -616,7 +619,7 @@ def stage(args):
     os.replace(f.name, record)
     backup = source.git_path("review-stage.patch")
     with open(backup, "wb") as f:
-        f.write(source.diff(base, head, "--binary", "--full-index",
+        f.write(source.diff(recovery_base, head, "--binary", "--full-index",
                             "--no-textconv"))
     print(f"Staged {base[:12]}..{head[:12]}: "
           + source.text("diff", "--shortstat", base, head))
@@ -626,8 +629,7 @@ def stage(args):
     if previous:
         print(f"Compared with {label(previous)}: " + source.text(
             "diff", "--shortstat", previous["base"], previous["head"]))
-        print(f"  New or different since then: {len(listed[True])} of the"
-              f" patch's {len(hunks(patches[True]))} hunks")
+        print(f"  Changed regions since then: {len(listed[True])}")
     print(f"Patch of the change as made: {backup}")
     return assignment
 
@@ -727,10 +729,10 @@ def parse(argv):
                         " both trees as it is (repeatable)")
     since = parser.add_mutually_exclusive_group()
     since.add_argument("--since-last", action="store_true",
-                       help="list the parts of the patch that changed since"
+                       help="list affected current-tree regions since"
                        " the last staging from this worktree")
     since.add_argument("--since", metavar="PREVIOUS",
-                       help="list the parts of the patch that changed since"
+                       help="list affected current-tree regions since"
                        " the last staging from this worktree into the"
                        " directory PREVIOUS")
     args = parser.parse_args(argv)

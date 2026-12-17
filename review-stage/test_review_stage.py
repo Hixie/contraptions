@@ -244,7 +244,213 @@ class Staging(unittest.TestCase):
                           read(os.path.join(self.tmp.name, "out", name),
                                "patch.diff"))
 
-    def test_later_rounds_list_only_the_hunks_that_changed(self):
+    def test_small_edits_to_added_files_have_precise_blind_ranges(self):
+        original = "".join(f"new line {i}\n" for i in range(1, 1001))
+        write(self.repo, "added.txt", original)
+        write(self.repo, "unchanged.txt", original)
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "added.txt", original.replace(
+            "new line 500\n", "corrected line\n"))
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name, forward in assignment.items():
+            place = os.path.join(self.tmp.name, "two", name)
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES),
+                             "added.txt: before line 500, after line 500\n")
+            self.assertEqual(read(place, "before/added.txt"),
+                             original if forward else read(self.repo, "added.txt"))
+            self.assertEqual(read(place, "after/added.txt"),
+                             read(self.repo, "added.txt") if forward else original)
+            self.assertEqual(read(place, "before/unchanged.txt"), original)
+            self.assertEqual(read(place, "after/unchanged.txt"), original)
+        source = review_stage.Source(self.repo)
+        recovery = read(self.repo, source.git_path("review-stage.patch"))
+        self.assertIn("+new line 1\n", recovery)
+        self.assertIn("+corrected line\n", recovery)
+
+    def test_removed_lines_in_an_added_file_leave_a_precise_gap(self):
+        write(self.repo, "added.txt", LINES)
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "added.txt", LINES.replace("line 20\n", ""))
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name, forward in assignment.items():
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES),
+                             "added.txt: before line 20, after gap after line 19\n"
+                             if forward else
+                             "added.txt: before gap after line 19, after line 20\n")
+
+    def test_reverted_changes_are_listed_without_a_current_patch_hunk(self):
+        write(self.repo, "a.txt", LINES.replace("line 3\n", "changed\n"))
+        write(self.repo, "dir/b.txt", "other change\n")
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "a.txt", LINES)
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name in assignment:
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES),
+                             "a.txt: before line 3, after line 3\n")
+
+    def test_a_complete_revert_is_reviewable(self):
+        write(self.repo, "a.txt", LINES.replace("line 3\n", "changed\n"))
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "a.txt", LINES)
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name in assignment:
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES),
+                             "a.txt: before line 3, after line 3\n")
+
+    def test_relocated_identical_edits_are_both_listed(self):
+        block = "one\ntwo\nthree\ntarget\nfive\nsix\nseven\n"
+        original = block + "separator\n" + block
+        write(self.repo, "repeated.txt", original)
+        git(self.repo, "add", "repeated.txt")
+        git(self.repo, "commit", "-q", "-m", "repeated")
+        write(self.repo, "repeated.txt", original.replace("target\n", "fixed\n", 1))
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "repeated.txt", block + "separator\n" +
+              block.replace("target\n", "fixed\n"))
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name in assignment:
+            self.assertCountEqual(read(os.path.join(self.tmp.name, "two", name),
+                                       review_stage.CHANGES).splitlines(), [
+                "repeated.txt: before line 4, after line 4",
+                "repeated.txt: before line 12, after line 12"])
+
+    def test_each_orientation_uses_its_own_asymmetric_diff_locations(self):
+        write(self.repo, "swap.txt", "A\nB\n")
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "swap.txt", "B\nA\n")
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name in assignment:
+            place = os.path.join(self.tmp.name, "two", name)
+            self.assertCountEqual(read(place, review_stage.CHANGES).splitlines(), [
+                "swap.txt: before line 1, after gap before line 1",
+                "swap.txt: before gap after line 2, after line 2"])
+            patch = git(os.path.join(place, "after"), "diff", "-U0",
+                        "--no-textconv", "HEAD", "--", "swap.txt")
+            self.assertIn("@@ -1 +0,0 @@", patch)
+            self.assertIn("@@ -2,0 +2 @@", patch)
+
+    def test_insertions_do_not_reselect_shifted_or_unchanged_added_lines(self):
+        write(self.repo, "a.txt", LINES.replace("line 30\n", "changed\n"))
+        write(self.repo, "added.txt", LINES)
+        self.stage("one", "--base", "HEAD")
+        write(self.repo, "a.txt", "start\n" + read(self.repo, "a.txt"))
+        write(self.repo, "added.txt", LINES.replace(
+            "line 20\n", "inserted\nline 20\n").replace("line 30\n", "fixed\n"))
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name, forward in assignment.items():
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES), (
+                "a.txt: before gap before line 1, after line 1\n"
+                "added.txt: before gap after line 19, after line 20\n"
+                "added.txt: before line 30, after line 31\n" if forward else
+                "a.txt: before line 1, after gap before line 1\n"
+                "added.txt: before line 20, after gap after line 19\n"
+                "added.txt: before line 31, after line 30\n"))
+
+    def test_followup_packets_use_the_previous_candidate_and_hide_orientation(self):
+        source = review_stage.Source(self.repo)
+        base = source.resolve("HEAD")
+        write(self.repo, "a.txt", LINES.replace("line 3\n", "first\n"))
+        git(self.repo, "commit", "-q", "-am", "first")
+        middle = source.resolve("HEAD")
+        write(self.repo, "a.txt", read(self.repo, "a.txt").replace(
+            "line 30\n", "second\n"))
+        git(self.repo, "commit", "-q", "-am", "second")
+        head = source.resolve("HEAD")
+        write(self.repo, "a.txt", read(self.repo, "a.txt").replace(
+            "line 35\n", "third\n"))
+        git(self.repo, "commit", "-q", "-am", "third")
+        last = source.resolve("HEAD")
+        for previous, current, locations in (
+                ((base, head), (middle, head), []),
+                ((base, head), (base, last), [35]),
+                ((base, head), (middle, last), [35])):
+            with self.subTest(locations=locations):
+                listed = review_stage.changed_ranges(source.diff(
+                    previous[1], current[1], "-U0"))
+                expected = [f"a.txt: before line {n}, after line {n}"
+                            for n in locations]
+                self.assertEqual(listed, expected)
+                self.assertEqual(review_stage.changed_ranges(
+                    source.diff(current[1], previous[1], "-U0")),
+                    expected)
+        self.stage("one", "--base", "HEAD~3", "--head", "HEAD~1")
+        assignment = self.stage("two", "--base", "HEAD~2", "--head", "HEAD",
+                                "--since-last")
+        for name, forward in assignment.items():
+            place = os.path.join(self.tmp.name, "two", name)
+            self.assertEqual(read(place, review_stage.CHANGES),
+                             "a.txt: before line 35, after line 35\n")
+            for side in ("before", "after"):
+                lines = read(place, side + "/a.txt").splitlines()
+                self.assertEqual(lines[2], "first")
+                self.assertEqual(lines[29], "second")
+                self.assertEqual(lines[34], "third" if (side == "after") == forward
+                                 else "line 35")
+                objects = git(os.path.join(place, side), "cat-file",
+                              "--batch-all-objects", "--batch-check=%(objectname)")
+                self.assertNotIn(base, objects.splitlines())
+        recovery = read(self.repo, source.git_path("review-stage.patch"))
+        self.assertNotIn("+first\n", recovery)
+        for line in ("+second\n", "+third\n"):
+            self.assertIn(line, recovery)
+
+    def test_copy_to_move_corrections_select_the_removed_file(self):
+        write(self.repo, "old.txt", LINES)
+        git(self.repo, "add", "old.txt")
+        git(self.repo, "commit", "-q", "-m", "old")
+        write(self.repo, "new.txt", LINES.replace("line 20\n", "changed\n"))
+        self.stage("one", "--base", "HEAD")
+        os.remove(os.path.join(self.repo, "old.txt"))
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name, forward in assignment.items():
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES),
+                             "old.txt: before lines 1-40, no after lines\n"
+                             if forward else
+                             "old.txt: no before lines, after lines 1-40\n")
+
+    def test_nontext_changes_and_removed_files_are_listed(self):
+        write(self.repo, "deleted.txt", "deleted\n" + LINES)
+        write(self.repo, "executable.txt", "executable\n")
+        write(self.repo, "renamed.txt", "renamed\n" + LINES)
+        with open(os.path.join(self.repo, "binary"), "wb") as f:
+            f.write(b"\0one")
+        write(self.repo, "empty", "")
+        with open(os.path.join(self.repo, "removed-binary"), "wb") as f:
+            f.write(b"\0removed")
+        self.stage("one", "--base", "HEAD")
+        os.remove(os.path.join(self.repo, "deleted.txt"))
+        os.remove(os.path.join(self.repo, "empty"))
+        os.remove(os.path.join(self.repo, "removed-binary"))
+        os.chmod(os.path.join(self.repo, "executable.txt"), 0o755)
+        os.rename(os.path.join(self.repo, "renamed.txt"),
+                  os.path.join(self.repo, "renamed-again.txt"))
+        with open(os.path.join(self.repo, "binary"), "wb") as f:
+            f.write(b"\0two")
+        assignment = self.stage("two", "--base", "HEAD", "--since-last")
+        for name in assignment:
+            self.assertEqual(read(os.path.join(self.tmp.name, "two", name),
+                                  review_stage.CHANGES),
+                             "binary: the whole file\n"
+                             "deleted.txt: before lines 1-41, no after lines\n"
+                             "empty: the whole file\n"
+                             "executable.txt: the whole file\n"
+                             "removed-binary: the whole file\n"
+                             "renamed-again.txt: the whole file\n"
+                             if assignment[name] else
+                             "binary: the whole file\n"
+                             "deleted.txt: no before lines, after lines 1-41\n"
+                             "empty: the whole file\n"
+                             "executable.txt: the whole file\n"
+                             "removed-binary: the whole file\n"
+                             "renamed.txt: the whole file\n")
+
+    def test_later_rounds_list_only_the_ranges_that_changed(self):
         write(self.repo, "a.txt", LINES.replace("line 3\n", "line three\n")
               .replace("line 30\n", "line thirty\n"))
         git(self.repo, "mv", "c.txt", "é c.txt")
@@ -263,10 +469,10 @@ class Staging(unittest.TestCase):
             place = os.path.join(self.tmp.name, "two", name)
             self.assertIn(review_stage.CHANGES, read(place, "README.md"))
             self.assertEqual(read(place, review_stage.CHANGES), (
-                "a.txt: before lines 27-33, after lines 27-34\n"
-                "é c.txt: before lines 32-38, after lines 32-38\n" if forward
-                else "a.txt: before lines 27-34, after lines 27-33\n"
-                "c.txt: before lines 32-38, after lines 32-38\n"))
+                "a.txt: before gap after line 30, after line 31\n"
+                "é c.txt: before line 35, after line 35\n" if forward
+                else "a.txt: before line 31, after gap after line 30\n"
+                "é c.txt: before line 35, after line 35\n"))
         assignment = self.stage("three", "--base", "HEAD~2", "--head",
                                 "HEAD", "--since-last")
         for name in assignment:
@@ -286,8 +492,8 @@ class Staging(unittest.TestCase):
         first = read(self.repo, record)
         write(self.repo, "a.txt", read(self.repo, "a.txt").replace(
             "line 30\n", "line thirty\n"))
-        # A mistaken staging, which leaves out the commit, is compared with
-        # the last one, and says so.
+        # The selected staging supplies the previous candidate,
+        # independently of the recovery patch's base.
         printed = io.StringIO()
         self.stage("wrong", "--base", "HEAD", "--since-last",
                    names=("🐓", "🦢"), printed=printed)
@@ -295,8 +501,7 @@ class Staging(unittest.TestCase):
             os.path.realpath(self.tmp.name), "one") + " (staged ",
             printed.getvalue())
         self.assertIn("1 file changed, 1 insertion(+), 1 deletion(-)\n"
-                      "  New or different since then: 1 of the patch's 1"
-                      " hunks\n", printed.getvalue())
+                      "  Changed regions since then: 1\n", printed.getvalue())
 
         def listed(out, *since):
             assignment = self.stage(out, "--base", "HEAD~1", *since,
@@ -305,10 +510,10 @@ class Staging(unittest.TestCase):
             return read(os.path.join(self.tmp.name, out, forward),
                         review_stage.CHANGES)
         self.assertEqual(listed("again", "--since-last"),
-                         "a.txt: before lines 1-6, after lines 1-6\n")
+                         "Nothing in the patch has changed.\n")
         self.assertEqual(listed("right", "--since", os.path.join(
             self.tmp.name, "x", "..", "one")),
-                         "a.txt: before lines 27-33, after lines 27-33\n")
+                         "a.txt: before line 30, after line 30\n")
 
         with self.assertRaisesRegex(review_stage.Failure,
                                     r"staged into:\n  \S+/one \(staged "
@@ -321,7 +526,7 @@ class Staging(unittest.TestCase):
         del staging["out"], staging["time"]
         write(self.repo, record, json.dumps(staging))
         self.assertEqual(listed("old", "--since-last"),
-                         "a.txt: before lines 27-33, after lines 27-33\n")
+                         "a.txt: before line 30, after line 30\n")
         with self.assertRaisesRegex(
                 review_stage.Failure,
                 "staged into:\n  a staging whose directory was not recorded"
@@ -687,27 +892,20 @@ class Staging(unittest.TestCase):
         self.assertTrue(review_stage.parse(["--remove", "out"]).remove)
 
 
-class Hunks(unittest.TestCase):
-    def test_descriptions(self):
+class Locations(unittest.TestCase):
+    def test_text_and_binary_file_locations(self):
         patch = (b"diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n"
                  b"@@ -0,0 +1 @@\n+one\n"
                  b"@@ -5,2 +6,0 @@ context\n-a\n-b\n"
                  b"diff --git a/y b/y\nindex 3..4 100644\n"
                  b"Binary files a/y and b/y differ\n")
-        self.assertEqual(review_stage.changed_hunks(b"", patch), [
-            "x: no before lines, after line 1",
-            "x: before lines 5-6, no after lines",
-            "y: the whole file"])
+        self.assertEqual(list(review_stage.file_changes(patch)), [
+            (("x", "x"), [((0, 0), (0, 1)), ((4, 6), (6, 6))]),
+            (("y", "y"), None)])
         quoted = (b'diff --git "a/\\tab" "b/\\tab"\nindex 5..6 100644\n'
                   b'Binary files "a/\\tab" and "b/\\tab" differ\n')
-        self.assertEqual(review_stage.changed_hunks(b"", quoted),
-                         ["\tab: the whole file"])
-        moved = patch.replace(b"@@ -5,2 +6,0 @@ context",
-                              b"@@ -9,2 +10,0 @@ other")
-        self.assertEqual(review_stage.changed_hunks(patch, moved), [])
-        rebinary = patch.replace(b"index 3..4", b"index 3..5")
-        self.assertEqual(review_stage.changed_hunks(patch, rebinary),
-                         ["y: the whole file"])
+        self.assertEqual(list(review_stage.file_changes(quoted)),
+                         [(("\tab", "\tab"), None)])
 
 
 if __name__ == "__main__":
