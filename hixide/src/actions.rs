@@ -1,0 +1,437 @@
+use crate::lines::CodePointColumns;
+use crate::model::{Document, StructureNode};
+
+/// One search match on a logical line, in 0-based `char` columns `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Match {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Clamp `n` into `[lo, hi]`, returning `lo` when `hi < lo`.
+pub fn clamp<T: Ord>(n: T, lo: T, hi: T) -> T {
+    n.min(hi).max(lo)
+}
+
+/// Largest `top` line index where the final content row shows the last line.
+pub fn max_top(line_count: usize, height: usize) -> usize {
+    let content_rows = height.saturating_sub(1).max(1);
+    line_count.saturating_sub(content_rows)
+}
+
+/// Largest pager `top` line index, keeping the last line at the end of the top quarter.
+pub fn max_pager_top(line_count: usize, height: usize) -> usize {
+    let content_rows = height.saturating_sub(1).max(1);
+    let visible_document_rows = content_rows.div_ceil(4).max(1);
+    line_count.saturating_sub(visible_document_rows)
+}
+
+/// Number of rows occupied by diff content, excluding the trailing empty line after a final newline.
+pub fn diff_content_row_count(row_count: usize, has_trailing_empty_line: bool) -> usize {
+    row_count.saturating_sub(usize::from(has_trailing_empty_line))
+}
+
+/// All occurrences of `query` in `doc` in document order, using smartcase.
+pub fn find_matches(doc: &Document, query: &str) -> Vec<Match> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let case_sensitive = query.chars().any(|c| c.is_ascii_uppercase());
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for (line, doc_line) in doc.lines.iter().enumerate() {
+        let original = &doc_line.text;
+        if case_sensitive {
+            find_plain_matches(line, original, &needle, &mut matches);
+        } else {
+            find_folded_matches(line, original, &needle, &mut matches);
+        }
+    }
+    matches
+}
+
+fn find_plain_matches(line: usize, original: &str, needle: &str, out: &mut Vec<Match>) {
+    let columns = CodePointColumns::new(original, vec![0]);
+    let mut from = 0usize;
+    while let Some(rel) = original[from..].find(needle) {
+        let idx = from + rel;
+        let start = columns.column_of(0, idx);
+        let end = columns.column_of(0, idx + needle.len());
+        out.push(Match { line, start, end });
+        from = idx + needle.len();
+    }
+}
+
+fn find_folded_matches(line: usize, original: &str, needle: &str, out: &mut Vec<Match>) {
+    let mut folded = String::with_capacity(original.len());
+    let mut orig_col_at = Vec::with_capacity(original.len() + 1);
+    let mut col = 0usize;
+    for ch in original.chars() {
+        for lower_ch in ch.to_lowercase() {
+            folded.push(lower_ch);
+            for _ in 0..lower_ch.len_utf8() {
+                orig_col_at.push(col);
+            }
+        }
+        col += 1;
+    }
+    orig_col_at.push(col);
+
+    let mut from = 0usize;
+    while let Some(rel) = folded[from..].find(needle) {
+        let idx = from + rel;
+        let start = orig_col_at[idx];
+        let end = orig_col_at[idx + needle.len() - 1] + 1;
+        out.push(Match { line, start, end });
+        from = idx + needle.len();
+    }
+}
+
+/// Index of the next match strictly after or before `(line, col)`, wrapping around.
+pub fn next_match_index(
+    matches: &[Match],
+    line: usize,
+    col: usize,
+    forward: bool,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    if forward {
+        for (i, m) in matches.iter().enumerate() {
+            if m.line > line || (m.line == line && m.start > col) {
+                return Some(i);
+            }
+        }
+        return Some(0);
+    }
+    for (i, m) in matches.iter().enumerate().rev() {
+        if m.line < line || (m.line == line && m.start < col) {
+            return Some(i);
+        }
+    }
+    Some(matches.len() - 1)
+}
+
+/// Next sibling at the same depth, climbing to ancestors' next siblings at subtree ends.
+pub fn tree_next_sibling(flat: &[StructureNode], idx: usize) -> usize {
+    let mut cur = idx;
+    while cur < flat.len() {
+        let depth = flat[cur].depth;
+        for (i, node) in flat.iter().enumerate().skip(cur + 1) {
+            if node.depth < depth {
+                break;
+            }
+            if node.depth == depth {
+                return i;
+            }
+        }
+        let parent = tree_parent(flat, cur);
+        if parent == cur {
+            return idx;
+        }
+        cur = parent;
+    }
+    idx
+}
+
+/// Previous sibling at the same depth, stepping up to the parent at a first child.
+pub fn tree_prev_sibling(flat: &[StructureNode], idx: usize) -> usize {
+    let Some(node) = flat.get(idx) else {
+        return idx;
+    };
+    for i in (0..idx).rev() {
+        if flat[i].depth < node.depth {
+            break;
+        }
+        if flat[i].depth == node.depth {
+            return i;
+        }
+    }
+    tree_parent(flat, idx)
+}
+
+/// Next node in pre-order traversal, clamped to the final node.
+pub fn tree_pre_order_next(flat: &[StructureNode], idx: usize) -> usize {
+    if flat.is_empty() {
+        return 0;
+    }
+    (idx + 1).min(flat.len() - 1)
+}
+
+/// Previous node in pre-order traversal, clamped to `0`.
+pub fn tree_pre_order_prev(flat: &[StructureNode], idx: usize) -> usize {
+    if flat.is_empty() {
+        return 0;
+    }
+    idx.saturating_sub(1).min(flat.len() - 1)
+}
+
+/// Nearest enclosing ancestor node with smaller depth, or `idx` for a root node.
+pub fn tree_parent(flat: &[StructureNode], idx: usize) -> usize {
+    let depth = flat.get(idx).map_or(0, |n| n.depth);
+    for i in (0..idx.min(flat.len())).rev() {
+        if flat[i].depth < depth {
+            return i;
+        }
+    }
+    idx
+}
+
+/// First child of `idx` when the next pre-order node is one level deeper, else `idx`.
+pub fn tree_child(flat: &[StructureNode], idx: usize) -> usize {
+    let Some(node) = flat.get(idx) else {
+        return idx;
+    };
+    if let Some(next) = flat.get(idx + 1)
+        && next.depth == node.depth + 1
+    {
+        return idx + 1;
+    }
+    idx
+}
+
+/// Index of the innermost node whose line range contains `line`.
+pub fn node_at_line(flat: &[StructureNode], line: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, n) in flat.iter().enumerate() {
+        if line >= n.start_line && line <= n.end_line {
+            let span = n.end_line - n.start_line;
+            if best.is_none_or(|(_, best_span)| span <= best_span) {
+                best = Some((i, span));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Vertical scroll position framing `[start_line, end_line]`.
+pub fn frame_top(start_line: usize, end_line: usize, height: usize, line_count: usize) -> usize {
+    let rows = height.saturating_sub(1).max(1);
+    let node_height = end_line.saturating_sub(start_line) + 1;
+    let lead = if node_height <= rows {
+        (rows - node_height) / 2
+    } else {
+        rows / 10
+    };
+    start_line
+        .saturating_sub(lead)
+        .min(max_pager_top(line_count, height))
+}
+
+/// Minimal vertical scroll adjustment keeping `anchor_line` inside the viewport.
+pub fn scroll_to_anchor(
+    anchor_line: usize,
+    top: usize,
+    height: usize,
+    line_count: usize,
+) -> usize {
+    let rows = height.saturating_sub(1).max(1);
+    let bottom = top + rows - 1;
+    if anchor_line >= top && anchor_line <= bottom {
+        return top;
+    }
+    let margin = (rows / 4).min(3);
+    let target = if anchor_line < top {
+        anchor_line.saturating_sub(margin)
+    } else {
+        (anchor_line + 1 + margin).saturating_sub(rows)
+    };
+    target.min(max_pager_top(line_count, height))
+}
+
+/// First node starting in the viewport `[top, top + rows - 1]`, falling back to
+/// the innermost node enclosing `top`, or `0`.
+pub fn node_for_viewport(flat: &[StructureNode], top: usize, height: usize) -> usize {
+    let rows = height.saturating_sub(1).max(1);
+    let bottom = top + rows - 1;
+    for (i, n) in flat.iter().enumerate() {
+        if n.start_line >= top && n.start_line <= bottom {
+            return i;
+        }
+    }
+    node_at_line(flat, top).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::StructureKind;
+
+    fn node(depth: usize, label: &str, start_line: usize, end_line: usize) -> StructureNode {
+        StructureNode {
+            kind: StructureKind::Variable,
+            label: label.to_owned(),
+            name: None,
+            name_offset: None,
+            start_line,
+            end_line,
+            start_col: 0,
+            end_col: 0,
+            start_offset: 0,
+            end_offset: 0,
+            depth,
+            children: Vec::new(),
+            meta: None,
+            ast_kinds: Vec::new(),
+        }
+    }
+
+    fn nav_tree() -> Vec<StructureNode> {
+        vec![
+            node(0, "Z", 0, 1),
+            node(0, "A", 2, 10),
+            node(1, "A1", 3, 7),
+            node(2, "A1a", 4, 4),
+            node(2, "A1b", 5, 6),
+            node(1, "A2", 8, 9),
+            node(0, "B", 11, 15),
+            node(1, "B1", 12, 14),
+        ]
+    }
+
+    #[test]
+    fn clamp_and_max_tops() {
+        assert_eq!(clamp(5, 0, 3), 3);
+        assert_eq!(clamp(-1, 0, 3), 0);
+        assert_eq!(clamp(2, 0, 3), 2);
+        assert_eq!(max_top(100, 24), 77);
+        assert_eq!(max_top(5, 24), 0);
+        assert_eq!(max_pager_top(100, 21), 95);
+        assert_eq!(max_pager_top(5, 21), 0);
+        assert_eq!(max_pager_top(100, 2), 99);
+        assert_eq!(diff_content_row_count(10, true), 9);
+        assert_eq!(diff_content_row_count(10, false), 10);
+        assert_eq!(diff_content_row_count(0, true), 0);
+    }
+
+    #[test]
+    fn smartcase_and_unicode_fold_columns() {
+        let doc = Document::plain("token Token TOKEN\nother");
+        assert_eq!(find_matches(&doc, "").len(), 0);
+        assert_eq!(find_matches(&doc, "token").len(), 3);
+        assert_eq!(
+            find_matches(&doc, "Token"),
+            vec![Match {
+                line: 0,
+                start: 6,
+                end: 11
+            }]
+        );
+
+        assert_eq!(
+            find_matches(&Document::plain("İx foo"), "foo"),
+            vec![Match {
+                line: 0,
+                start: 3,
+                end: 6
+            }]
+        );
+        assert_eq!(
+            find_matches(&Document::plain("İİ foo"), "foo"),
+            vec![Match {
+                line: 0,
+                start: 3,
+                end: 6
+            }]
+        );
+        assert_eq!(
+            find_matches(&Document::plain("𝑻x bar"), "bar"),
+            vec![Match {
+                line: 0,
+                start: 3,
+                end: 6
+            }]
+        );
+        assert_eq!(
+            find_matches(&Document::plain("İx"), "i"),
+            vec![Match {
+                line: 0,
+                start: 0,
+                end: 1
+            }]
+        );
+        assert_eq!(
+            find_matches(&Document::plain("xA𝑻y"), "A𝑻"),
+            vec![Match {
+                line: 0,
+                start: 1,
+                end: 3
+            }]
+        );
+    }
+
+    #[test]
+    fn next_match_index_forward_backward_and_wrap() {
+        let matches = vec![
+            Match {
+                line: 2,
+                start: 4,
+                end: 8,
+            },
+            Match {
+                line: 5,
+                start: 0,
+                end: 4,
+            },
+            Match {
+                line: 9,
+                start: 2,
+                end: 6,
+            },
+        ];
+        assert_eq!(next_match_index(&matches, 0, 0, true), Some(0));
+        assert_eq!(next_match_index(&matches, 2, 4, true), Some(1));
+        assert_eq!(next_match_index(&matches, 9, 2, true), Some(0));
+        assert_eq!(next_match_index(&matches, 9, 2, false), Some(1));
+        assert_eq!(next_match_index(&matches, 0, 0, false), Some(2));
+        assert_eq!(next_match_index(&[], 0, 0, true), None);
+    }
+
+    #[test]
+    fn tree_navigation_and_viewport_framing() {
+        let flat = nav_tree();
+        assert_eq!(tree_parent(&flat, 3), 2);
+        assert_eq!(tree_parent(&flat, 2), 1);
+        assert_eq!(tree_parent(&flat, 1), 1);
+        assert_eq!(tree_child(&flat, 1), 2);
+        assert_eq!(tree_child(&flat, 3), 3);
+
+        assert_eq!(tree_next_sibling(&flat, 3), 4);
+        assert_eq!(tree_prev_sibling(&flat, 4), 3);
+        assert_eq!(tree_next_sibling(&flat, 4), 5);
+        assert_eq!(tree_next_sibling(&flat, 5), 6);
+        assert_eq!(tree_prev_sibling(&flat, 3), 2);
+        assert_eq!(tree_next_sibling(&flat, 7), 7);
+        assert_eq!(tree_prev_sibling(&flat, 0), 0);
+
+        assert_eq!(tree_pre_order_next(&flat, 1), 2);
+        assert_eq!(tree_pre_order_next(&flat, 7), 7);
+        assert_eq!(tree_pre_order_prev(&flat, 2), 1);
+        assert_eq!(tree_pre_order_prev(&flat, 0), 0);
+
+        assert_eq!(node_at_line(&flat, 5), Some(4));
+        assert_eq!(node_at_line(&flat, 99), None);
+
+        assert_eq!(frame_top(20, 29, 40, 1000), 6);
+        assert_eq!(frame_top(100, 200, 40, 1000), 97);
+        assert_eq!(frame_top(0, 2, 40, 1000), 0);
+        assert_eq!(frame_top(999, 999, 40, 1000), 980);
+
+        assert_eq!(scroll_to_anchor(15, 10, 12, 1000), 10);
+        assert_eq!(scroll_to_anchor(0, 50, 12, 1000), 0);
+        assert_eq!(scroll_to_anchor(999, 0, 12, 1000), 991);
+
+        assert_eq!(node_for_viewport(&flat, 0, 10), 0);
+        assert_eq!(node_for_viewport(&flat, 8, 3), 5);
+        assert_eq!(node_for_viewport(&flat, 13, 2), 7);
+    }
+}

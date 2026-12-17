@@ -1,61 +1,66 @@
 # `hixide` dependencies
 
-This guide covers the Tree-sitter runtime and grammar packages that `hixide`
-loads. `package.json` pins their exact versions and `package-lock.json` locks
-the dependency tree. `.npmrc` sets `ignore-scripts=true` so `npm ci` and
-`npm install` do not run scripts that packages declare for installation.
+`Cargo.toml` declares the crates that `hixide` compiles into a single native
+binary. `Cargo.lock` locks the exact versions and SHA-256 checksums of the
+entire dependency graph.
 
-## Tree-sitter
+## TypeScript and JavaScript (`oxc`)
 
-`package.json` pins `web-tree-sitter` and `tree-sitter-python` to exact
-versions. `hixide` colors and navigates Python through them. Each grammar
-package ships a compiled WebAssembly parser whose binary interface must match
-the runtime that loads it. A version range on either package could pair a parser
-with a runtime that rejects it when a view opens a Python file rather than when
-dependencies install. Update the two packages together. Run the Python tests
-afterward.
+TypeScript, TSX, JavaScript, and JSX parsing, syntax highlighting, structure
+trees, and in-process symbol and type resolution run on the `oxc` crates
+(`oxc_allocator`, `oxc_ast`, `oxc_ast_visit`, `oxc_parser`, `oxc_semantic`,
+`oxc_span`, and `oxc_syntax`, locked at `0.152.0`) in
+`src/languages/typescript/parse.rs` and `src/languages/typescript/semantics.rs`.
+All seven `oxc_*` crates share internal syntax types, so update them to the same
+release version together. Run `cargo test --lib languages::typescript` after any
+update.
 
-`src/languages/python/python.ts` loads `tree-sitter-python`. It imports the
-package's `package.json` so type checking verifies that the package is
-installed, and resolves the compiled `.wasm` grammar file beside it with
-`import.meta.resolve`. The Tree-sitter adapter then reads that file from disk.
-Type checking does not exercise the WebAssembly load, so check any roll by
-running `hixide` against a `.py` file.
+## Tree-sitter grammars
 
-Starlark, whose syntax is a subset of Python's, runs on the same compiled
-grammar through `src/languages/starlark/starlark.ts`, with Python's highlight
-query and one pattern of its own. Rolling `tree-sitter-python` therefore also
-needs the Starlark tests, and `hixide` against a Bazel `BUILD` file.
+`tree-sitter` (`0.27.3`) compiles the C Tree-sitter runtime into the binary.
+Each grammar crate compiles its C parser tables through Cargo's `cc` build
+script and exposes a `LanguageFn` function pointer through
+`tree-sitter-language`:
 
-Swift reaches its grammar through `src/languages/swift/swift.ts`, pinned to
-`@binclusive/tree-sitter-swift-wasm`. The Swift grammar is
-[`alex-pinkus/tree-sitter-swift`](https://github.com/alex-pinkus/tree-sitter-swift),
-whose own npm package ships no compiled WebAssembly grammar; its WebAssembly
-build is published only as an asset on each GitHub release. Version 0.1.0 holds
-the 0.7.3 release's `tree-sitter-swift.wasm`, whose SHA-256 is
-`0258a7ef17303a8079ffe0748b3583d59656b5c3e8653fca7b6451b3e6689eb2`. Before
-rolling it, confirm that the package's `wasm/tree-sitter-swift.wasm` has the
-same digest as the upstream release asset, then run the Swift tests and `hixide`
-against a `.swift` file.
+- `tree-sitter-python` (`0.25.0`): parses both Python
+  (`src/languages/treesitter/python.rs`) and Starlark
+  (`src/languages/treesitter/starlark.rs`). Starlark adds its own highlight
+  patterns onto Python's grammar, so rolling `tree-sitter-python` requires
+  running both the Python and Starlark tests.
+- `tree-sitter-rust` (`0.24.2`): Rust (`src/languages/treesitter/rust_lang.rs`).
+- `tree-sitter-go` (`0.25.0`): Go (`src/languages/treesitter/go_lang.rs`).
+- `tree-sitter-c` (`0.24.2`) and `tree-sitter-cpp` (`0.23.4`): C, C++, CUDA, and
+  `.h` headers (`src/languages/treesitter/c_family.rs`).
+- `tree-sitter-bash` (`0.25.1`): Bash and POSIX shell
+  (`src/languages/treesitter/shell.rs`).
+- `tree-sitter-toml-ng` (`0.7.0`): TOML
+  (`src/languages/treesitter/toml_lang.rs`).
+- `tree-sitter-hcl` (`1.1.0`): HCL, OpenTofu, and Terraform
+  (`src/languages/treesitter/hcl.rs`).
+- `tree-sitter-swift` (`0.7.4`): Swift (`src/languages/treesitter/swift.rs`).
+- `tree-sitter-kotlin-ng` (`1.1.0`): Kotlin and `.gradle.kts`
+  (`src/languages/treesitter/kotlin.rs`).
+- `tree-sitter-css` (`0.25.0`): CSS (`src/languages/treesitter/css.rs`).
+- `tree-sitter-html` (`0.23.2`): HTML (`src/languages/treesitter/html.rs`),
+  which delegates inline `<script>` and `<style>` regions to the TypeScript,
+  JSON, and CSS highlighters.
+- `tree-sitter-pascal` (`0.10.2`): ObjectPascal, Delphi, and FreePascal
+  (`src/languages/treesitter/pascal.rs`).
+- `tree-sitter-dart-orchard` (`0.7.1`): Dart
+  (`src/languages/treesitter/dart.rs`).
 
-Kotlin reaches its grammar through `src/languages/kotlin/kotlin.ts`, pinned to
-`@binclusive/tree-sitter-kotlin-wasm`. The Kotlin grammar is
-[`tree-sitter-grammars/tree-sitter-kotlin`](https://github.com/tree-sitter-grammars/tree-sitter-kotlin).
-Version 0.1.0 holds the 1.1.0 release's `tree-sitter-kotlin.wasm`, whose SHA-256
-is `7009d69453bc8735e438b2818a633efb21c88f99782769abba60dffedfab73f7`. Before
-rolling it, confirm that the package's `wasm/tree-sitter-kotlin.wasm` matches
-the upstream release asset digest, roll it with `web-tree-sitter`, and run the
-Kotlin tests and `hixide` against a `.kt` file.
+`src/languages/treesitter/tests.rs` compiles and validates every grammar's
+highlight query against its compiled node kinds. Whenever you update
+`tree-sitter` or any `tree-sitter-*` crate, run
+`cargo test --lib languages::treesitter::tests` and open a sample file in
+`./hixide` to confirm that all query node and field names match the updated
+grammar.
 
-TOML (`src/languages/toml/toml.ts`, `@tree-sitter-grammars/tree-sitter-toml`),
-HCL (`src/languages/hcl/hcl.ts`, `@tree-sitter-grammars/tree-sitter-hcl`), Rust
-(`src/languages/rust/rust.ts`, `tree-sitter-rust`), C and C++
-(`src/languages/c-family/c-family.ts`, `tree-sitter-c` and `tree-sitter-cpp`),
-Shell (`src/languages/shell/shell.ts`, `tree-sitter-bash`), Go
-(`src/languages/go/go.ts`, `tree-sitter-go`), CSS (`src/languages/css/css.ts`,
-`tree-sitter-css`), and HTML (`src/languages/html/html.ts`, `tree-sitter-html`)
-all ship their WebAssembly builds directly in their official packages. Pin each
-package to an exact version and update them together with `web-tree-sitter`.
-Keep `tree-sitter-c` inside the version range that `tree-sitter-cpp` declares so
-`package-lock.json` holds one copy, then run the matching language tests and
-`hixide` against a sample file.
+## TLS and terminal libraries
+
+GitHub HTTPS requests (`src/github.rs`) and certificate-pinned TLS 1.3
+connections to `touch-gate` (`src/touchgate.rs`) use `rustls` (`0.23`), `ring`
+(`0.17`), and `webpki-roots` (`1.0`). Compiling the TLS implementation into the
+binary keeps TLS behavior consistent across macOS and Linux. Raw terminal
+control, window-size `ioctl` queries, signal delivery, and `poll` multiplexing
+in `src/pager.rs` use `libc` (`0.2`).

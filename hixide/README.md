@@ -1,12 +1,12 @@
 # hixide
 
 `hixide` is an interactive, syntax-aware terminal pager for source files,
-unified diffs, and Git commit output. When standard output is not a terminal, it
-prints the colorized output and exits, like `less`.
+unified diffs, and Git commit output on macOS and Linux. When standard output is
+not a terminal, it prints the colorized output and exits, like `less`.
 
 ## Running it
 
-Invoke the launcher script directly or put a link to it on `PATH`:
+Invoke the launcher script directly or put a symbolic link to it on `PATH`:
 
 ```sh
 git diff origin/main | ./hixide
@@ -22,16 +22,13 @@ To use it as your default pager and Git pager, point `PAGER` at the launcher:
 export PAGER="$HOME/dev/contraptions/hixide/hixide"
 ```
 
-`hixide` requires Node.js 25 or newer. `mise.toml` pins the Node.js version that
-the launcher looks for first under `mise`. When `node_modules` is absent or
-`package-lock.json` is newer than the last install, the launcher installs the
-locked dependencies with `npm ci`. When `dist/current/cli.mjs` is absent or
-older than the source files, configuration files, or installed dependencies, the
-launcher builds a versioned bundle under `dist/` and points `dist/current` at
-it. When `NODE_COMPILE_CACHE` is unset, the launcher sets it to
-`${XDG_CACHE_HOME:-$HOME/.cache}/hixide/compile-cache`. Node.js stores compiled
-JavaScript in per-version subdirectories under that path and reuses it across
-runs.
+`hixide` is a single native binary built with a Rust 2024 toolchain (`cargo`
+1.85 or newer and a C compiler for the statically linked Tree-sitter grammars).
+When `target/release/hixide` is absent or older than `Cargo.toml`, `Cargo.lock`,
+or any file under `src/`, the launcher takes an exclusive lock on
+`target/.hixide-build.lock` and builds the release binary with
+`cargo build --release --locked --quiet`. Subsequent runs execute
+`target/release/hixide` directly.
 
 ## Options
 
@@ -49,18 +46,28 @@ runs.
 
 ## Features
 
-- Syntax highlighting and structure navigation (`w`/`s`/`a`/`d`, `Tab`) across
-  TypeScript, JavaScript, Markdown, JSON, JSONC, YAML, Python, Go, Swift,
-  Kotlin, Rust, TOML, HCL, Starlark, Bazel rc, Lean, C, C++, CUDA, CSS, HTML,
-  shell, makefiles, Dockerfiles, INI, dotenv, Java properties, Graphviz DOT,
-  ProGuard, Git config, Git attributes, ignore files, GNU linker scripts, XML,
-  Org mode, CSV/TSV/tables, assembly, SQL, Jinja and Terraform templates, and
-  binary hex dumps.
-- Optional TypeScript inferred types and go-to-definition (`Enter` for the info
-  card, `t` to look up a definition).
+- Syntax highlighting and structure navigation (`w`/`s`/`a`/`d`, `Tab`,
+  `Shift-Tab`) across TypeScript, JavaScript, Markdown, JSON, JSONC, JSON Lines,
+  YAML, Python, Go, Swift, Kotlin, Rust, ObjectPascal, Dart, TOML, HCL,
+  Starlark, Bazel rc, Lean, C, C++, CUDA, CSS, HTML, shell, makefiles,
+  Dockerfiles, INI, dotenv, Java properties, Graphviz DOT, ProGuard, Git config,
+  Git attributes, systemd units, directive configuration, authorized keys,
+  ignore files, GNU linker scripts, XML, Org mode, CSV/TSV/tables, assembly,
+  SQL, Jinja and Terraform templates, and binary hex dumps.
+- Inferred types and go-to-definition (`Enter` for the info card, `t` to look up
+  a definition). TypeScript and JavaScript resolve bindings, module import maps
+  (`deno.json`, `deno.jsonc`, and `tsconfig.json`), and structural types
+  directly in Rust. They also query `tsgo` or `typescript-language-server` when
+  either program is installed on `PATH`. Rust (`rust-analyzer`), ObjectPascal
+  (`pasls`), Dart (`dart language-server --protocol=lsp`), C, C++, and CUDA
+  (`clangd`), Swift (`sourcekit-lsp`), Go (`gopls`), Python
+  (`pyright-langserver` or `pylsp`), and Kotlin (`kotlin-language-server`) start
+  their Language Server Protocol server over standard input and output in the
+  background when installed on `PATH`.
 - In-place editing (`e`) for files and diffs, including amending the commit
   message and changed files of `git show` output (`F3` or `Ctrl-X Ctrl-S`),
-  reverting hunks or files (`Ctrl-R`), and resurrecting deleted lines (`R`).
+  reverting hunks or files (`Ctrl-R`), expanding hunk context (`Ctrl-L`), and
+  resurrecting deleted lines (`R`).
 - Diff file filtering (`f`, `F`, `E`, `T` for tests, `M` for Markdown, `C` for
   comment-only files), file and commit index (`i`), and commit stepping
   (`<`/`>`).
@@ -100,7 +107,7 @@ is the same wire protocol used by
 - **Connecting.** `hixide` opens a plain TCP connection to `host:port` (for
   IPv6, `[host]:port`). There is no TLS, no HTTP, and no handshake: the relay
   subscribes the client when it accepts the connection. `hixide` sends nothing
-  and turns on TCP keepalive (`setKeepAlive(true)`). Because the relay keeps no
+  and turns on TCP keepalive (`SO_KEEPALIVE`). Because the relay keeps no
   history for disconnected clients, `hixide` connects before opening the browser
   page or showing the link.
 - **Frames.** Each delivery arrives as a 4-byte big-endian unsigned integer
@@ -139,10 +146,10 @@ is the same wire protocol used by
 ## Development
 
 ```sh
-npm run build
-npm run check
-npm test
+cargo build --release --locked
+cargo check --tests
+cargo test
 ```
 
-See [DEPENDENCIES.md](DEPENDENCIES.md) for pinning and rolling the Tree-sitter
-grammar packages.
+See [DEPENDENCIES.md](DEPENDENCIES.md) for updating the locked Rust and
+Tree-sitter crates.

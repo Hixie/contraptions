@@ -39,50 +39,37 @@ case ${safe_target} in
 esac
 dir=$(CDPATH= cd -P -- "$(dirname -- "${safe_target}")" && pwd -P)
 
-node_bin=""
-pinned=$(sed -n 's/^[[:space:]]*node[[:space:]]*=[[:space:]]*["'\'']\([^"'\'']*\)["'\''].*/\1/p' "${dir}/mise.toml" 2>/dev/null | head -n 1 || true)
-mise_root=${MISE_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise}
-if [ -n "${pinned}" ] && [ -x "${mise_root}/installs/node/${pinned}/bin/node" ]; then
-  node_bin="${mise_root}/installs/node/${pinned}/bin/node"
-elif command -v mise >/dev/null 2>&1; then
-  node_bin=$(mise -C "${dir}" which node 2>/dev/null || true)
-fi
-if [ -z "${node_bin}" ]; then
-  node_bin=node
-fi
-
-cache_root=${XDG_CACHE_HOME:-${HOME:+${HOME}/.cache}}
-if [ -z "${NODE_COMPILE_CACHE:-}" ] && [ -n "${cache_root}" ]; then
-  NODE_COMPILE_CACHE="${cache_root}/hixide/compile-cache"
-  export NODE_COMPILE_CACHE
-fi
-
-stamp="${dir}/node_modules/.package-lock.json"
-current_dir="${dir}/dist/current"
-bundle="${current_dir}/cli.mjs"
-
-needs_install() {
-  [ ! -f "${stamp}" ] || [ -n "$(find "${dir}/package-lock.json" -newer "${stamp}")" ]
-}
+bin="${dir}/target/release/hixide"
 
 needs_build() {
-  [ ! -f "${bundle}" ] ||
-    [ ! -f "${current_dir}/parseworker.mjs" ] ||
-    [ ! -f "${current_dir}/programworker.mjs" ] ||
-    [ -n "$(find "${dir}/cli.ts" "${dir}/src" "${dir}/scripts/build.ts" "${dir}/package.json" "${dir}/package-lock.json" "${dir}/tsconfig.json" "${stamp}" -newer "${bundle}")" ]
+  [ ! -x "${bin}" ] ||
+    [ -n "$(find "${dir}/Cargo.toml" "${dir}/Cargo.lock" "${dir}/src" -newer "${bin}")" ]
+}
+
+find_cargo() {
+  if command -v cargo >/dev/null 2>&1; then
+    command -v cargo
+    return
+  fi
+  if [ -n "${HOME:-}" ] && [ -x "${HOME}/.cargo/bin/cargo" ]; then
+    printf '%s\n' "${HOME}/.cargo/bin/cargo"
+    return
+  fi
+  if command -v mise >/dev/null 2>&1; then
+    resolved_cargo=$(mise -C "${dir}" which cargo 2>/dev/null || true)
+    if [ -n "${resolved_cargo}" ] && [ -x "${resolved_cargo}" ]; then
+      printf '%s\n' "${resolved_cargo}"
+      return
+    fi
+  fi
+  echo "hixide: cargo not found on PATH or ~/.cargo/bin" >&2
+  exit 1
 }
 
 prepare_locked() {
-  if needs_install; then
-    npm_bin="$(dirname -- "${node_bin}")/npm"
-    if [ ! -x "${npm_bin}" ]; then
-      npm_bin=npm
-    fi
-    (cd -- "${dir}" && "${npm_bin}" ci --silent --no-audit --no-fund >&2)
-    touch "${stamp}"
-  fi
   if needs_build; then
-    "${node_bin}" "${dir}/scripts/build.ts"
+    cargo_bin=$(find_cargo)
+    "${cargo_bin}" build --release --locked --quiet --manifest-path "${dir}/Cargo.toml"
   fi
 }
 
@@ -91,9 +78,9 @@ if [ "${HIXIDE_PREPARE_ONLY:-}" = "1" ]; then
   exit 0
 fi
 
-if needs_install || needs_build; then
-  mkdir -p "${dir}/dist"
-  lock_file="${dir}/dist/.build.lock"
+if needs_build; then
+  mkdir -p "${dir}/target"
+  lock_file="${dir}/target/.hixide-build.lock"
   if [ "$(uname -s)" != "Darwin" ] && command -v flock >/dev/null 2>&1; then
     HIXIDE_PREPARE_ONLY=1 flock "${lock_file}" /bin/sh "${dir}/hixide"
   elif command -v perl >/dev/null 2>&1; then
@@ -108,4 +95,4 @@ if needs_install || needs_build; then
   fi
 fi
 
-exec "${node_bin}" "${bundle}" "$@"
+exec "${bin}" "$@"

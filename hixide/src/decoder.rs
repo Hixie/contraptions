@@ -1,0 +1,176 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderId {
+    Utf8,
+    RawBytes,
+}
+
+impl DecoderId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::RawBytes => "raw-bytes",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedLanguageSource {
+    pub text: String,
+    pub has_utf8_bom: bool,
+    pub decoder_id: DecoderId,
+}
+
+impl DecodedLanguageSource {
+    pub fn encode(&self, text: &str) -> Result<Vec<u8>, String> {
+        match self.decoder_id {
+            DecoderId::Utf8 => {
+                if self.has_utf8_bom {
+                    Ok(encode_utf8_with_bom(text))
+                } else {
+                    Ok(text.as_bytes().to_vec())
+                }
+            }
+            DecoderId::RawBytes => encode_raw_bytes(text),
+        }
+    }
+}
+
+pub const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+
+pub fn has_utf8_bom_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&UTF8_BOM)
+}
+
+/// Strict UTF-8 decoding: strips a leading UTF-8 BOM (recording `has_utf8_bom = true`)
+/// and rejects invalid UTF-8 sequences.
+pub fn decode_utf8(bytes: &[u8]) -> Result<DecodedLanguageSource, String> {
+    let had_bom = has_utf8_bom_bytes(bytes);
+    let body = if had_bom { &bytes[3..] } else { bytes };
+    let text = std::str::from_utf8(body)
+        .map_err(|e| format!("Invalid UTF-8 byte sequence: {e}"))?
+        .to_owned();
+    Ok(DecodedLanguageSource {
+        text,
+        has_utf8_bom: had_bom,
+        decoder_id: DecoderId::Utf8,
+    })
+}
+
+/// Byte-preserving Latin-1 (`U+0000`..=`U+00FF`) string representation where each
+/// Unicode scalar stores one raw input byte.
+pub fn decode_raw_bytes(bytes: &[u8]) -> DecodedLanguageSource {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        text.push(char::from(b));
+    }
+    DecodedLanguageSource {
+        text,
+        has_utf8_bom: false,
+        decoder_id: DecoderId::RawBytes,
+    }
+}
+
+pub fn encode_utf8(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+pub fn encode_utf8_with_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + text.len());
+    out.extend_from_slice(&UTF8_BOM);
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+pub fn encode_raw_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len());
+    for (idx, ch) in text.chars().enumerate() {
+        let code = ch as u32;
+        if code > 0xff {
+            return Err(format!(
+                "Raw-byte source contains a non-byte code unit at offset {idx}."
+            ));
+        }
+        out.push(code as u8);
+    }
+    Ok(out)
+}
+
+/// Incremental NUL-byte and invalid-UTF-8 detector across arbitrary byte chunks.
+#[derive(Debug, Default, Clone)]
+pub struct Utf8BinaryProbe {
+    binary: bool,
+    tail: [u8; 4],
+    tail_len: usize,
+}
+
+impl Utf8BinaryProbe {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> bool {
+        if self.binary {
+            return true;
+        }
+        if bytes.contains(&0) {
+            self.binary = true;
+            return true;
+        }
+        let mut cursor = 0usize;
+        if self.tail_len > 0 {
+            while self.tail_len < 4 && cursor < bytes.len() {
+                self.tail[self.tail_len] = bytes[cursor];
+                self.tail_len += 1;
+                cursor += 1;
+                if std::str::from_utf8(&self.tail[..self.tail_len]).is_ok() {
+                    self.tail_len = 0;
+                    break;
+                }
+            }
+            if self.tail_len > 0 {
+                match std::str::from_utf8(&self.tail[..self.tail_len]) {
+                    Ok(_) => self.tail_len = 0,
+                    Err(e) => {
+                        if e.error_len().is_some() {
+                            self.binary = true;
+                            return true;
+                        }
+                        if cursor < bytes.len() {
+                            self.binary = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        let rest = &bytes[cursor..];
+        match std::str::from_utf8(rest) {
+            Ok(_) => false,
+            Err(e) => {
+                if e.error_len().is_some() {
+                    self.binary = true;
+                    return true;
+                }
+                let rem = &rest[e.valid_up_to()..];
+                if rem.len() >= 4 {
+                    self.binary = true;
+                    return true;
+                }
+                self.tail[..rem.len()].copy_from_slice(rem);
+                self.tail_len = rem.len();
+                false
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> bool {
+        if self.binary {
+            return true;
+        }
+        if self.tail_len > 0 {
+            self.binary = true;
+        }
+        self.binary
+    }
+}
