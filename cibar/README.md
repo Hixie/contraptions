@@ -6,7 +6,7 @@ a glance how many jobs are running and how many last failed on default
 branches. When a workflow on a repository's default branch, in a run that a
 push started, turns red or green, a plane flies across the screen towing a
 banner that says so. Whenever a job on a default branch fails, cibar starts
-a Gemini, Codex or Claude session to fix it. A pull request's runs start
+a Claude, Codex or Gemini session to fix it. A pull request's runs start
 nothing: they are its author's to look after.
 
 cibar reads what is going on from GitHub's API when it starts, and when
@@ -113,15 +113,14 @@ on GitHub, and beside each, what cibar did about it: how long ago it sent
 the job to Claude, Codex or Gemini, which the system keeps up to date,
 opening the session in the Claude app when sent to Claude, opening the
 thread in the Codex app when sent to Codex, and activating Antigravity when
-sent to Gemini; "sending to Codex…", for example, while a session is
-starting for it; "send to Codex", for example, which starts a session on
-the runner chosen below, when cibar did not send it, for example because automatic
-sessions were paused or it failed while cibar was not listening; or, in
-brackets, why it cannot be sent, such as "from a fork". When a later run of the job is under way, which will replace its
-failure, the job's symbol from the Running column follows, a play sign if
-the job is running and a clock if it is queued, which opens that run's job.
-Then
-**Default Branches**: each repository whose default branch is red, or that
+sent to Gemini; "sending to Codex…" while a session is starting for it;
+"send to Codex", naming the runner chosen below, which starts a session on
+it, when cibar did not send the job, as when automatic sessions were paused
+or the job failed while cibar was not listening; or, in brackets, why it
+cannot be sent, such as "from a fork". When a later run of the job is under
+way, which will replace its failure, the job's symbol from the Running
+column follows, a play sign if the job is running and a clock if it is
+queued, which opens that run's job. Then **Default Branches**: each repository whose default branch is red, or that
 a workflow finished on in the last day, the busiest first:
 the one most workflows have finished on, each counting half as much for
 every five days since it finished, which changes little from one finish to
@@ -505,8 +504,9 @@ connect to the relay, so it can run beside the copy that does.
 ## Sessions
 
 Whenever a job fails on a repository's default branch, cibar starts a
-session on the chosen runner (`Gemini`, `Codex` or `Claude`) to fix it,
-unless the settings have no sessions section or automatic sessions are paused. It starts one for each job, as soon as the job's failure is
+session on the chosen runner (`Claude`, `Codex` or `Gemini`) to fix it,
+unless the settings have no sessions section or automatic sessions are
+paused. It starts one for each job, as soon as the job's failure is
 delivered, so a workflow whose shards fail one after another starts a
 session for each, and a job its workflow allows to fail starts one too. A
 run that fails without any of its jobs failing starts one for the run. A
@@ -684,7 +684,7 @@ run than the one that last finished it changes nothing either.
 ## Settings
 
 The settings window sets the relay, the repository owners to follow, whether
-automatic sessions start and which runner (`Gemini`, `Codex` or `Claude`)
+automatic sessions start and which runner (`Claude`, `Codex` or `Gemini`)
 receives them, the text in the title of the Claude session that starts each
 Claude session, which shows beside the runner while `Claude` is chosen and
 means 🛰️ when empty, the folder each session starts in, and the request, which can span

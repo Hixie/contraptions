@@ -3,8 +3,8 @@ import SwiftUI
 
 // cibar: a menu bar indicator that follows every GitHub Actions job in the
 // repositories whose webhook deliveries reach a relay, flies a plane when a
-// workflow that a push started turns red or green, and starts a Gemini,
-// Codex or Claude session to fix each failure.
+// workflow that a push started turns red or green, and starts a Claude,
+// Codex or Gemini session to fix each failure.
 
 let supportFolder = URL(fileURLWithPath: NSHomeDirectory())
     .appendingPathComponent("Library/Application Support/\(applicationName)", isDirectory: true)

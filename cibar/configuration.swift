@@ -140,7 +140,7 @@ struct Settings: Equatable {
         if let sessions {
             text += """
 
-                # What to do when a job fails: the harness (gemini, codex or claude), the
+                # What to do when a job fails: the harness (claude, codex or gemini), the
                 # folder each session starts in, and the request it is sent. An empty
                 # request starts no session. Without this section, no sessions start. In
                 # the request, \\n is a line break, \\\\ is a backslash, and {repository},
