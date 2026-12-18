@@ -1,12 +1,14 @@
 """Tests for webhook-relay-wait. Each test runs the script against a local
 fake relay that answers each connection with the next of a list of
-scripted streams, and checks what the script prints and how it exits."""
+scripted streams, over TLS, and checks what the script prints and how it
+exits."""
 
 import importlib.util
 import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,50 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "webhook-relay-wait.py")
+CERTIFICATES = tempfile.TemporaryDirectory()
+
+
+def server_context(authority, maximum_version=None):
+    """Returns a TLS server context with a certificate for the local
+    addresses, from a new certificate authority whose certificate is
+    written to `authority`."""
+    def openssl(*arguments):
+        subprocess.run(["openssl", *arguments], check=True, capture_output=True)
+    key, certificate = (os.path.join(CERTIFICATES.name, f"{os.path.basename(authority)}-server.{suffix}")
+                        for suffix in ("key", "crt"))
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-noenc",
+            "-days", "1", "-subj", "/CN=test authority", "-keyout", authority + ".key",
+            "-out", authority, "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign")
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-noenc",
+            "-days", "1", "-subj", "/CN=localhost", "-CA", authority, "-CAkey", authority + ".key",
+            "-keyout", key, "-out", certificate,
+            "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1",
+            "-addext", "basicConstraints=critical,CA:FALSE",
+            "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=serverAuth")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if maximum_version:
+        context.maximum_version = maximum_version
+    context.load_cert_chain(certificate, key)
+    return context
+
+
+def setUpModule():
+    global TRUSTED, UNTRUSTED, OLD
+    # The script, and its copies that the tests run, trust only this
+    # authority.
+    os.environ["SSL_CERT_FILE"] = os.path.join(CERTIFICATES.name, "trusted")
+    TRUSTED = server_context(os.environ["SSL_CERT_FILE"])
+    UNTRUSTED = server_context(os.path.join(CERTIFICATES.name, "untrusted"))
+    OLD = server_context(os.path.join(CERTIFICATES.name, "old"), ssl.TLSVersion.TLSv1_2)
+    with open(os.environ["SSL_CERT_FILE"], "a") as trusted, \
+            open(os.path.join(CERTIFICATES.name, "old")) as old:
+        trusted.write(old.read())
+
+
+def tearDownModule():
+    CERTIFICATES.cleanup()
+
 
 def frame(event, payload, delivery="d1", content_type="application/json",
           headers=""):
@@ -38,11 +84,14 @@ def raw(request):
 
 class Relay:
     """Answers the nth connection with the nth stream, a list of byte
-    strings to send one at a time, and then closes it. A connection past
+    strings to send one at a time over TLS with the server context `tls`,
+    or without TLS if it is None, and then closes it. A stream of None
+    closes the connection at once, before any handshake. A connection past
     the last stream kills the script, so that a script that connects
     more often than a test expects fails the test rather than waiting."""
 
-    def __init__(self, streams, family=socket.AF_INET, port=0):
+    def __init__(self, streams, family=socket.AF_INET, port=0, tls="trusted"):
+        self.tls = TRUSTED if tls == "trusted" else tls
         self.streams = list(streams)
         self.connections = 0
         # When the relay accepted each connection.
@@ -71,9 +120,20 @@ class Relay:
                 if index == len(self.streams):
                     self.started.wait()
                     self.script.kill()
+                if index < len(self.streams) and self.streams[index] is None:
+                    continue
                 try:
-                    for chunk in self.streams[index] if index < len(self.streams) else []:
-                        connection.sendall(chunk)
+                    if self.tls:
+                        stream = self.tls.wrap_socket(connection, server_side=True)
+                    else:
+                        # Reading what the script sends first means that
+                        # closing the connection sends no reset, which could
+                        # overtake the stream.
+                        connection.recv(65536)
+                        stream = connection
+                    with stream:
+                        for chunk in self.streams[index] if index < len(self.streams) else []:
+                            stream.sendall(chunk)
                 except OSError:
                     # The script closes its connection as soon as it has
                     # what it wants.
@@ -125,11 +185,11 @@ class WebhookRelayWaitTest(unittest.TestCase):
         relay.started.set()
         return relay.script
 
-    def run_script(self, streams, *arguments, family=socket.AF_INET):
+    def run_script(self, streams, *arguments, family=socket.AF_INET, tls="trusted"):
         """Runs the script to the end against a fake relay that answers
         with the streams, and returns its result and how many times it
         connected."""
-        relay = Relay(streams, family)
+        relay = Relay(streams, family, tls=tls)
         try:
             pipe = subprocess.PIPE
             with self.launch(relay, arguments, stdin=pipe, stdout=pipe, stderr=pipe) as process:
@@ -303,8 +363,8 @@ class WebhookRelayWaitTest(unittest.TestCase):
         script = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(script)
         idle = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", 0x10))
-        with socket.create_server(("127.0.0.1", 0)) as listener, \
-                script.connect("127.0.0.1", listener.getsockname()[1]) as connection:
+        relay = self.start(Relay([[]]))
+        with script.connect("127.0.0.1", relay.port) as connection:
             self.assertNotEqual(connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
             self.assertEqual([connection.getsockopt(socket.IPPROTO_TCP, option) for option
                               in (idle, socket.TCP_KEEPINTVL, socket.TCP_KEEPCNT)],
@@ -471,6 +531,36 @@ class WebhookRelayWaitTest(unittest.TestCase):
                       "so it is not a webhook relay", result.stderr)
         self.assertNotIn("connecting again", result.stderr)
         self.assertEqual(connections, 1)
+
+    def test_exits_with_status_1_for_a_relay_without_trusted_tls_1_3(self):
+        # Were the script to connect again, the delivery on the second
+        # connection would end the wait. A relay without TLS, such as one
+        # given the address of a plain port, shows itself when it sends
+        # its first delivery.
+        for name, tls in [("no TLS", None), ("an unknown authority's certificate", UNTRUSTED),
+                          ("TLS 1.2", OLD)]:
+            result, connections = self.run_script(
+                [[frame("push", {}, "d1")], [frame("push", {}, "d2")]], "RELAY", "push", tls=tls)
+            self.assertEqual(result.returncode, 1, name)
+            self.assertEqual(result.stdout, "", name)
+            self.assertIn("did not complete a TLS 1.3 handshake as a webhook relay", result.stderr, name)
+            # Only a certificate from an unknown authority fails verification.
+            self.assertEqual("certificate verify failed" in result.stderr, tls is UNTRUSTED, name)
+            self.assertNotIn("connecting again", result.stderr, name)
+            self.assertNotIn("Traceback", result.stderr, name)
+            self.assertEqual(connections, 1, name)
+
+    def test_connects_again_when_the_relay_closes_during_the_handshake(self):
+        result, connections = self.run_script([None, [frame("push", {}, "d1")]], "RELAY", "push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "d1\n")
+        self.assertEqual(connections, 2)
+        self.assertRegex(result.stderr, r"^webhook-relay-wait: .*; connecting again in 3s\n$")
+
+    def test_checks_a_fully_qualified_name_against_the_certificate(self):
+        result, _ = self.run_script([[frame("push", {}, "d1")]], "localhost.:PORT", "push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "d1\n")
 
     def test_refuses_bad_arguments(self):
         # A script that took one of these would connect, or say on its first

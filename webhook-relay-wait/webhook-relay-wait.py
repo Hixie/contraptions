@@ -15,6 +15,7 @@ import ipaddress
 import json
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -71,6 +72,10 @@ def filters(arguments):
 
 
 def connect(host, port):
+    """Returns a TLS 1.3 connection to the relay, whose certificate the
+    system's certificate authorities vouch for, or exits with status 1 if
+    the relay does not complete such a handshake, since trying again would
+    not change that."""
     connection = socket.create_connection((host, port))
     # The relay sends nothing between deliveries, so a connection that died
     # without closing, as one does while the computer sleeps, is noticed
@@ -79,7 +84,18 @@ def connect(host, port):
     connection.setsockopt(socket.IPPROTO_TCP, KEEPALIVE_IDLE, 30)
     connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
     connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6)
-    return connection
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    try:
+        # A certificate names a host without the dot that ends a fully
+        # qualified name.
+        return context.wrap_socket(connection, server_hostname=host.removesuffix("."))
+    except ssl.SSLEOFError:
+        # The relay closed the connection, as it does while it restarts.
+        raise
+    except ssl.SSLError as error:
+        sys.exit(f"webhook-relay-wait: {host}:{port} did not complete a TLS 1.3 "
+                 f"handshake as a webhook relay: {error}")
 
 
 def delivery(stream, relay):
@@ -202,6 +218,9 @@ def main():
             sys.exit(f"webhook-relay-wait: no check command follows --\n{USAGE}")
     if len(arguments) < 2:
         sys.exit(USAGE)
+    if not ssl.HAS_TLSv1_3:
+        sys.exit(f"webhook-relay-wait: this Python's TLS library, {ssl.OPENSSL_VERSION}, "
+                 "has no TLS 1.3")
     wanted = filters(arguments[2:])
     sys.stdout.reconfigure(errors="backslashreplace")
     found = wait(arguments[0], arguments[1], wanted, check)

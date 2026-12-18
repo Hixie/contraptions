@@ -11,26 +11,34 @@ GitHub over and over. For example, this waits for the next push to the
 main branch of `OWNER/REPO`:
 
 ```
-webhook-relay-wait.py relay.example:8081 push repository.full_name=OWNER/REPO ref=refs/heads/main
+webhook-relay-wait.py relay.example:443 push repository.full_name=OWNER/REPO ref=refs/heads/main
 ```
 
 A webhook relay is a service that receives GitHub's webhook deliveries
-and passes each one on, unchanged, to every client connected to a TCP
-port. [The relay protocol](#the-relay-protocol) describes it. For
+and passes each one on, unchanged, to every client connected to it over
+TLS. [The relay protocol](#the-relay-protocol) describes it. For
 streams of server-sent events, use event-stream-wait instead. The two
 scripts pick values out of JSON with the same paths, exit with the same
 statuses, and connect again in the same way.
 
 ## Usage
 
-It needs Python 3.8 or later.
+It needs Python 3.9 or later, built with OpenSSL 1.1.1 or later, which
+offers TLS 1.3. The Python that comes with macOS, in `/usr/bin`, is built
+with LibreSSL and does not, and the script says so and exits. With
+OpenSSL 3.5 or later, the script also offers a key exchange that combines
+X25519 with ML-KEM-768, which resists a quantum computer, and uses it
+when the relay offers it too. The relay's certificate is checked against
+the certificate authorities that Python's OpenSSL trusts; a Python from
+python.org's macOS installer trusts none until its
+`Install Certificates.command` has run.
 
 ```
 webhook-relay-wait.py HOST:PORT EVENT [PATH=VALUE ...] [-- CHECK [ARGUMENT ...]]
 ```
 
 HOST:PORT is the relay's address. An IPv6 address is written in
-brackets, as in `[2001:db8::1]:8081`. EVENT is the name of a webhook
+brackets, as in `[2001:db8::1]:443`. EVENT is the name of a webhook
 event, such as `push`, `pull_request` or `workflow_run`, as GitHub gives
 it in each delivery's `X-GitHub-Event` header. A delivery matches when
 its event name is EVENT exactly and its payload has VALUE at every PATH.
@@ -183,7 +191,7 @@ fail. Only a completed, successful run of the workflow can change the
 answer, so that is the filter:
 
 ```
-webhook-relay-wait.py relay.example:8081 workflow_run action=completed \
+webhook-relay-wait.py relay.example:443 workflow_run action=completed \
     workflow_run.conclusion=success repository.full_name=OWNER/REPO \
     workflow_run.path=.github/workflows/deploy.yml \
     -- ./deployed.sh OWNER/REPO deploy.yml COMMIT
@@ -204,7 +212,7 @@ merge-base --is-ancestor` says whether the tip contains COMMIT. It exits
 with 0, 1, or another status for an error, just as a check does:
 
 ```
-webhook-relay-wait.py relay.example:8081 push repository.full_name=OWNER/REPO \
+webhook-relay-wait.py relay.example:443 push repository.full_name=OWNER/REPO \
     ref=refs/heads/BRANCH \
     -- sh -c 'tip=$(jq -r .after) || exit 2
               git fetch --quiet origin "${tip:-$1}" "$0" || exit 2
@@ -220,7 +228,7 @@ request was closed without being merged, since it will then not be
 merged unless someone reopens it:
 
 ```
-webhook-relay-wait.py relay.example:8081 pull_request action=closed \
+webhook-relay-wait.py relay.example:443 pull_request action=closed \
     repository.full_name=OWNER/REPO number=N \
     -- sh -c 'payload=$(cat)
               if [ -n "$payload" ]; then
@@ -239,7 +247,7 @@ script connects. This waits for the next run of any workflow in
 `OWNER/REPO` to fail:
 
 ```
-webhook-relay-wait.py relay.example:8081 workflow_run action=completed \
+webhook-relay-wait.py relay.example:443 workflow_run action=completed \
     workflow_run.conclusion=failure repository.full_name=OWNER/REPO
 ```
 
@@ -264,24 +272,34 @@ The relay sends nothing between deliveries, so the script turns on TCP
 keepalive. A connection that dies without closing, for example while
 the computer sleeps, is noticed within about a minute and a half.
 
-A frame longer than 32 MiB, which no delivery is, means that the
-address is not a webhook relay. The script then writes the reason to its
-standard error and exits with status 1. So does an argument that is not
+A relay that closes the connection during the TLS handshake, as one does
+while it restarts, is connected to again in the same way.
+
+A frame longer than 32 MiB, which no delivery is, means that the address
+is not a webhook relay. The script then writes the reason to its
+standard error and exits with status 1. So does a relay that does not
+complete a TLS 1.3 handshake with a certificate that the trusted
+certificate authorities vouch for, for the name or address given: a
+relay that speaks no TLS, a relay with the wrong certificate, or a relay
+that offers only older versions of TLS. So does an argument that is not
 of the right form, such as an address without a port; the script checks
-its arguments before it connects.
+its arguments before it connects. A plain TCP port that sends deliveries
+shows up as such when the first delivery arrives, since the script's
+handshake gets no other answer.
 
 ## The relay protocol
 
 This section describes what a webhook relay does, in enough detail to
 write a relay or a client that works with this script.
 
-- **Connecting.** A client opens a plain TCP connection to the relay's
-  port. There is no TLS, no HTTP and no handshake: connecting is
-  subscribing. The client need send nothing, and the relay ignores
-  anything it does send. The relay subscribes a client when it accepts
-  the connection, which can be shortly after the client's own call to
-  connect has returned. A delivery that arrives in between is not sent
-  to that client.
+- **Connecting.** A client opens a TLS 1.3 connection to the relay's
+  port, and checks the relay's certificate as a web browser would. There
+  is no HTTP and no request: connecting is subscribing. The client need
+  send nothing after the handshake, and the relay ignores anything it
+  does send. The relay subscribes a client when the handshake completes,
+  which can be shortly after the client's own call to connect has
+  returned. A delivery that arrives in between is not sent to that
+  client.
 - **Frames.** Each delivery arrives as a frame: the length of the
   request in bytes, as a 4-byte big-endian unsigned integer, followed by
   that many bytes holding the HTTP request exactly as GitHub sent it to
@@ -319,7 +337,8 @@ write a relay or a client that works with this script.
   macOS send the first probe only after two hours of quiet unless told
   otherwise, so a client should set a shorter idle time.
 - **Access.** Access control, if any, is whatever network can reach the
-  port. Anyone who can connect receives every delivery.
+  port. Anyone who can connect receives every delivery. TLS keeps the
+  deliveries from the networks in between, not from other subscribers.
 
 ## Tests
 
@@ -328,7 +347,9 @@ python3 -m unittest test_webhook_relay_wait
 ```
 
 The tests run the script against a local fake relay that answers each
-connection with a scripted stream of frames. They need `lsof`, which
+connection with a scripted stream of frames, over TLS with a certificate
+from a certificate authority the tests make. They need the `openssl`
+command of OpenSSL 3.0 or later, which makes it, and `lsof`, which
 checks run by two of the tests use to see which connections the script
 holds. A few tests wait for the script's delays between connections, so
 the tests take about 35 seconds.
