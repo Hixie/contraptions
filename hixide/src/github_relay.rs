@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use regex::Regex;
+use rustls::pki_types::ServerName;
+
+use crate::github::{ring_crypto_provider, webpki_root_store};
 
 /// Maximum frame payload size accepted from the webhook relay (32 MiB).
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -421,14 +424,42 @@ impl RelayConnection {
         }
     }
 
-    pub fn from_tcp(stream: TcpStream) -> io::Result<Self> {
-        let cancel_stream = stream.try_clone()?;
-        let close_stream = stream.try_clone()?;
+    /// Complete a TLS 1.3 handshake over `stream` with a server whose certificate names
+    /// `host` and comes from a certificate authority in `roots`, aborting if `cancel`
+    /// triggers.
+    pub fn over_tls(
+        mut stream: TcpStream,
+        host: &str,
+        roots: Arc<rustls::RootCertStore>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self, String> {
+        let config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|e| format!("TLS with the relay failed: {host} is not a server name ({e})"))?;
+        let mut tls =
+            rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+        let cancel_stream = stream.try_clone().map_err(|e| e.to_string())?;
+        let close_stream = stream.try_clone().map_err(|e| e.to_string())?;
+        let cancel_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = cancel_stream.shutdown(Shutdown::Both);
+        });
+        let on_cancel = Arc::clone(&cancel_fn);
+        let _guard = cancel.map(|c| c.on_cancel(move || on_cancel()));
+        while tls.is_handshaking() {
+            if let Err(err) = tls.complete_io(&mut stream) {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                return Err(format!("TLS with the relay failed: {err}"));
+            }
+        }
         Ok(Self::new(
-            Box::new(stream),
-            Arc::new(move || {
-                let _ = cancel_stream.shutdown(Shutdown::Both);
-            }),
+            Box::new(TlsReader(rustls::StreamOwned::new(tls, stream))),
+            cancel_fn,
             Box::new(move || {
                 let _ = close_stream.shutdown(Shutdown::Both);
                 Ok(())
@@ -466,6 +497,19 @@ impl RelayConnection {
     }
 }
 
+/// Reads a TLS stream. A close without a TLS `close_notify`, which is how the relay stops,
+/// ends the stream like any other close; the frame lengths show when it cuts a frame short.
+struct TlsReader(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
+
+impl Read for TlsReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+            result => result,
+        }
+    }
+}
+
 /// Handle that closes a `RelayConnection` after its reader has been moved into a `FrameReader`.
 pub struct RelayCloser {
     cancel_fn: Arc<dyn Fn() + Send + Sync>,
@@ -493,9 +537,18 @@ impl Drop for RelayCloser {
 pub type RelayConnect =
     Arc<dyn Fn(Option<&CancelToken>) -> Result<RelayConnection, String> + Send + Sync>;
 
-/// Return a `RelayConnect` for `address` (`host:port`) with `SO_KEEPALIVE` enabled on each
-/// socket, or `None` when `address` is empty.
+/// Return a `RelayConnect` for `address` (`host:port`) that speaks TLS 1.3 with
+/// `SO_KEEPALIVE` enabled on each socket, trusting the certificate authorities that
+/// `webpki-roots` lists, or `None` when `address` is empty.
 pub fn relay_address(address: &str) -> Option<RelayConnect> {
+    relay_address_trusting(address, webpki_root_store())
+}
+
+/// As `relay_address`, trusting only the certificate authorities in `roots`.
+pub fn relay_address_trusting(
+    address: &str,
+    roots: Arc<rustls::RootCertStore>,
+) -> Option<RelayConnect> {
     if address.is_empty() {
         return None;
     }
@@ -503,7 +556,7 @@ pub fn relay_address(address: &str) -> Option<RelayConnect> {
     Some(Arc::new(move |cancel| {
         let hp = parse_host_port(&owned)?;
         let stream = connect_tcp_stream(&hp.host, hp.port, cancel)?;
-        RelayConnection::from_tcp(stream).map_err(|e| e.to_string())
+        RelayConnection::over_tls(stream, &hp.host, Arc::clone(&roots), cancel)
     }))
 }
 
@@ -978,6 +1031,51 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
 
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use crate::github::tests::generate_localhost_p256_cert;
+
+    /// A server configuration offering `versions` with a new certificate for `localhost` and
+    /// `127.0.0.1`, and the roots that trust only that certificate. Of the relay's two key
+    /// exchanges, X25519MLKEM768 and secp384r1, it offers only secp384r1, the one `ring`
+    /// has; it offers only AES-256-GCM with SHA-384, as the relay does, and its TLS 1.2
+    /// equivalent so that a TLS 1.2 configuration can be built.
+    fn test_tls(
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (Arc<rustls::ServerConfig>, Arc<rustls::RootCertStore>) {
+        use rustls::crypto::ring::{cipher_suite, kx_group};
+        let (cert, key) = generate_localhost_p256_cert();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(cert.clone())).unwrap();
+        let mut provider = (*ring_crypto_provider()).clone();
+        provider.kx_groups = vec![kx_group::SECP384R1];
+        provider.cipher_suites = vec![
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        ];
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .unwrap();
+        (Arc::new(config), Arc::new(roots))
+    }
+
+    /// Accept one connection on `listener` and complete or fail its handshake.
+    fn accept_tls(
+        listener: &TcpListener,
+        config: Arc<rustls::ServerConfig>,
+    ) -> rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        while conn.is_handshaking() && conn.complete_io(&mut tcp).is_ok() {}
+        rustls::StreamOwned::new(conn, tcp)
+    }
+
     fn build_frame(raw_http_request: &str) -> Vec<u8> {
         let body = raw_http_request.as_bytes();
         let mut frame = Vec::with_capacity(4 + body.len());
@@ -1151,29 +1249,30 @@ mod tests {
     }
 
     #[test]
-    fn connects_over_tcp_with_keepalive_streams_frames_and_cancels_cleanly() {
+    fn connects_over_tls_with_keepalive_streams_frames_and_cancels_cleanly() {
         assert!(relay_address("").is_none());
         let bad = relay_address("127.0.0.1").unwrap();
         assert!(bad(None).unwrap_err().contains("names no port"));
 
+        let (config, roots) = test_tls(&[&rustls::version::TLS13]);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let port = listener.local_addr().expect("local addr").port();
 
         let server_thread = std::thread::spawn(move || {
-            if let Ok((mut first, _)) = listener.accept() {
-                let frame = build_frame(
-                    "POST / HTTP/1.1\r\nX-GitHub-Event: ping\r\n\r\n{\"zen\":\"keep it simple\"}",
-                );
-                let _ = first.write_all(&frame);
-                let _ = first.shutdown(Shutdown::Both);
-            }
-            if let Ok((second, _)) = listener.accept() {
-                let mut buf = [0u8; 16];
-                let _ = (&second).read(&mut buf);
-            }
+            let mut first = accept_tls(&listener, Arc::clone(&config));
+            let frame = build_frame(
+                "POST / HTTP/1.1\r\nX-GitHub-Event: ping\r\n\r\n{\"zen\":\"keep it simple\"}",
+            );
+            // The relay stops without a TLS close_notify.
+            first.write_all(&frame).unwrap();
+            first.sock.shutdown(Shutdown::Both).unwrap();
+            let mut second = accept_tls(&listener, config);
+            let mut buf = [0u8; 16];
+            let _ = second.read(&mut buf);
         });
 
-        let connect = relay_address(&format!("127.0.0.1:{port}")).unwrap();
+        let connect =
+            relay_address_trusting(&format!("localhost:{port}"), Arc::clone(&roots)).unwrap();
         let pre_cancelled = CancelToken::cancelled_with("aborted before connect");
         assert_eq!(
             connect(Some(&pre_cancelled)).err().as_deref(),
@@ -1209,7 +1308,8 @@ mod tests {
         assert_eq!(rc, 0);
         assert_ne!(keepalive_val, 0);
 
-        let conn2 = RelayConnection::from_tcp(raw_stream).expect("wrap tcp");
+        let conn2 =
+            RelayConnection::over_tls(raw_stream, "127.0.0.1", roots, None).expect("wrap tcp");
         let (mut reader2, _closer2) = conn2.into_frame_reader();
         let cancel_handle = reader2.cancel_handle();
         let cancel_thread = std::thread::spawn(move || {
@@ -1218,5 +1318,37 @@ mod tests {
         assert_eq!(read_delivery(&mut reader2).expect("cancelled read"), None);
         cancel_thread.join().expect("join cancel thread");
         server_thread.join().expect("join server thread");
+    }
+
+    #[test]
+    fn refuses_relays_without_a_trusted_certificate_for_the_name_over_tls_1_3() {
+        let tls13: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        let tls12: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        for (case, name, trusted, versions, expected) in [
+            ("an authority webpki-roots does not list", "localhost", false, tls13, "UnknownIssuer"),
+            ("a certificate for another name", "relay.example", true, tls13, "not valid for name"),
+            ("TLS 1.2", "localhost", true, tls12, "ProtocolVersion"),
+            ("a host that is not a server name", "a b", true, tls13, "a b is not a server name"),
+        ] {
+            let (config, roots) = test_tls(versions);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+            let port = listener.local_addr().expect("local addr").port();
+            let server_thread = std::thread::spawn(move || {
+                accept_tls(&listener, config);
+            });
+            let err = if trusted {
+                let stream = connect_tcp_stream("127.0.0.1", port, None).expect("connect");
+                RelayConnection::over_tls(stream, name, roots, None)
+            } else {
+                relay_address(&format!("{name}:{port}")).unwrap()(None)
+            }
+            .err()
+            .unwrap_or_default();
+            assert!(
+                err.starts_with("TLS with the relay failed: ") && err.contains(expected),
+                "a relay with {case} is refused: {err}"
+            );
+            server_thread.join().expect("join server thread");
+        }
     }
 }

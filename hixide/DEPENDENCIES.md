@@ -58,9 +58,10 @@ grammar.
 
 ## TLS and terminal libraries
 
-GitHub HTTPS requests (`src/github.rs`) and certificate-pinned TLS 1.3
-connections to `touch-gate` (`src/touchgate.rs`) use `rustls` (`0.23`), `ring`
-(`0.17`), and `webpki-roots` (`1.0`). Compiling the TLS implementation into the
+GitHub HTTPS requests (`src/github.rs`), TLS 1.3 connections to the webhook
+relay (`src/github_relay.rs`), and certificate-pinned TLS 1.3 connections to
+`touch-gate` (`src/touchgate.rs`) use `rustls` (`0.23`), `ring` (`0.17`), and
+`webpki-roots` (`1.0`). Compiling the TLS implementation into the
 binary keeps TLS behavior consistent across macOS and Linux. Raw terminal
 control, window-size `ioctl` queries, signal delivery, and `poll` multiplexing
 in `src/pager.rs` use `libc` (`0.2`).

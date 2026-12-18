@@ -256,7 +256,7 @@ indicator that is given a relay in its settings listens to it, and hears
 about a branch's checks as they change, rather than asking GitHub at an
 interval.
 
-The indicator connects to the relay over plain TCP. It expects the relay to
+The indicator connects to the relay over TLS 1.3. It expects the relay to
 send each delivery as a frame: the length of an HTTP request, as a 32-bit
 big-endian integer, followed by the request exactly as the relay received
 it. The webhook that feeds the relay has to cover the repository, use the
@@ -348,9 +348,12 @@ unless a later delivery shows it. A check suite that finishes without its
 finish being delivered stays running in the indicator until a wake, a new
 connection, or **Refresh Now**.
 
-The connection to the relay is neither encrypted nor authenticated, and the
-indicator relies on the relay to check each delivery's signature, so the
-relay should be reachable only over a network you trust.
+The relay's certificate must name the host in the relay's address, and come
+from a certificate authority the system trusts; the indicator does not
+connect to a relay that cannot show one, and asks GitHub at an interval
+instead. The indicator relies on the relay to check each delivery's
+signature. The relay does not know who connects to it, so it should be
+reachable only over a network you trust.
 
 ## Building and running
 
@@ -372,7 +375,9 @@ make test       # tests following a branch and handing it off to an agent
 
 The tests run a stand-in relay on the loopback interface, a stand-in for
 GitHub that answers each request when the test says so, and a stand-in for
-GitHub's HTTP API. A stand-in Codex executable checks that the hand-off
+GitHub's HTTP API. The stand-in relay shows a certificate that the system's
+`openssl` makes for each run. Only the tests trust it, and no keychain
+holds it. A stand-in Codex executable checks that the hand-off
 preserves its configured permissions, request, and session folder, and
 queues the follow-up on the session it created. A test has no time limit:
 it waits until what it is waiting for happens. With `TRACE_WAITS` set

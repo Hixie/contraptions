@@ -88,7 +88,7 @@ or with `git config`):
 - `hixide.quitDelay`: delay in milliseconds (16 to 10000; 16 means immediate,
   default 2000) before quitting after a pull request opens or merges.
 - `hixide.webhookRelay`: `host:port` of a GitHub webhook relay to watch for pull
-  request events.
+  request events, over TLS 1.3, such as `github-webhooks.example.com:443`.
 
 In a diff, `T` hides files whose names match common test conventions or whose
 paths carry the `test` Git attribute in `.gitattributes`.
@@ -104,12 +104,14 @@ it watches only when the push output offers a pull request creation URL.) This
 is the same wire protocol used by
 [`webhook-relay-wait`](../webhook-relay-wait/README.md#the-relay-protocol).
 
-- **Connecting.** `hixide` opens a plain TCP connection to `host:port` (for
-  IPv6, `[host]:port`). There is no TLS, no HTTP, and no handshake: the relay
-  subscribes the client when it accepts the connection. `hixide` sends nothing
-  and turns on TCP keepalive (`SO_KEEPALIVE`). Because the relay keeps no
-  history for disconnected clients, `hixide` connects before opening the browser
-  page or showing the link.
+- **Connecting.** `hixide` opens a TCP connection to `host:port` (for IPv6,
+  `[host]:port`), turns on TCP keepalive (`SO_KEEPALIVE`), and completes a TLS
+  1.3 handshake. The relay's certificate must name `host` and come from a
+  certificate authority that `webpki-roots` lists, as GitHub's must; otherwise
+  the watch fails. There is no HTTP: the relay subscribes the client when the
+  handshake completes, and `hixide` sends nothing after it. Because the relay
+  keeps no history for disconnected clients, `hixide` connects before opening the
+  browser page or showing the link.
 - **Frames.** Each delivery arrives as a 4-byte big-endian unsigned integer
   giving the length in bytes, followed immediately by that many bytes containing
   the raw HTTP request GitHub sent
@@ -140,8 +142,8 @@ is the same wire protocol used by
     GitHub pull request URL shape.
 - **Trust and access.** The relay is expected to validate GitHub's
   `X-Hub-Signature-256` signature before forwarding deliveries and to restrict
-  access to its subscriber port at the network layer. `hixide` does not check
-  webhook signatures.
+  access to its subscriber port at the network layer, since it does not know who
+  connects to it. `hixide` does not check webhook signatures.
 
 ## Development
 

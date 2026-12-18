@@ -924,6 +924,145 @@ expect(valueFile.problem != nil && take("x")
        && valueFile.writtenAt == heldWrittenAt,
        "a file that already holds the value clears the problem, without saying it was written")
 
+// MARK: - The relay connection
+
+/// Runs the main run loop until the condition holds. What changes the
+/// condition must run on the main queue, as that is what wakes the main
+/// thread.
+func waitUntil(_ condition: () -> Bool) {
+    while !condition() {
+        RunLoop.main.run(mode: .default, before: .distantFuture)
+    }
+}
+
+/// A certificate for localhost that only these tests trust, and the identity
+/// that serves it. The key never reaches a keychain.
+let (testIdentity, testAuthority): (SecIdentity, SecCertificate) = {
+    let folder = temporaryDirectory()
+    let openssl = Process()
+    openssl.executableURL = URL(fileURLWithPath: "/bin/sh")
+    openssl.currentDirectoryURL = URL(fileURLWithPath: folder)
+    openssl.arguments = ["-c", """
+        /usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+          -pkeyopt ec_param_enc:named_curve -nodes -days 2 -subj /CN=localhost \
+          -addext subjectAltName=DNS:localhost -addext extendedKeyUsage=serverAuth \
+          -keyout key.pem -out certificate.pem 2>/dev/null &&
+        /usr/bin/openssl pkcs12 -export -inkey key.pem -in certificate.pem -passout pass:test -out identity.p12
+        """]
+    try! openssl.run()
+    openssl.waitUntilExit()
+    var items: CFArray?
+    let status = SecPKCS12Import(try! Data(contentsOf: URL(fileURLWithPath: folder + "/identity.p12")) as CFData,
+                                 [kSecImportExportPassphrase: "test", kSecImportToMemoryOnly: true] as CFDictionary,
+                                 &items)
+    precondition(openssl.terminationStatus == 0 && status == errSecSuccess, "cannot make a test certificate")
+    let identity = (items as! [[CFString: Any]])[0][kSecImportItemIdentity] as! SecIdentity
+    var certificate: SecCertificate?
+    precondition(SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess, "the test identity has no certificate")
+    return (identity, certificate!)
+}()
+
+/// A stand-in relay on the loopback interface, speaking TLS with the test
+/// certificate in versions up to `newest`, which keeps the last connection
+/// whose handshake is done.
+final class StandInRelay {
+    let listener: NWListener
+    var client: NWConnection?
+
+    init(newest: tls_protocol_version_t = .TLSv13) {
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, sec_identity_create(testIdentity)!)
+        sec_protocol_options_set_max_tls_protocol_version(tls.securityProtocolOptions, newest)
+        listener = try! NWListener(using: NWParameters(tls: tls), on: .any)
+        listener.newConnectionHandler = { [unowned self] connection in
+            connection.stateUpdateHandler = { [unowned self] state in
+                if case .ready = state { client = connection }
+            }
+            connection.start(queue: .main)
+        }
+        listener.start(queue: .main)
+        waitUntil { listener.port != nil && listener.port!.rawValue != 0 }
+    }
+
+    /// A connection to this relay at `host`, with `authorities` as its own.
+    func connect(host: String = "localhost", authorities: [SecCertificate] = [testAuthority]) -> RelayConnection {
+        RelayConnection(try! Configuration(INIFile("[relay]\naddress = \(host):\(listener.port!.rawValue)\n[command]\nrun = open\n")),
+                        authorities: authorities)
+    }
+
+    func send(_ data: Data) {
+        client!.send(content: data, completion: .contentProcessed { _ in })
+    }
+}
+
+func frame(_ request: String) -> Data {
+    var length = UInt32(request.utf8.count).bigEndian
+    return Data(bytes: &length, count: 4) + Data(request.utf8)
+}
+
+do {
+    let relay = StandInRelay()
+    let connection = relay.connect()
+    var ready = false
+    var deliveries: [Delivery] = []
+    var ended: String?
+    connection.onReady = { ready = true }
+    connection.onDelivery = { deliveries.append($0) }
+    connection.onEnded = { ended = $0 }
+    connection.start()
+    waitUntil { ready && relay.client != nil }
+    let frames = frame("POST /webhook HTTP/1.1\r\nX-GitHub-Event: pull_request\r\n\r\n{\"one\":1}")
+        + frame("not a request")
+        + frame("POST /webhook HTTP/1.1\r\nx-github-event: push\r\n\r\n{}")
+    // The first frame arrives in two pieces, and the rest with the start of
+    // a frame that the end of the connection cuts short.
+    relay.send(frames.prefix(10))
+    relay.send(frames.dropFirst(10) + frame("POST / HTTP/1.1\r\n\r\n").prefix(8))
+    relay.client!.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                       completion: .contentProcessed { _ in relay.client!.cancel() })
+    waitUntil { ended != nil }
+    expect(deliveries.map { $0.headers["x-github-event"] } == ["pull_request", "push"]
+           && deliveries.map(\.body) == [Data("{\"one\":1}".utf8), Data("{}".utf8)],
+           "each frame that is an HTTP request is one delivery, in order, with its own body")
+    expect(ended == "the relay closed the connection", "the end of the connection is reported: \(ended ?? "")")
+    relay.listener.cancel()
+}
+
+do {
+    let relay = StandInRelay()
+    let connection = relay.connect()
+    var ended: String?
+    connection.onEnded = { ended = $0 }
+    connection.start()
+    waitUntil { relay.client != nil }
+    var tooLong = UInt32(maximumRequestLength + 1).bigEndian
+    relay.send(Data(bytes: &tooLong, count: 4))
+    waitUntil { ended != nil }
+    expect(ended == "the relay sent a frame of \(maximumRequestLength + 1) bytes",
+           "a frame longer than any delivery ends the connection: \(ended ?? "")")
+    relay.listener.cancel()
+}
+
+// A relay that cannot show a certificate the connection trusts, for the name
+// it was given, over TLS 1.3, is never connected to.
+for (name, host, authorities, newest) in [
+    ("a certificate the system does not trust", "localhost", [], .TLSv13),
+    ("a certificate for another name", "127.0.0.1", [testAuthority], .TLSv13),
+    ("TLS 1.2", "localhost", [testAuthority], .TLSv12),
+] as [(String, String, [SecCertificate], tls_protocol_version_t)] {
+    let relay = StandInRelay(newest: newest)
+    let connection = relay.connect(host: host, authorities: authorities)
+    var ready = false
+    var ended: String?
+    connection.onReady = { ready = true }
+    connection.onEnded = { ended = $0 }
+    connection.start()
+    waitUntil { ready || ended != nil }
+    expect(!ready && ended?.hasPrefix("TLS with the relay failed (") == true,
+           "a relay with \(name) is refused: \(ended ?? "")")
+    relay.listener.cancel()
+}
+
 // MARK: - Event stream connections
 
 /// Listens on a port of its own on the loopback interface, and answers each

@@ -242,12 +242,13 @@ private let pushPaths = JSONPaths([
 
 // MARK: - The connection
 
-/// One connection to the relay, which sends each delivery as a frame and
-/// nothing in between. A frame is the length of an HTTP request, as a 32-bit
-/// big-endian integer, followed by the request. The connection reports when
-/// it is up, each delivery, each frame that is not an HTTP request, and once
-/// that it has ended; a frame that the end of the connection cuts short is
-/// not a delivery. All methods and callbacks run on the main thread.
+/// One connection to the relay, over TLS 1.3, which sends each delivery as a
+/// frame and nothing in between. A frame is the length of an HTTP request,
+/// as a 32-bit big-endian integer, followed by the request. The connection
+/// reports when it is up, each delivery, each frame that is not an HTTP
+/// request, and once that it has ended; a frame that the end of the
+/// connection cuts short is not a delivery. All methods and callbacks run on
+/// the main thread.
 final class RelayConnection {
     var onReady: (() -> Void)?
     var onDelivery: ((Delivery) -> Void)?
@@ -256,7 +257,10 @@ final class RelayConnection {
     private let connection: NWConnection
     private var ended = false
 
-    init(_ address: RelayAddress) {
+    /// The relay's certificate must name the address's host and come from
+    /// one of `authorities`, or, when there are none, from an authority the
+    /// system trusts.
+    init(_ address: RelayAddress, authorities: [SecCertificate] = []) {
         // The relay sends nothing while no deliveries arrive, so keepalive
         // probes are what notice a connection that died silently, for
         // example while the computer slept.
@@ -265,9 +269,18 @@ final class RelayConnection {
         tcp.keepaliveIdle = 60
         tcp.keepaliveInterval = 10
         tcp.keepaliveCount = 3
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv13)
+        if !authorities.isEmpty {
+            sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+                let trust = sec_trust_copy_ref(trust).takeRetainedValue()
+                SecTrustSetAnchorCertificates(trust, authorities as CFArray)
+                complete(SecTrustEvaluateWithError(trust, nil))
+            }, .main)
+        }
         connection = NWConnection(host: NWEndpoint.Host(address.host),
                                   port: NWEndpoint.Port(integerLiteral: address.port),
-                                  using: NWParameters(tls: nil, tcp: tcp))
+                                  using: NWParameters(tls: tls, tcp: tcp))
     }
 
     func start() {
@@ -343,6 +356,8 @@ func describe(_ error: NWError) -> String {
         return String(cString: strerror(code.rawValue))
     case .dns(let code):
         return "could not look up the relay's address (\(code))"
+    case .tls(let code):
+        return "TLS with the relay failed (\(SecCopyErrorMessageString(code, nil) as String? ?? "\(code)"))"
     default:
         return error.localizedDescription
     }

@@ -622,7 +622,7 @@ The configuration can change the request.
 
 GitHub can only deliver a webhook to an address on the public internet, so
 deliveries go to a relay, which passes each one on to every program
-connected to it. cibar connects to the relay over plain TCP, and expects
+connected to it. cibar connects to the relay over TLS 1.3, and expects
 each delivery as a frame: the length of an HTTP request, as a 32-bit big-
 endian integer, followed by the request exactly as the relay received it.
 The webhook that feeds the relay must cover the organization, use the
@@ -647,9 +647,11 @@ few deliveries of the first about its jobs. A run that was already under way
 when cibar connected is read from GitHub's API, as described above, so its
 jobs need not wait for news of it.
 
-The connection to the relay is neither encrypted nor authenticated, and
-cibar relies on the relay to check each delivery's signature, so the relay
-should be reachable only over a network you trust.
+The relay's certificate must name the host in the relay's address, and come
+from a certificate authority the system trusts; a relay that cannot show
+one is not connected to, and the dashboard says why. cibar relies on the
+relay to check each delivery's signature. The relay does not know who
+connects to it, so it should be reachable only over a network you trust.
 
 The relay keeps no history, so cibar misses whatever happens while it is not
 connected. When the connection ends, cibar forgets which jobs are running,
@@ -739,7 +741,9 @@ make test       # tests everything but the menu bar, its windows, and drawing
 
 The tests run a stand-in relay on the loopback interface, a stand-in
 Codex tool, a stand-in Antigravity `ConversationService` endpoint, and a
-stand-in Claude session's socket, and play the Claude app's part. A
+stand-in Claude session's socket, and play the Claude app's part. The
+stand-in relay shows a certificate that the system's `openssl` makes for
+each run. Only the tests trust it, and no keychain holds it. A
 test has no time limit: it waits until what it is waiting for
 happens. With `TRACE_WAITS` set in the environment, each wait prints its
 line number, so a test that never finishes shows where it stopped.

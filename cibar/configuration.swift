@@ -128,7 +128,8 @@ struct Settings: Equatable {
             # cibar's configuration. The settings window writes it, and it can be
             # edited by hand too.
 
-            # The relay of GitHub webhook deliveries, as HOST:PORT.
+            # The relay of GitHub webhook deliveries, as HOST:PORT. cibar connects
+            # to it over TLS 1.3, and the relay's certificate must name HOST.
             [relay]
             address = \(escape(address))
 

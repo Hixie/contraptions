@@ -1240,18 +1240,54 @@ final class FakeGitHub {
     }
 }
 
-/// Stands in for the relay: listens on the loopback interface and sends
-/// frames to the last program that connected.
+/// A certificate for localhost that only these tests trust, and the identity
+/// that serves it. The key never reaches a keychain.
+let (testIdentity, testAuthority): (SecIdentity, SecCertificate) = {
+    let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("ghbar-tests-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let openssl = Process()
+    openssl.executableURL = URL(fileURLWithPath: "/bin/sh")
+    openssl.currentDirectoryURL = folder
+    openssl.arguments = ["-c", """
+        /usr/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
+          -pkeyopt ec_param_enc:named_curve -nodes -days 2 -subj /CN=localhost \
+          -addext subjectAltName=DNS:localhost -addext extendedKeyUsage=serverAuth \
+          -keyout key.pem -out certificate.pem 2>/dev/null &&
+        /usr/bin/openssl pkcs12 -export -inkey key.pem -in certificate.pem -passout pass:test -out identity.p12
+        """]
+    try! openssl.run()
+    openssl.waitUntilExit()
+    var items: CFArray?
+    let status = SecPKCS12Import(try! Data(contentsOf: folder.appendingPathComponent("identity.p12")) as CFData,
+                                 [kSecImportExportPassphrase: "test", kSecImportToMemoryOnly: true] as CFDictionary,
+                                 &items)
+    precondition(openssl.terminationStatus == 0 && status == errSecSuccess, "cannot make a test certificate")
+    let identity = (items as! [[CFString: Any]])[0][kSecImportItemIdentity] as! SecIdentity
+    var certificate: SecCertificate?
+    precondition(SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess, "the test identity has no certificate")
+    return (identity, certificate!)
+}()
+
+/// Stands in for the relay: listens on the loopback interface, speaking TLS
+/// with the test certificate in versions up to `newest`, and sends frames to
+/// the last program that connected, once its handshake is done.
 final class FakeRelay {
     private let listener: NWListener
     private(set) var clients: [NWConnection] = []
     private var stopped = false
 
-    init() {
-        listener = try! NWListener(using: .tcp, on: .any)
+    init(newest: tls_protocol_version_t = .TLSv13) {
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, sec_identity_create(testIdentity)!)
+        sec_protocol_options_set_max_tls_protocol_version(tls.securityProtocolOptions, newest)
+        listener = try! NWListener(using: NWParameters(tls: tls), on: .any)
         listener.newConnectionHandler = { [unowned self] connection in
+            connection.stateUpdateHandler = { [unowned self] state in
+                if case .ready = state { clients.append(connection) }
+            }
             connection.start(queue: .main)
-            clients.append(connection)
         }
         var ready = false
         listener.stateUpdateHandler = { [unowned self] state in
@@ -1265,7 +1301,7 @@ final class FakeRelay {
         waitUntil { ready }
     }
 
-    var address: RelayAddress { RelayAddress(host: "127.0.0.1", port: listener.port!.rawValue) }
+    var address: RelayAddress { RelayAddress(host: "localhost", port: listener.port!.rawValue) }
 
     func send(_ requests: Data...) {
         sendBytes(requests.reduce(Data()) { $0 + frame($1) })
@@ -1300,7 +1336,7 @@ final class RelayListener {
     var ended: String?
 
     init(_ relay: FakeRelay) {
-        connection = RelayConnection(relay.address)
+        connection = RelayConnection(relay.address, authorities: [testAuthority])
         connection.onReady = { [unowned self] in ready = true }
         connection.onDelivery = { [unowned self] in deliveries.append($0) }
         connection.onUnreadable = { [unowned self] in unreadable.append($0) }
@@ -1349,6 +1385,26 @@ do {
     relay.stop()
 }
 
+// A relay that cannot show a certificate the connection trusts, for the name
+// it was given, over TLS 1.3, is never connected to.
+for (name, host, authorities, newest) in [
+    ("a certificate the system does not trust", "localhost", [], .TLSv13),
+    ("a certificate for another name", "127.0.0.1", [testAuthority], .TLSv13),
+    ("TLS 1.2", "localhost", [testAuthority], .TLSv12),
+] as [(String, String, [SecCertificate], tls_protocol_version_t)] {
+    let relay = FakeRelay(newest: newest)
+    let connection = RelayConnection(RelayAddress(host: host, port: relay.address.port), authorities: authorities)
+    var ready = false
+    var ended: String?
+    connection.onReady = { ready = true }
+    connection.onEnded = { ended = $0 }
+    connection.start()
+    waitUntil { ready || ended != nil }
+    expect(!ready && ended?.hasPrefix("TLS with the relay failed (") == true,
+           "a relay with \(name) is refused: \(ended ?? "")")
+    relay.stop()
+}
+
 func shownStatus(_ monitor: BranchMonitor) -> BranchStatus? {
     switch monitor.state {
     case .ready(let status): return status
@@ -1390,7 +1446,7 @@ func settle(_ monitor: BranchMonitor, _ github: FakeGitHub, with answer: BranchS
 do {
     let relay = FakeRelay()
     let github = FakeGitHub()
-    let monitor = BranchMonitor(makeFetch: github.fetch)
+    let monitor = BranchMonitor(makeFetch: github.fetch, relayAuthorities: [testAuthority])
 
     monitor.configure(repository: repository, branch: "main", refreshSeconds: 3600, relay: relay.address)
     expect(github.asked == 1, "configuring the branch asks GitHub straight away")
@@ -1529,7 +1585,7 @@ do {
     // straight away.
     let relay = FakeRelay()
     let github = FakeGitHub()
-    let monitor = BranchMonitor(makeFetch: github.fetch)
+    let monitor = BranchMonitor(makeFetch: github.fetch, relayAuthorities: [testAuthority])
     monitor.configure(repository: repository, branch: "main", refreshSeconds: 0, relay: relay.address)
     waitUntil { monitor.relayState == .connected && relay.clients.count == 1 }
     github.answer(snapshot())
@@ -1552,7 +1608,7 @@ do {
     // The relay is tried again as soon as the network can be used.
     let relay = FakeRelay()
     let github = FakeGitHub()
-    let monitor = BranchMonitor(makeFetch: github.fetch)
+    let monitor = BranchMonitor(makeFetch: github.fetch, relayAuthorities: [testAuthority])
     monitor.configure(repository: repository, branch: "main", refreshSeconds: 3600, relay: relay.address)
     waitUntil { monitor.relayState == .connected && relay.clients.count == 1 }
     github.answer(snapshot())
@@ -1575,7 +1631,7 @@ do {
     let address = gone.address
     gone.stop()
     let github = FakeGitHub()
-    let monitor = BranchMonitor(makeFetch: github.fetch)
+    let monitor = BranchMonitor(makeFetch: github.fetch, relayAuthorities: [testAuthority])
     monitor.configure(repository: repository, branch: "main", refreshSeconds: 3600, relay: address)
     waitUntil { isUnavailable(monitor.relayState) }
     github.answer(snapshot())
@@ -1585,7 +1641,7 @@ do {
 
 do {
     let github = FakeGitHub()
-    let monitor = BranchMonitor(makeFetch: github.fetch)
+    let monitor = BranchMonitor(makeFetch: github.fetch, relayAuthorities: [testAuthority])
     monitor.configure(repository: repository, branch: "main", refreshSeconds: 3600, relay: nil)
     github.answer(snapshot())
     expect(monitor.relayState == .off && monitor.nextPoll != nil, "with no relay chosen, GitHub is polled")

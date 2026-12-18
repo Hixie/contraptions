@@ -449,7 +449,7 @@ pub type HttpTransport =
 pub type TokenSource =
     Arc<dyn Fn(&CancelToken) -> Result<Option<String>, ServiceError> + Send + Sync>;
 
-fn webpki_root_store() -> Arc<rustls::RootCertStore> {
+pub(crate) fn webpki_root_store() -> Arc<rustls::RootCertStore> {
     static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
     Arc::clone(ROOTS.get_or_init(|| {
         let mut store = rustls::RootCertStore::empty();
@@ -539,7 +539,7 @@ pub fn https_send(
 }
 
 #[allow(deprecated)]
-fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -1140,7 +1140,7 @@ pub fn read_pull_request_list_with_lock(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::net::TcpListener;
@@ -1679,7 +1679,7 @@ mod tests {
         out
     }
 
-    fn generate_localhost_p256_cert() -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn generate_localhost_p256_cert() -> (Vec<u8>, Vec<u8>) {
         use ring::rand::SystemRandom;
         use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 

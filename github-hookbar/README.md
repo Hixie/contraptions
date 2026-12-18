@@ -61,7 +61,7 @@ Command-Option-R does while the menu is open.
 
 GitHub can only deliver a webhook to an address on the public internet, so
 deliveries go to a relay, which passes each one on to every program connected
-to it. github-hookbar connects to the relay over plain TCP, and expects it
+to it. github-hookbar connects to the relay over TLS 1.3, and expects it
 to send each delivery as a frame: the length of an HTTP request, as a 32-bit
 big-endian integer, followed by the request exactly as the relay received it,
 with its request line, header lines, empty line and body. The next frame
@@ -75,9 +75,12 @@ is not `pull_request`.
 It reads the body as JSON, so the GitHub webhook's content type must be
 `application/json`.
 
-The connection to the relay is neither encrypted nor authenticated, and
-webhook payloads can describe private repositories, so the relay should be
-reachable only from computers you trust, for example over a private network.
+The relay's certificate must name the host in the relay's address, and come
+from a certificate authority the system trusts; github-hookbar does not
+connect to a relay that cannot show one. The relay does not know who
+connects to it, and webhook payloads can describe private repositories, so
+the relay should be reachable only from computers you trust, for example
+over a private network.
 
 github-hookbar learns when GitHub made a delivery from its
 `X-GitHub-Delivery` header, which GitHub sets to a time-based (version 1)
@@ -377,18 +380,22 @@ bar.
 
 Requires the Xcode command line tools, for `swiftc`. Catching up after
 reconnecting, and the tests, also need `jq`, which macOS includes from macOS
-15 on. There is no Xcode project; the app is eleven Swift files: `main.swift`
+15 on. There is no Xcode project; the app is thirteen Swift files: `main.swift`
 and `settingswindow.swift`, which hold the menu bar app and its settings
 window, and `timing.swift`, `configuration.swift`, `prlist.swift`,
-`lockedfile.swift`, `connection.swift`, `stream.swift`, `train.swift`,
-`power.swift`, and `run.swift`, which hold what the tests cover, apart from
-the train's window.
+`lockedfile.swift`, `connection.swift`, `relay.swift`, `stream.swift`,
+`train.swift`, `power.swift`, `run.swift`, and `log.swift`, which hold what
+the tests cover, apart from the train's window.
 
 ```sh
 make              # builds ./github-hookbar
 make test         # builds and runs the tests in tests/main.swift
 ./github-hookbar  # runs the menu bar indicator in the foreground
 ```
+
+The tests run a stand-in relay on the loopback interface, which shows a
+certificate that the system's `openssl` makes for each run. Only the tests
+trust it, and no keychain holds it.
 
 github-hookbar logs each time it connects to the relay or the event stream,
 each time it loses a connection or fails to connect, each time it writes the

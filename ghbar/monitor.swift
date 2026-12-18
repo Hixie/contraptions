@@ -283,6 +283,7 @@ final class BranchMonitor {
     private(set) var nextPoll: Date?
 
     private let makeFetch: () -> BranchFetch
+    private let relayAuthorities: [SecCertificate]
     private var fetch: BranchFetch
     private var ledger: BranchLedger?
     private var relay: RelayAddress?
@@ -306,8 +307,10 @@ final class BranchMonitor {
 
     /// `makeFetch` is called again whenever the branch changes, so that
     /// nothing remembered about one branch is used for another.
-    init(makeFetch: @escaping () -> BranchFetch) {
+    /// `relayAuthorities` are as for `RelayConnection`.
+    init(makeFetch: @escaping () -> BranchFetch, relayAuthorities: [SecCertificate] = []) {
         self.makeFetch = makeFetch
+        self.relayAuthorities = relayAuthorities
         fetch = makeFetch()
     }
 
@@ -437,7 +440,7 @@ final class BranchMonitor {
 
     private func connectIfNeeded() {
         guard let relay, ledger != nil, connection == nil else { return }
-        let connection = RelayConnection(relay)
+        let connection = RelayConnection(relay, authorities: relayAuthorities)
         connection.onReady = { [weak self] in
             self?.relayReady()
         }
