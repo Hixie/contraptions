@@ -16,6 +16,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let sessions = NSButton(checkboxWithTitle: "Automatically send main failures to",
                                     target: nil, action: nil)
     let harnessPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    /// Part of the title of the Claude session that starts each Claude
+    /// session, shown only while Claude is chosen.
+    let via = NSTextField()
+    private let viaLabel = NSTextField(labelWithString: "via")
     private let folder = NSTextField()
     let prompt = NSTextView()
     /// Where the settings and their labels are laid out.
@@ -34,6 +38,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             if let index = Harness.allCases.firstIndex(of: newValue) {
                 harnessPopup.selectItem(at: index)
             }
+            harnessChanged()
         }
     }
 
@@ -45,6 +50,21 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         harnessPopup.addItems(withTitles: Harness.allCases.map(\.displayName))
         harnessPopup.controlSize = .small
         harnessPopup.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        harnessPopup.target = self
+        harnessPopup.action = #selector(harnessChanged)
+        via.placeholderString = defaultClaudeHub
+        via.toolTip = "Part of the title of the running Claude session that starts each Claude session"
+        via.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        for control in [via, viaLabel] {
+            control.controlSize = .small
+            control.font = harnessPopup.font
+        }
+    }
+
+    /// Shows where Claude sessions come from only while Claude is chosen.
+    @objc private func harnessChanged() {
+        via.isHidden = selectedHarness != .claude
+        viaLabel.isHidden = via.isHidden
     }
 
     var isVisible: Bool {
@@ -86,6 +106,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let sessionsConfig = settings.sessions ?? Settings.Sessions()
         selectedHarness = sessionsConfig.harness
         folder.stringValue = sessionsConfig.folder
+        via.stringValue = sessionsConfig.via
         prompt.string = sessionsConfig.prompt
         sessions.state = startsSessions() ? .on : .off
         problem.stringValue = unread?.description ?? ""
@@ -124,7 +145,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             + "{run_url}, {checks_url} and {report} are filled in. An empty request starts no session.")
         placeholders.textColor = .secondaryLabelColor
         problem.textColor = .systemRed
-        let sessionsRow = NSStackView(views: [sessions, harnessPopup])
+        let sessionsRow = NSStackView(views: [sessions, harnessPopup, viaLabel, via])
+        // The row keeps room for where Claude sessions come from while it is
+        // hidden, so that nothing moves as it shows.
+        sessionsRow.detachesHiddenViews = false
         sessionsRow.orientation = .horizontal
         sessionsRow.alignment = .firstBaseline
         sessionsRow.spacing = 6
@@ -174,7 +198,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             settings.sessions = Settings.Sessions(
                 harness: selectedHarness,
                 folder: folder.stringValue.trimmingCharacters(in: .whitespaces),
-                prompt: prompt.string)
+                prompt: prompt.string,
+                via: via.stringValue.trimmingCharacters(in: .whitespaces))
             _ = try Configuration(settings, name: "the settings")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)

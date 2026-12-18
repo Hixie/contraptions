@@ -99,10 +99,10 @@ func startCodexSession(tool: URL, _ request: SessionRequest, wake: (URL) -> Void
 
 /// Opens `url` in the Codex app, without bringing the app to the front.
 func wakeInCodex(_ url: URL) {
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.activates = false
-    NSWorkspace.shared.open(url, configuration: configuration) { _, error in
-        if let error {
+    Task {
+        do {
+            try await openInBackground(url)
+        } catch {
             log("could not hand \(url) to the Codex app: \(error)")
         }
     }

@@ -4,8 +4,8 @@ import Network
 import SQLite3
 
 // Tests for reading the configuration, reading deliveries from the relay,
-// following jobs and runs from deliveries, and running Gemini and Codex
-// sessions. Run them with `make test`.
+// following jobs and runs from deliveries, and running Gemini, Codex and
+// Claude sessions. Run them with `make test`.
 
 var failures = 0
 
@@ -1536,6 +1536,281 @@ do {
     }
 }
 
+// MARK: - Claude sessions
+
+/// A stand-in for a running Claude session's socket, at a path short enough
+/// for a socket, which keeps what each connection sends it until it closes,
+/// first telling `onReceive`, until `stop` is called.
+func standInClaudeSocket(_ name: String = "a", onReceive: @escaping (String) -> Void = { _ in })
+    -> (path: String, received: Record<String>, stop: () -> Void) {
+    let path = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("cibar-\(getpid())\(name).sock").path
+    unlink(path)
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(path.utf8) + [0]) }
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    expect(bound == 0 && listen(listener, 4) == 0, "the stand-in socket listens at \(path)")
+    let received = Record<String>()
+    Thread {
+        while true {
+            let connection = accept(listener, nil, nil)
+            guard connection >= 0 else { return }
+            let data = String(decoding: FileHandle(fileDescriptor: connection, closeOnDealloc: true)
+                .readDataToEndOfFile(), as: UTF8.self)
+            onReceive(data)
+            received.add(data)
+            DispatchQueue.main.async {}
+        }
+    }.start()
+    return (path, received, {
+        shutdown(listener, SHUT_RDWR)
+        close(listener)
+        unlink(path)
+    })
+}
+
+/// A Claude folder with a record for each running session: its process
+/// ID, title, socket, and the app's ID for it, and whether it is a
+/// placeholder or has a key file.
+func claudeFolderWith(_ sessions: [(pid: Int, title: String, socket: String, host: String, spare: Bool, key: Bool)])
+    -> URL {
+    let folder = temporaryFolder()
+    let records = folder.appendingPathComponent("sessions", isDirectory: true)
+    try! FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
+    for session in sessions {
+        try! json(["pid": session.pid, "name": session.title, "messagingSocketPath": session.socket,
+                   "hostSessionId": session.host, "spare": session.spare])
+            .write(to: records.appendingPathComponent("\(session.pid).json"))
+        if session.key {
+            try! json(["peerToken": "token-\(session.pid)"])
+                .write(to: records.appendingPathComponent("\(session.pid).\(String(repeating: "ab", count: 32)).key"))
+        }
+    }
+    return folder
+}
+
+/// Writes the Claude app's record of a session, in the folder of an account
+/// and organization, or in one the app has set aside, whose name sorts
+/// first.
+func writeClaudeAppRecord(_ record: [String: Any], named name: String, in folder: URL, organization: String = "org",
+                          setAside: Bool = false) {
+    let records = folder.appendingPathComponent("account/" + (setAside ? "a.superseded" : organization),
+                                                isDirectory: true)
+    try! FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
+    try! json(record).write(to: records.appendingPathComponent("\(name).json"))
+}
+
+/// The transcripts in a Claude folder.
+func transcripts(in claude: URL) -> [String] {
+    (FileManager.default.enumerator(atPath: claude.appendingPathComponent("projects").path)?.allObjects ?? [])
+        .map { "\($0)" }.filter { $0.hasSuffix(".jsonl") }
+}
+
+/// The session ID in a link that imports a session into the Claude app.
+func session(in link: URL) -> String {
+    URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first?.value ?? ""
+}
+
+do {
+    let appRecords = temporaryFolder()
+    writeClaudeAppRecord(["permissionMode": "auto"], named: "local_hub", in: appRecords, setAside: true)
+    expect(claudeAppRecords(named: "local_hub.json", in: appRecords).isEmpty,
+           "the Claude app's records in folders it has set aside are left out")
+    writeClaudeAppRecord(["permissionMode": "default", "lastActivityAt": 1], named: "local_hub", in: appRecords,
+                         organization: "older")
+    writeClaudeAppRecord(["permissionMode": "plan", "lastActivityAt": 2], named: "local_hub", in: appRecords)
+    expect(claudeAppRecords(named: "local_hub.json", in: appRecords).map(\.lastPathComponent) == ["local_hub.json",
+                                                                                                  "local_hub.json"],
+           "the Claude app's records of a session are found in each account and organization")
+    writeClaudeAppRecord(["lastActivityAt": 3], named: "local_hub", in: appRecords, organization: "newer")
+    writeClaudeAppRecord(["permissionMode": "auto"], named: "local_auto", in: appRecords)
+    let claude = claudeFolderWith([
+        (pid: 10, title: "🛰️ Relay hub", socket: "/s/10", host: "local_auto", spare: false, key: true),
+        (pid: 20, title: "🛰️ Relay hub", socket: "/s/20", host: "local_auto", spare: true, key: true),
+        (pid: 30, title: "🧱 Other work", socket: "/s/30", host: "local_auto", spare: false, key: true),
+        (pid: 40, title: "🛰️ Relay hub", socket: "/s/40", host: "local_auto", spare: false, key: false),
+        (pid: 50, title: "🛰 Relay hub", socket: "/s/50", host: "local_hub", spare: false, key: true),
+        (pid: 60, title: "🛰️ Second hub", socket: "/s/60", host: "local_unknown", spare: false, key: true),
+    ])
+    let hub = runningClaudeHub(titled: "🛰️", claudeFolder: claude, appRecords: appRecords) { $0 != 10 }
+    expect(hub == ClaudeHub(socket: "/s/50", token: "token-50", mode: "plan"),
+           "the hub is the first running session titled with it that can be sent a message, in the mode of the "
+           + "app's latest record of it that has one, passing over dead processes, placeholders, other titles, and "
+           + "sessions without a key: \(String(describing: hub))")
+    expect(runningClaudeHub(titled: "🛰 Second", claudeFolder: claude, appRecords: appRecords) { _ in true }
+           == ClaudeHub(socket: "/s/60", token: "token-60", mode: nil)
+           && runningClaudeHub(titled: "Other", claudeFolder: claude, appRecords: appRecords) { _ in true }
+               == ClaudeHub(socket: "/s/30", token: "token-30", mode: "auto"),
+           "any part of a title chooses the hub, whether or not its emoji ask to show as emoji, and a hub the app "
+           + "records no mode for has none")
+    expect(runningClaudeHub(titled: "🛰️", claudeFolder: claude, appRecords: appRecords) { _ in false } == nil
+           && runningClaudeHub(titled: "🪐", claudeFolder: claude, appRecords: appRecords) { _ in true } == nil
+           && runningClaudeHub(titled: "🛰️", claudeFolder: temporaryFolder(), appRecords: appRecords) { _ in true }
+               == nil,
+           "with no running session of that title, or none at all, there is no hub")
+}
+
+do {
+    let appRecords = temporaryFolder()
+    let opened = Record<URL>()
+    let importedWhenAsked = Record<Bool>()
+    let (path, received, stop) = standInClaudeSocket { data in
+        if !data.isEmpty, let link = opened.values.first {
+            importedWhenAsked.add(!claudeAppRecords(named: "local_\(session(in: link)).json", in: appRecords).isEmpty)
+        }
+    }
+    defer { stop() }
+    writeClaudeAppRecord(["permissionMode": "acceptEdits"], named: "local_hub", in: appRecords)
+    let claude = claudeFolderWith([(pid: 50, title: "🛰️ Relay hub", socket: path, host: "local_hub", spare: false,
+                                    key: true)])
+    let folder = temporaryFolder()
+    let request = SessionRequest(target: "octo/repo CI on main: test", prompt: "Fix it.\nPlease.", folder: folder)
+    var result: Result<String, Error>?
+    Task { @MainActor in
+        result = await Result {
+            try await startClaudeSession(request, via: "Relay", claudeFolder: claude, appRecords: appRecords,
+                                         isProcessAlive: { $0 == 50 }) { link in
+                opened.add(link)
+                DispatchQueue.main.async {}
+            }
+        }
+    }
+    waitUntil { !opened.values.isEmpty }
+    let id = session(in: opened.values[0])
+    let realFolder = folder.resolvingSymlinksInPath().path
+    let lines = recorded(claude.appendingPathComponent("projects")
+        .appendingPathComponent(realFolder.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? "\($0)" : "-" }.joined())
+        .appendingPathComponent("\(id).jsonl"))
+    let message = lines.first?["message"] as? [String: Any]
+    expect(opened.values.map(\.absoluteString) == ["claude://resume?session=\(id)"] && id.count == 36
+           && lines.count == 2 && lines[0]["parentUuid"] is NSNull && lines[0]["type"] as? String == "user"
+           && message?["role"] as? String == "user" && message?["content"] as? String == "Fix it.\nPlease."
+           && lines[0]["cwd"] as? String == realFolder && lines[0]["sessionId"] as? String == id
+           && lines[0]["permissionMode"] as? String == "acceptEdits" && lines[0]["entrypoint"] as? String == "cli"
+           && lines[1]["type"] as? String == "custom-title"
+           && lines[1]["customTitle"] as? String == "octo/repo CI on main: test"
+           && lines[1]["sessionId"] as? String == id,
+           "the app is asked to import a transcript, in the folder's transcripts, holding the request as typed in "
+           + "the folder in the hub's mode, and naming the session for what it is for: \(lines)")
+    writeClaudeAppRecord([:], named: "local_\(id)", in: appRecords, setAside: true)
+    writeClaudeAppRecord([:], named: "other", in: appRecords)
+    writeClaudeAppRecord([:], named: "local_\(id)", in: appRecords)
+    waitUntil { result != nil && received.values.count == 2 }
+    expect((try? result?.get()) == "local_\(id)", "starting a session gives its ID in the app: \(result!)")
+    let sent = received.values.last?.split(separator: "\n").map {
+        try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+    } ?? []
+    let content = (sent.last??["message"] as? [String: Any])?["content"] as? String
+    expect(importedWhenAsked.values == [true],
+           "the hub is asked only once the app has a record of the session in a folder it uses")
+    expect(received.values.first == "" && received.values[1].hasSuffix("\n") && sent.count == 2
+           && sent[0]?["type"] as? String == "auth" && sent[0]?["token"] as? String == "token-50"
+           && sent[1]?["type"] as? String == "user" && sent[1]?["priority"] as? String == "next"
+           && content == "<cross-session-message from-name=\"cibar\" from-mode=\"prompting\">\n"
+               + "Send this message to session local_\(id) with mcp__ccd_session_mgmt__send_message: "
+               + "Begin work on the request in your first message.\n</cross-session-message>",
+           "the hub's socket is tried before anything is written, and once the app has the session, the hub is "
+           + "asked, as cibar, to send it a message that starts it: \(received.values)")
+}
+
+do {
+    let (first, firstReceived, stopFirst) = standInClaudeSocket("a")
+    let (second, secondReceived, stopSecond) = standInClaudeSocket("b")
+    defer {
+        stopFirst()
+        stopSecond()
+    }
+    let appRecords = temporaryFolder()
+    writeClaudeAppRecord(["permissionMode": "bypassPermissions"], named: "local_hub", in: appRecords)
+    let claude = claudeFolderWith([(pid: 50, title: "🛰️ Relay hub", socket: first, host: "local_hub", spare: false,
+                                    key: true)])
+    let started = awaited {
+        try await startClaudeSession(SessionRequest(target: "t", prompt: "p", folder: temporaryFolder()), via: "🛰️",
+                                     claudeFolder: claude, appRecords: appRecords,
+                                     isProcessAlive: { _ in true }) { link in
+            try! json(["pid": 50, "name": "🛰️ Relay hub", "messagingSocketPath": second, "hostSessionId": "local_hub"])
+                .write(to: claude.appendingPathComponent("sessions/50.json"))
+            writeClaudeAppRecord([:], named: "local_\(session(in: link))", in: appRecords)
+        }
+    }
+    waitUntil { firstReceived.values.count == 1 && secondReceived.values.count == 1 }
+    let modes = transcripts(in: claude).compactMap { recorded(claude.appendingPathComponent("projects/\($0)")).first }
+        .map { $0["permissionMode"] as? String }
+    expect((try? started.get())?.hasPrefix("local_") == true && firstReceived.values == [""]
+           && secondReceived.values[0].contains(#"from-mode=\"bypass\""#) && modes == ["auto"],
+           "the hub is found again once the app has the session, and a hub in bypassPermissions mode starts it in "
+           + "auto mode, saying it is in bypass mode: \(started) \(secondReceived.values) \(modes)")
+}
+
+do {
+    let (path, received, stop) = standInClaudeSocket()
+    defer { stop() }
+    let appRecords = temporaryFolder()
+    writeClaudeAppRecord(["permissionMode": "auto"], named: "local_hub", in: appRecords)
+    let claude = claudeFolderWith([(pid: 50, title: "🛰️ Relay hub", socket: path, host: "local_hub", spare: false,
+                                    key: true)])
+    let request = SessionRequest(target: "t", prompt: "p", folder: temporaryFolder())
+    let opened = Record<URL>()
+    func start(via hub: String = "🛰️", open: @escaping (URL) throws -> Void = { _ in }) -> Task<String, Error> {
+        Task { @MainActor in
+            try await startClaudeSession(request, via: hub, claudeFolder: claude, appRecords: appRecords,
+                                         isProcessAlive: { _ in true }) { link in
+                opened.add(link)
+                DispatchQueue.main.async {}
+                try open(link)
+            }
+        }
+    }
+    func outcome(_ task: Task<String, Error>) -> Result<String, Error> {
+        awaited { try await task.value }
+    }
+
+    let waiting = start()
+    waitUntil { opened.values.count == 1 }
+    waitUntil { !transcripts(in: claude).isEmpty }
+    writeClaudeAppRecord([:], named: "local_\(session(in: opened.values[0]))", in: appRecords, setAside: true)
+    waiting.cancel()
+    let stopped = outcome(waiting)
+    if case .failure(let error) = stopped {
+        expect(error is CancellationError && transcripts(in: claude).isEmpty,
+               "a start stopped while the app has no record of the session in a folder it uses ends, and leaves no "
+               + "transcript: \(error)")
+    } else {
+        expect(false, "a start stopped while the app has not added the session ends: \(stopped)")
+    }
+
+    let refused = outcome(start { _ in throw Problem(description: "no app opens claude: links") })
+    if case .failure(let error) = refused {
+        expect("\(error)" == "no app opens claude: links" && opened.values.count == 2 && transcripts(in: claude).isEmpty,
+               "a link that cannot be opened is reported, and leaves no transcript: \(error)")
+    } else {
+        expect(false, "a link that cannot be opened is reported: \(refused)")
+    }
+
+    let noHub = outcome(start(via: "🪐"))
+    if case .failure(let error) = noHub {
+        expect(error as? NoClaudeHub == NoClaudeHub(title: "🪐") && opened.values.count == 2
+               && transcripts(in: claude).isEmpty,
+               "with no hub, nothing is written and the app is asked nothing: \(error)")
+    } else {
+        expect(false, "with no hub, no session starts: \(noHub)")
+    }
+
+    stop()
+    let unreachable = outcome(start())
+    if case .failure(let error) = unreachable {
+        expect("\(error)".hasPrefix("could not reach \(path): ") && opened.values.count == 2
+               && transcripts(in: claude).isEmpty && received.values == ["", ""],
+               "a hub that cannot be reached is reported before anything is written, and a start that ends early "
+               + "asks a hub that can be nothing: \(error) \(received.values)")
+    } else {
+        expect(false, "a hub that cannot be reached is reported: \(unreachable)")
+    }
+}
+
 // MARK: - The settings window
 
 do {
@@ -1547,6 +1822,15 @@ do {
     window.contentView?.layoutSubtreeIfNeeded()
     expect(settings.grid?.cell(for: settings.harnessPopup) != nil,
            "settings window places the harness dropdown in its grid")
+    func frames(_ view: NSView) -> [NSRect] { [view.convert(view.bounds, to: nil)] + view.subviews.flatMap(frames) }
+    var layouts: [[NSRect]] = []
+    for harness in [Harness.gemini, .claude] {
+        settings.selectedHarness = harness
+        window.contentView?.layoutSubtreeIfNeeded()
+        layouts.append(window.contentView.map(frames) ?? [])
+    }
+    expect(settings.via.isHidden == false && layouts[0] == layouts[1] && !layouts[0].isEmpty,
+           "showing where Claude sessions come from moves nothing in the settings window")
     for text in [settings.prompt] {
         let label = text.enclosingScrollView.flatMap { settings.grid?.cell(for: $0)?.row?.cell(at: 0).contentView }
         let firstLine = text.layoutManager.map { text.textContainerOrigin.y + $0.defaultBaselineOffset(for: text.font!) }
@@ -1575,15 +1859,33 @@ do {
     window.onSave = { saves += 1 }
     window.fillIn()
     expect(window.selectedHarness == .codex
-           && window.harnessPopup.itemTitles == ["Gemini", "Codex"],
-           "settings window dropdown lists Gemini and Codex and loads saved harness")
-    window.selectedHarness = .gemini
+           && window.harnessPopup.itemTitles == ["Claude", "Codex", "Gemini"],
+           "settings window dropdown lists Claude, Codex and Gemini, in that order, and loads saved harness")
+    expect(window.via.isHidden && window.via.stringValue == "🛰️",
+           "where Claude sessions come from is hidden unless Claude is chosen, and is 🛰️ until set")
+    window.harnessPopup.selectItem(withTitle: "Claude")
+    window.harnessPopup.sendAction(window.harnessPopup.action, to: window.harnessPopup.target)
+    expect(!window.via.isHidden, "choosing Claude shows where Claude sessions come from")
+    window.via.stringValue = " Relay hub "
     window.prompt.string = "Fix {job} now."
     window.save()
-    settings.sessions?.harness = .gemini
+    settings.sessions?.harness = .claude
     settings.sessions?.prompt = "Fix {job} now."
+    settings.sessions?.via = "Relay hub"
     expect(try Settings(text: String(contentsOf: url, encoding: .utf8)) == settings,
-           "saving the settings window changes what it shows, including harness, and keeps the maximums")
+           "saving the settings window changes what it shows, including harness and where Claude sessions "
+           + "come from, and keeps the maximums")
+    window.via.stringValue = " "
+    window.save()
+    expect(try Configuration(contentsOf: url).sessions?.via == "🛰️" && saves == 2,
+           "with nothing said about where Claude sessions come from, they come from the 🛰️ session")
+    window.selectedHarness = .gemini
+    window.via.stringValue = "Relay hub"
+    window.save()
+    settings.sessions?.harness = .gemini
+    expect(try window.via.isHidden && Settings(text: String(contentsOf: url, encoding: .utf8)) == settings
+           && saves == 3,
+           "choosing another harness hides where Claude sessions come from, and keeps it")
     let legacyURL = temporaryFolder().appendingPathComponent("legacy.ini")
     try "[relay]\naddress = relay.example.com:8081\n[codex]\nfolder = ~/work\n".write(
         to: legacyURL, atomically: true, encoding: .utf8)
@@ -1594,16 +1896,16 @@ do {
     let misspelt = settings.text.replacingOccurrences(of: "prompt", with: "promt")
     try misspelt.write(to: url, atomically: true, encoding: .utf8)
     window.save()
-    expect(try String(contentsOf: url, encoding: .utf8) == misspelt && saves == 1,
+    expect(try String(contentsOf: url, encoding: .utf8) == misspelt && saves == 3,
            "saving the settings window leaves a file that cannot be read as it is")
     window.fillIn()
     try settings.text.write(to: url, atomically: true, encoding: .utf8)
     window.save()
-    expect(try String(contentsOf: url, encoding: .utf8) == settings.text && saves == 1,
+    expect(try String(contentsOf: url, encoding: .utf8) == settings.text && saves == 3,
            "a window filled in from no file it could read is not saved over one mended since")
     window.fillIn()
     window.save()
-    expect(try Settings(text: String(contentsOf: url, encoding: .utf8)) == settings && saves == 2,
+    expect(try Settings(text: String(contentsOf: url, encoding: .utf8)) == settings && saves == 4,
            "a window filled in from the mended file saves it")
     let fresh = temporaryFolder().appendingPathComponent("new/config.ini")
     let first = SettingsWindow(url: fresh, startsSessions: { false }, setStartsSessions: { _ in })
@@ -1629,6 +1931,16 @@ do {
     geminiSettings.sessions?.harness = .gemini
     expect(try Settings(text: geminiSettings.text) == geminiSettings,
            "Gemini settings round-trip through the file")
+    var claudeSettings = settings
+    claudeSettings.sessions?.harness = .claude
+    claudeSettings.sessions?.via = "Relay\\hub"
+    expect(try Settings(text: claudeSettings.text) == claudeSettings
+           && (try Configuration(claudeSettings)).sessions?.via == "Relay\\hub",
+           "Claude settings, and where Claude sessions come from, round-trip through the file")
+    expect(try Configuration(text: "[relay]\naddress = h:1\n[codex]\nfolder = ~\n").sessions?.via == "🛰️"
+           && (try Configuration(text: "[relay]\naddress = h:1\n[sessions]\nharness = Claude\n")).sessions?.via == "🛰️",
+           "Claude sessions come from the 🛰️ session until the file says otherwise")
+
     let configuration = try Configuration(text: settings.text)
     expect(configuration.sessions?.harness == .codex
            && configuration.sessions?.prompt == "Fix {job}.\n\nC:\\path\\n is not a break"
@@ -2025,6 +2337,10 @@ do {
            "a Gemini session has no deep-link URL and keeps its conversation ID")
     expect(jobs.last?.session?.url?.absoluteString == "codex://threads/a/b%20c",
            "a Codex session opens in the Codex app at its thread: \(String(describing: jobs.last?.session?.url))")
+    let claudeRecord = SessionRecord(job: JobKey(workflowBranch: on("CI"), job: "test"), at: now, harness: .claude,
+                                     outcome: .sent(id: "local_0f9442a5-c03a-43fe-8e45-42d5f342b9db"))
+    expect(claudeRecord.url?.absoluteString == "claude://resume?session=0f9442a5-c03a-43fe-8e45-42d5f342b9db",
+           "a Claude session opens in the Claude app by its Claude Code ID: \(String(describing: claudeRecord.url))")
     expect(state.branches.map { "\($0.repository) \($0.branch) \($0.red)" } == ["octo/repo main true"]
            && state.branches.first?.url?.absoluteString == "https://github.com/octo/repo/actions?query=branch:main",
            "the dashboard lists each default branch worth listing, opening its runs: \(state.branches)")

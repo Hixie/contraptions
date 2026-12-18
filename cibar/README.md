@@ -6,8 +6,8 @@ a glance how many jobs are running and how many last failed on default
 branches. When a workflow on a repository's default branch, in a run that a
 push started, turns red or green, a plane flies across the screen towing a
 banner that says so. Whenever a job on a default branch fails, cibar starts
-a Gemini or Codex session to fix it. A pull request's runs start nothing:
-they are its author's to look after.
+a Gemini, Codex or Claude session to fix it. A pull request's runs start
+nothing: they are its author's to look after.
 
 cibar reads what is going on from GitHub's API when it starts, and when
 asked to refresh, and from then on learns everything from GitHub's webhook
@@ -110,11 +110,12 @@ Below them, two columns, each half the width. On the left, **Failing on
 Default Branches**: every workflow on a default branch that is red, with its
 failing jobs, the branch going without saying, each of which opens its page
 on GitHub, and beside each, what cibar did about it: how long ago it sent
-the job to Gemini or Codex, which the system keeps up to date, activating
-Antigravity when sent to Gemini or opening the thread in the Codex app when
-sent to Codex; "sending to Gemini…" or "sending to Codex…" while a session
-is starting for it; "send to Gemini · Codex", which starts a session on the
-chosen runner, when cibar did not send it, for example because automatic
+the job to Claude, Codex or Gemini, which the system keeps up to date,
+opening the session in the Claude app when sent to Claude, opening the
+thread in the Codex app when sent to Codex, and activating Antigravity when
+sent to Gemini; "sending to Codex…", for example, while a session is
+starting for it; "send to Codex", for example, which starts a session on
+the runner chosen below, when cibar did not send it, for example because automatic
 sessions were paused or it failed while cibar was not listening; or, in
 brackets, why it cannot be sent, such as "from a fork". When a later run of the job is under way, which will replace its
 failure, the job's symbol from the Running column follows, a play sign if
@@ -126,10 +127,10 @@ the one most workflows have finished on, each counting half as much for
 every five days since it finished, which changes little from one finish to
 the next, each opening the branch's runs on GitHub. Under them,
 **Automatically send main failures to**, followed by a dropdown choosing
-**Gemini** or **Codex**, which says whether each job that fails on a default
-branch starts a session on that runner as it fails, and lets you switch
-runners or pause automatic sending; cibar remembers both from one run to
-the next.
+**Claude**, **Codex** or **Gemini**, which says whether each job that fails
+on a default branch starts a session on that runner as it fails, and lets
+you switch runners or pause automatic sending; cibar remembers both from one
+run to the next.
 
 On the right, **Running**: every run with jobs queued or running, the newest
 first, each named by its repository, its branch's open pull request if it
@@ -504,8 +505,8 @@ connect to the relay, so it can run beside the copy that does.
 ## Sessions
 
 Whenever a job fails on a repository's default branch, cibar starts a
-session on the chosen runner (`Gemini` or `Codex`) to fix it, unless the
-settings have no sessions section or automatic sessions are paused. It starts one for each job, as soon as the job's failure is
+session on the chosen runner (`Gemini`, `Codex` or `Claude`) to fix it,
+unless the settings have no sessions section or automatic sessions are paused. It starts one for each job, as soon as the job's failure is
 delivered, so a workflow whose shards fail one after another starts a
 session for each, and a job its workflow allows to fail starts one too. A
 run that fails without any of its jobs failing starts one for the run. A
@@ -517,8 +518,8 @@ and not do the same work twice. A failure that does not count, because a
 later run has already passed the job, or because GitHub delivered it again,
 starts none.
 
-A failing job that did not start a session can be sent to either `Gemini` or
-`Codex` by hand from the dashboard, whether or not automatic sessions are
+A failing job that did not start a session can be sent by hand from the
+dashboard to the runner the dashboard has chosen, whether or not automatic sessions are
 paused, which starts one as the failure would have, with the same request.
 For that, cibar saves, with each job that last failed on a default branch,
 what its run said.
@@ -560,9 +561,51 @@ seconds, which cibar spends off its main thread; should cibar quit
 meanwhile, the session is lost, though the app may list it, named, with
 nothing in it.
 
+For `Claude`, the Claude app runs the session as it runs its own, without
+coming to the front, and another Claude session that is already running,
+the hub, starts it. The app imports a session that the terminal `claude`
+command wrote: opening `claude://resume?session=ID` has it read the
+transcript `ID.jsonl` in any folder of `~/.claude/projects` (or of
+`$CLAUDE_CONFIG_DIR/projects`) and add the session to its sidebar as
+`local_ID`, with the folder and permission mode the transcript records. So
+cibar writes a transcript that holds only the request, as a message typed in
+the folder the settings give, and that names the session after what it is
+for. It then opens that link and waits for the app's record of the session
+to appear under `~/Library/Application Support/Claude/claude-code-sessions`.
+The wait has no time limit, because the app first asks whether to trust a
+folder it does not trust yet. Clicking **stop**, beside "sending to Claude…"
+in the dashboard, stops it, for example when the app was told not to trust
+the folder; the job can then be sent again. A start that stops before the app has the session,
+or whose link the app cannot open, removes the transcript.
+
+An imported session does nothing until a message reaches it through the
+app. So cibar asks the hub to send it one, with the app's
+`mcp__ccd_session_mgmt__send_message` tool. The hub is the first running
+Claude session whose title contains the text the settings give, 🛰️ unless
+they say otherwise, ignoring the variation selectors that say whether an
+emoji shows as an emoji, so 🛰 and 🛰️ are the same. cibar reads the title
+from the record that each running Claude session keeps in
+`~/.claude/sessions`. It passes over a placeholder process, which the app
+gives a session that has not started yet, since such a process drops what
+it is sent. The new session starts in the hub's permission mode, as the
+app's most recent record of the hub that has one gives it, because the app
+holds a message between sessions in different modes for someone to
+approve. A session cannot start in bypassPermissions mode, so when the hub
+is in that mode, the new session starts in auto mode, and the hub's message
+to it waits for someone to approve it. When cibar cannot read the hub's
+mode, the new session starts in auto mode too.
+cibar finds the hub, and tries its socket, before it writes anything, so a
+missing hub leaves no session behind. Once the app has the session, cibar
+finds the hub again, since the hub's socket drops a connection that sends
+nothing for a while, and sends it the request for the message, with the
+token in the key file beside the hub's record, as a message from another
+session named cibar, saying whether the hub is in bypassPermissions mode.
+Clicking a sent Claude session in the dashboard opens the same link, which
+shows a session the app already has.
+
 The request names the job that failed, its workflow, branch and repository,
 and the job's page, followed by a report: the job again; every job failing
-on the branch, its page, and the Gemini or Codex session cibar already
+on the branch, its page, and the session cibar already
 started for it, if any; the jobs of the same run that had failed before GitHub made
 this one, which it may need, as GitHub makes a job that needs others only
 once they have finished, but the jobs of a matrix together, however long
@@ -641,17 +684,18 @@ run than the one that last finished it changes nothing either.
 ## Settings
 
 The settings window sets the relay, the repository owners to follow, whether
-automatic sessions start and which runner (`Gemini` or `Codex`) receives
-them, the folder each session starts in, and the request, which can span
+automatic sessions start and which runner (`Gemini`, `Codex` or `Claude`)
+receives them, the text in the title of the Claude session that starts each
+Claude session, which shows beside the runner while `Claude` is chosen and
+means 🛰️ when empty, the folder each session starts in, and the request, which can span
 several lines. In it, `{repository}`, `{branch}`,
 `{workflow}`, `{job}`, `{job_url}`, `{event}`, `{sha}`, `{run_url}`,
 `{checks_url}` and `{report}` are filled in. An empty request starts no
 session. Until it is set, the request names the job that failed and gives
 the report. **Save** checks the settings, writes them to the configuration
-file (writing `[sessions]` with `harness`, `folder`, and `prompt`; existing
-files with `[codex]` are also accepted and read as Codex), and, when the
-relay or the owners changed, opens a new connection to
-the relay, which reads from GitHub's API again; settings that are wrong are
+file (writing `[sessions]` with `harness`, `folder`, `prompt`, and `via`;
+existing files with `[codex]` are also accepted and read as Codex), and,
+when the relay or the owners changed, opens a new connection to the relay, which reads from GitHub's API again; settings that are wrong are
 not saved, and the window says why. The window opens by itself when there is
 no configuration file.
 
@@ -680,7 +724,8 @@ deliveries from it is in `relay.swift`, following jobs and runs is in
 `watch.swift`, deciding what a failure or a workflow turning calls for and
 formatting session records is in `sessions.swift`, running Codex sessions is
 in `codex.swift`, running Gemini sessions through Antigravity is in
-`gemini.swift`, and saving what cibar knows is in `state.swift`. The
+`gemini.swift`, running Claude sessions is in `claude.swift`, and saving
+what cibar knows is in `state.swift`. The
 dashboard is `dashboard.swift`, its runners board
 `runners.swift`, the heaps of its queues `heap.swift`, the paths of its
 circles that move on their own `motion.swift`, and the plane is
@@ -693,7 +738,8 @@ make test       # tests everything but the menu bar, its windows, and drawing
 ```
 
 The tests run a stand-in relay on the loopback interface, a stand-in
-Codex tool, and a stand-in Antigravity `ConversationService` endpoint. A
+Codex tool, a stand-in Antigravity `ConversationService` endpoint, and a
+stand-in Claude session's socket, and play the Claude app's part. A
 test has no time limit: it waits until what it is waiting for
 happens. With `TRACE_WAITS` set in the environment, each wait prints its
 line number, so a test that never finishes shows where it stopped.

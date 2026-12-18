@@ -3,8 +3,8 @@ import SwiftUI
 
 // cibar: a menu bar indicator that follows every GitHub Actions job in the
 // repositories whose webhook deliveries reach a relay, flies a plane when a
-// workflow that a push started turns red or green, and starts a Gemini or
-// Codex session to fix each failure.
+// workflow that a push started turns red or green, and starts a Gemini,
+// Codex or Claude session to fix each failure.
 
 let supportFolder = URL(fileURLWithPath: NSHomeDirectory())
     .appendingPathComponent("Library/Application Support/\(applicationName)", isDirectory: true)
@@ -86,8 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var savedRevision: Int
     private var writer: StateWriter!
     private var records: [SessionRecord] = []
-    /// The jobs whose sessions are being started, and on which harness.
+    /// The jobs whose sessions are being started, on which harness, and
+    /// what is starting each.
     private var sending: [JobKey: Harness] = [:]
+    private var starting: [JobKey: Task<Void, Never>] = [:]
     private var settingsWindow: SettingsWindow!
     /// What the indicator shows, so that it is redrawn only when that changes.
     private var shown: Indicator?
@@ -154,10 +156,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             setSessions: { [weak self] in self?.setStartsSessions($0) },
             setHarness: { [weak self] in self?.setHarness($0) },
             send: { [weak self] in self?.send($0, to: $1) },
+            stopSending: { [weak self] in self?.starting[$0]?.cancel() },
             openSession: { [weak self] record in
                 self?.closeDashboard()
                 switch record.harness ?? .codex {
-                case .codex:
+                case .codex, .claude:
                     if let url = record.url { NSWorkspace.shared.open(url) }
                 case .gemini:
                     activateAntigravityApp()
@@ -392,17 +395,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .gemini:
             run = {
                 await Task.detached {
-                    do {
-                        return .success(try await startGeminiSession(request))
-                    } catch {
-                        return .failure(error)
-                    }
+                    await Result { try await startGeminiSession(request) }
                 }.value
             }
+        case .claude:
+            let via = configuration?.sessions?.via ?? defaultClaudeHub
+            run = { await Result { try await startClaudeSession(request, via: via, open: openInBackground) } }
         }
         sending[job] = harness
         changed()
-        Task { @MainActor [weak self] in
+        starting[job] = Task { @MainActor [weak self] in
             let started = await run()
             self?.sessionStarted(request, for: job, on: harness, started)
         }
@@ -411,6 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func sessionStarted(_ request: SessionRequest, for job: JobKey, on harness: Harness,
                                 _ started: Result<String, Error>) {
         sending[job] = nil
+        starting[job] = nil
         switch started {
         case .success(let id):
             log("started the \(harness.displayName) session \(id) for \(request.target)")
@@ -420,6 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let reason: String
             if case GeminiSessionError.notRunning = error {
                 reason = "Gemini not running"
+            } else if let error = error as? NoClaudeHub {
+                reason = "no \(error.title) Claude session"
+            } else if error is CancellationError {
+                reason = "stopped waiting for Claude"
             } else {
                 reason = "\(harness.displayName) failed to start"
             }

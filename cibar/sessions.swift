@@ -2,13 +2,15 @@ import Foundation
 
 /// Which AI session harness starts sessions for failing jobs.
 enum Harness: String, Codable, Equatable, CaseIterable {
-    case gemini
+    case claude
     case codex
+    case gemini
 
     var displayName: String {
         switch self {
         case .gemini: "Gemini"
         case .codex: "Codex"
+        case .claude: "Claude"
         }
     }
 }
@@ -223,11 +225,20 @@ struct SessionRecord: Equatable {
         return id
     }
 
-    /// What opens the session in its app, when that app has a deep-link URL.
+    /// What opens the session in its app, when that app has a deep-link URL:
+    /// the Codex app's link to a thread, or the Claude app's link that
+    /// imports a session, which shows one it already has.
     var url: URL? {
-        guard let id = sessionID, (harness ?? .codex) == .codex else { return nil }
-        return id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-            .flatMap { URL(string: "codex://threads/\($0)") }
+        guard let id = sessionID else { return nil }
+        switch harness ?? .codex {
+        case .codex:
+            return id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+                .flatMap { URL(string: "codex://threads/\($0)") }
+        case .claude:
+            return URL(string: "claude://resume?session=\(id.trimmingPrefix("local_"))")
+        case .gemini:
+            return nil
+        }
     }
 }
 

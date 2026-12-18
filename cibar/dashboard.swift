@@ -302,6 +302,7 @@ struct DashboardActions {
     var setSessions: (Bool) -> Void = { _ in }
     var setHarness: (Harness) -> Void = { _ in }
     var send: (JobKey, Harness) -> Void = { _, _ in }
+    var stopSending: (JobKey) -> Void = { _ in }
     var openSession: (SessionRecord) -> Void = { _ in }
     var showSettings: () -> Void = {}
     var flyBanners: () -> Void = {}
@@ -593,7 +594,7 @@ struct DashboardView: View {
                 Placeholder(symbol: "checkmark.seal", text: "Nothing is failing.")
             } else {
                 ForEach(state.failing) { failing in
-                    FailingCard(failing: failing, actions: actions).equatable()
+                    FailingCard(failing: failing, harness: state.harness, actions: actions).equatable()
                 }
             }
         }
@@ -834,14 +835,15 @@ private struct Placeholder: View {
     }
 }
 
-/// A workflow failing on a default branch, with links to its failing jobs.
-/// The branch goes without saying.
+/// A workflow failing on a default branch, with links to its failing jobs,
+/// which can be sent to `harness`. The branch goes without saying.
 private struct FailingCard: View, Equatable {
     var failing: DashboardState.Failing
+    var harness: Harness
     var actions: DashboardActions
 
     static func == (a: FailingCard, b: FailingCard) -> Bool {
-        a.failing == b.failing
+        a.failing == b.failing && a.harness == b.harness
     }
 
     var body: some View {
@@ -871,8 +873,10 @@ private struct FailingCard: View, Equatable {
                     .buttonStyle(.plain)
                     .help("Open the job on GitHub")
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        SessionLine(job: job, openSession: actions.openSession) { harness in
-                            actions.send(JobKey(workflowBranch: failing.workflowBranch, job: job.id), harness)
+                        let key = JobKey(workflowBranch: failing.workflowBranch, job: job.id)
+                        SessionLine(job: job, harness: harness, openSession: actions.openSession,
+                                    stop: { actions.stopSending(key) }) {
+                            actions.send(key, harness)
                         }
                         if let rerun = job.rerun {
                             Button {
@@ -902,20 +906,34 @@ private struct FailingCard: View, Equatable {
     }
 }
 
-/// What cibar did about a job that failed: that it is sending it;
+/// What cibar did about a job that failed: that it is sending it, with,
+/// for Claude, which may wait without end, a button that stops it;
 /// when it sent it, in words the system keeps up to date without the
-/// dashboard being drawn again, opening the session in Codex or activating
-/// Antigravity; buttons that send it to Gemini or Codex, if it can be sent;
-/// or why it was not sent.
+/// dashboard being drawn again, opening the session in Codex or Claude or
+/// activating Antigravity; a button that sends it to `harness`, the one
+/// chosen, if it can be sent; or why it was not sent.
 private struct SessionLine: View {
     var job: DashboardState.Job
+    var harness: Harness
     var openSession: (SessionRecord) -> Void
-    var send: (Harness) -> Void
+    var stop: () -> Void
+    var send: () -> Void
 
     private var record: SessionRecord? { job.session }
 
     var body: some View {
-        if let sendingHarness = job.sending {
+        if job.sending == .claude {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text("sending to Claude… ").foregroundStyle(.secondary)
+                Button(action: stop) {
+                    Text("stop").foregroundStyle(.link)
+                }
+                .buttonStyle(.plain)
+                .help("Stop waiting for the Claude app to add the session, as when it was asked whether to trust "
+                      + "the session's folder and was told not to.")
+            }
+            .font(.caption)
+        } else if let sendingHarness = job.sending {
             Text("sending to \(sendingHarness.displayName)…").font(.caption).foregroundStyle(.secondary)
         } else if let record, let id = record.sessionID,
                   (record.harness ?? .codex) == .gemini || record.url != nil {
@@ -928,24 +946,17 @@ private struct SessionLine: View {
                 Text("sent to \(harness.displayName) \(ago)").font(.caption).foregroundStyle(.link)
             }
             .buttonStyle(.plain)
-            .help(harness == .codex
-                  ? "Open the session in Codex"
-                  : "Open Antigravity (conversation \(id))")
+            .help(harness == .gemini
+                  ? "Open Antigravity (conversation \(id))"
+                  : "Open the session in \(harness.displayName)")
         } else if job.sendable {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("send to ").foregroundStyle(.secondary)
-                ForEach(Array(Harness.allCases.enumerated()), id: \.element) { index, harness in
-                    if index > 0 {
-                        Text(" · ").foregroundStyle(.secondary)
-                    }
-                    Button {
-                        send(harness)
-                    } label: {
-                        Text(harness.displayName).foregroundStyle(.link)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Start a \(harness.displayName) session to fix this job, which was not sent: \(reason).")
+                Button(action: send) {
+                    Text(harness.displayName).foregroundStyle(.link)
                 }
+                .buttonStyle(.plain)
+                .help("Start a \(harness.displayName) session to fix this job, which was not sent: \(reason).")
             }
             .font(.caption)
         } else if let harness = record?.harness {

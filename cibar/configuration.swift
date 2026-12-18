@@ -40,6 +40,7 @@ struct Settings: Equatable {
         var harness: Harness = .gemini
         var folder = "~"
         var prompt = defaultSessionPrompt
+        var via = defaultClaudeHub
     }
 
     var address = ""
@@ -55,7 +56,7 @@ struct Settings: Equatable {
     static let keys: [String: Set<String>?] = [
         "relay": ["address"],
         "github": ["owners"],
-        "sessions": ["harness", "folder", "prompt"],
+        "sessions": ["harness", "folder", "prompt", "via"],
         "codex": ["folder", "prompt"],
         "maximums": nil,
     ]
@@ -113,7 +114,8 @@ struct Settings: Equatable {
             sessions = Sessions(
                 harness: harness,
                 folder: section["folder"] ?? "~",
-                prompt: section["prompt"] ?? defaultSessionPrompt)
+                prompt: section["prompt"] ?? defaultSessionPrompt,
+                via: section["via"] ?? defaultClaudeHub)
         } else {
             sessions = nil
         }
@@ -138,16 +140,18 @@ struct Settings: Equatable {
         if let sessions {
             text += """
 
-                # What to do when a job fails: the harness (gemini or codex), the folder
-                # each session starts in, and the request it is sent. An empty request
-                # starts no session. Without this section, no sessions start. In the
-                # request, \\n is a line break, \\\\ is a backslash, and {repository},
+                # What to do when a job fails: the harness (gemini, codex or claude), the
+                # folder each session starts in, and the request it is sent. An empty
+                # request starts no session. Without this section, no sessions start. In
+                # the request, \\n is a line break, \\\\ is a backslash, and {repository},
                 # {branch}, {workflow}, {job}, {job_url}, {event}, {sha}, {run_url},
-                # {checks_url} and {report} are filled in.
+                # {checks_url} and {report} are filled in. A Claude session is started by
+                # the running Claude session whose title contains via, or 🛰️ when empty.
                 [sessions]
                 harness = \(sessions.harness.rawValue)
                 folder = \(escape(sessions.folder))
                 prompt = \(escape(sessions.prompt))
+                via = \(escape(sessions.via))
 
                 """
         }
@@ -170,11 +174,13 @@ struct Settings: Equatable {
 }
 
 /// What to do when something fails: start a session on `harness` in
-/// `folder`, and send it `prompt`, unless it is empty.
+/// `folder`, and send it `prompt`, unless it is empty; a Claude session by
+/// way of the running Claude session whose title contains `via`.
 struct SessionSettings: Equatable {
     var harness: Harness
     var folder: URL
     var prompt: String
+    var via = defaultClaudeHub
 }
 
 /// The settings, as cibar uses them.
@@ -228,7 +234,8 @@ struct Configuration: Equatable {
                             isDirectory: true,
                             relativeTo: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
                     .standardizedFileURL,
-                prompt: sessions.prompt)
+                prompt: sessions.prompt,
+                via: sessions.via.isEmpty ? defaultClaudeHub : sessions.via)
         }
         for (runners, text) in settings.maximums {
             guard let maximum = Int(text), maximum > 0 else {
