@@ -145,39 +145,29 @@ After fixing what a review found, stage the change again with
 ~/dev/contraptions/review-stage/review_stage.py --since-last OUT2 🦉 🦤
 ```
 
-Each reviewer directory then also has
-`changed-since-previous-round.txt`. The packet's two trees are the
-previously reviewed candidate and the current candidate, presented in
-anonymous order. `patch.diff` compares those candidates, and the list
-gives the exact affected line ranges in those same trees. A one-line
-correction to a file introduced in an earlier round therefore selects
-one line in each version, rather than the entire file. Removed lines
-leave a gap location. Reverts are included even when the change no
-longer appears in the branch's cumulative patch. Binary and
-metadata-only changes name the whole file.
+The two trees are then the version the last round reviewed and the
+current version, in anonymous order, so `patch.diff` holds only what
+changed since that round. The original version is left out because the
+exact locations of the fixes against it would show which tree was
+edited. `--base`, or the upstream branch, then sets only where the
+[backup patch](#files-kept-in-the-repository) starts. To review the
+whole change again, stage without `--since-last`.
 
-Read the list first, then select source ranges or patch excerpts. The
-initial baseline is not included in a follow-up packet: a precise
-location against that baseline can disclose which side was edited.
-Both versions in the follow-up packet instead participate in the
-intervening change, without identifying the newer candidate. Use new
-reviewers, with new names, for blind review. A reviewer that remembers
-the previous candidate can recognize it. A name used again keeps its
-orientation from the selected staging.
+Each reviewer directory also has `changed-since-previous-round.txt`,
+which lists the line ranges that differ, with locations in both trees.
+A gap marks where lines were removed. Binary and metadata-only changes
+name the whole file.
 
-Omit `--since-last` or `--since` to request another complete review
-against the original baseline. In follow-up rounds, `--base` continues
-to choose the baseline of the recovery patch kept in the repository;
-the packet compares the selected previous candidate with the current
-one. An unchanged candidate produces identical trees and an empty
-patch.
+Use new reviewers, with new names: a reviewer that remembers the
+previous version can recognize it. A name used again keeps its
+orientation from the staging compared with.
 
 The command prints which staging it compared with: the directory it was
 staged into, when, and how many files it covered. It then prints how
 many regions the list holds.
 
 A staging that reviewers did not see is recorded like any other. To
-compare with the last candidate they actually reviewed, use `--since`
+compare with the last version they actually reviewed, use `--since`
 in place of `--since-last`, naming the directory that round was staged
 into:
 
@@ -236,10 +226,10 @@ paths are given by `git rev-parse --git-path review-stage.json` and
 - `review-stage.json` records every staging from the worktree: the
   directory it was staged into, when, the two versions, and each
   reviewer's orientation, for `--since-last` and `--since`.
-- `review-stage.patch` is the change as made, in a form `git apply`
-  accepts, binary files included. With the default `--head`, it is a
-  copy of the working tree's changes from its original baseline, even
-  for a follow-up packet, so the worktree can be rebuilt if anything
+- `review-stage.patch` is the whole change as made, from the original
+  version even in a later round, in a form `git apply` accepts, binary
+  files included. With the default `--head`, it is a copy of the
+  working tree's changes, so the worktree can be rebuilt if anything
   damages it.
 
 When the working tree is staged, the command stores its files' contents

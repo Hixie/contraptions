@@ -468,12 +468,9 @@ def readme(changes):
 """
     if changes:
         body += f"""\
-- `{CHANGES}` lists the regions affected since the previous
-  round of review, with locations in both trees. This packet compares
-  two candidate versions in anonymous order. A gap marks the location
-  of removed lines. Read this list first, then select source ranges or
-  patch excerpts. The complete
-  patch is available as context.
+- `{CHANGES}` lists the line ranges that differ between the
+  trees, with locations in both. A gap marks where lines were removed.
+  Read it first.
 """
     body += """
 Each tree has its own git repository whose history is one commit
