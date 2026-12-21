@@ -68,7 +68,9 @@ pub struct DecodeResult {
     pub rest: Vec<u8>,
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+pub(crate) const MAX_PENDING_PASTE_BYTES: usize = 64 * 1024;
 
 /// Incrementally decode raw terminal bytes into normalized `Key` events.
 pub fn decode_keys(buf: &[u8]) -> DecodeResult {
@@ -112,16 +114,62 @@ pub fn decode_keys(buf: &[u8]) -> DecodeResult {
                 }
                 let params = std::str::from_utf8(&buf[i + 2..j]).unwrap_or("");
                 if params == "200" && buf[j] == 0x7e {
-                    let Some(end) = find_subslice(buf, PASTE_END, j + 1) else {
+                    let payload_start = j + 1;
+                    if let Some(end) = find_subslice(buf, PASTE_END, payload_start) {
+                        if end > payload_start {
+                            let text =
+                                String::from_utf8_lossy(&buf[payload_start..end]).into_owned();
+                            keys.push(Key {
+                                name: "paste".to_owned(),
+                                text: Some(text),
+                                ..Key::default()
+                            });
+                        }
+                        i = end + PASTE_END.len();
+                        continue;
+                    }
+                    if buf.len() - i <= MAX_PENDING_PASTE_BYTES {
                         break;
-                    };
-                    let text = String::from_utf8_lossy(&buf[j + 1..end]).into_owned();
-                    keys.push(Key {
-                        name: "paste".to_owned(),
-                        text: Some(text),
-                        ..Key::default()
-                    });
-                    i = end + PASTE_END.len();
+                    }
+                    let mut flush_end = buf.len();
+                    for tail_len in (1..PASTE_END.len()).rev() {
+                        if flush_end >= payload_start + tail_len
+                            && buf[flush_end - tail_len..] == PASTE_END[..tail_len]
+                        {
+                            flush_end -= tail_len;
+                            break;
+                        }
+                    }
+                    if flush_end == buf.len() && flush_end > payload_start {
+                        let mut tail_start = flush_end.saturating_sub(3).max(payload_start);
+                        while tail_start > payload_start && (buf[tail_start] & 0xc0) == 0x80 {
+                            tail_start -= 1;
+                        }
+                        if let Err(err) = std::str::from_utf8(&buf[tail_start..flush_end])
+                            && err.error_len().is_none()
+                        {
+                            flush_end = tail_start + err.valid_up_to();
+                        }
+                    }
+                    if flush_end > payload_start && buf[flush_end - 1] == b'\r' {
+                        flush_end -= 1;
+                    }
+                    if flush_end > payload_start {
+                        let text =
+                            String::from_utf8_lossy(&buf[payload_start..flush_end]).into_owned();
+                        keys.push(Key {
+                            name: "paste".to_owned(),
+                            text: Some(text),
+                            ..Key::default()
+                        });
+                    }
+                    let mut rest = Vec::with_capacity(PASTE_START.len() + (buf.len() - flush_end));
+                    rest.extend_from_slice(PASTE_START);
+                    rest.extend_from_slice(&buf[flush_end..]);
+                    return DecodeResult { keys, rest };
+                }
+                if params == "201" && buf[j] == 0x7e {
+                    i = j + 1;
                     continue;
                 }
                 if buf[j] == 0x75 {
@@ -861,5 +909,196 @@ mod tests {
             decoded("\x1b[115;9;115u\x1b[57441;2u\x1b[57358;65ux"),
             vec![Key::typed("x")]
         );
+    }
+
+    #[test]
+    fn streaming_large_bracketed_paste_flushes_utf8_chunks_without_splitting_end_marker() {
+        let mut payload = String::with_capacity(140_000);
+        while payload.len() < 65_534 {
+            payload.push_str("line-alpha\n");
+        }
+        // Place multi-byte UTF-8 scalars and control-like text across the 64 KiB boundary.
+        payload.push_str("中🦀é\nq\x1b[A");
+        while payload.len() < 135_000 {
+            payload.push_str("βγ🦀中-tail\n");
+        }
+
+        let mut wire = Vec::with_capacity(payload.len() + 16);
+        wire.extend_from_slice(b"\x1b[200~");
+        wire.extend_from_slice(payload.as_bytes());
+        wire.extend_from_slice(b"\x1b[201~q");
+
+        // Below or at 64 KiB without `\x1b[201~`, paste bytes stay buffered without premature flush.
+        let under_limit = decode_keys(&wire[..6 + 1024]);
+        assert!(under_limit.keys.is_empty());
+        assert_eq!(under_limit.rest.len(), 6 + 1024);
+
+        // Choose split points that slice inside a multi-byte UTF-8 char (>64 KiB) and inside `\x1b[201~` (both `\x1b` and `\x1b[20`).
+        let split_utf8 = {
+            let mut pos = 6 + 65_540;
+            while (wire[pos] & 0xc0) != 0x80 {
+                pos += 1;
+            }
+            pos
+        };
+        let paste_end_pos = wire.len() - b"\x1b[201~q".len();
+        let splits = [
+            0,
+            split_utf8,
+            paste_end_pos + 1, // ends right after `\x1b` of `\x1b[201~`
+            paste_end_pos + 4, // ends right after `\x1b[20` of `\x1b[201~`
+            wire.len(),
+        ];
+
+        let mut leftover: Vec<u8> = Vec::new();
+        let mut pasted = String::new();
+        let mut non_paste: Vec<Key> = Vec::new();
+        let mut paste_chunks = 0usize;
+
+        for pair in splits.windows(2) {
+            let mut input = std::mem::take(&mut leftover);
+            input.extend_from_slice(&wire[pair[0]..pair[1]]);
+            let res = decode_keys(&input);
+            assert!(
+                res.rest.len() <= MAX_PENDING_PASTE_BYTES,
+                "rest exceeded 64 KiB: {}",
+                res.rest.len()
+            );
+            leftover = res.rest;
+            for k in res.keys {
+                if k.name == "paste" {
+                    let chunk_text = k.text.expect("paste text");
+                    assert!(!chunk_text.is_empty());
+                    assert!(
+                        !chunk_text.contains('\u{fffd}'),
+                        "corrupted multi-byte UTF-8 boundary"
+                    );
+                    pasted.push_str(&chunk_text);
+                    paste_chunks += 1;
+                } else {
+                    non_paste.push(k);
+                }
+            }
+        }
+
+        assert!(paste_chunks >= 2);
+        assert!(leftover.is_empty());
+        assert_eq!(pasted, payload);
+        assert_eq!(non_paste, vec![Key::typed("q")]);
+    }
+
+    #[test]
+    fn standalone_paste_end_outside_paste_mode_emits_no_spurious_keys() {
+        let lone = decode_keys(b"\x1b[201~");
+        assert!(lone.keys.is_empty());
+        assert!(lone.rest.is_empty());
+
+        let followed = decode_keys(b"\x1b[201~j\x1b[B");
+        assert_eq!(followed.keys, vec![Key::typed("j"), Key::named("down")]);
+        assert!(followed.rest.is_empty());
+
+        // An unrecognized CSI tilde code produces an `unknown` key.
+        let unknown_tilde = decode_keys(b"\x1b[99~j");
+        assert_eq!(
+            unknown_tilde.keys,
+            vec![Key::named("unknown"), Key::typed("j")]
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_64kib_exact_boundaries_and_crlf_split_across_flush() {
+        for payload_len in 65_530..=65_542 {
+            let mut first_chunk = Vec::with_capacity(PASTE_START.len() + payload_len);
+            first_chunk.extend_from_slice(PASTE_START);
+            first_chunk.resize(PASTE_START.len() + payload_len, b'a');
+
+            let first = decode_keys(&first_chunk);
+            assert!(
+                first.rest.len() <= MAX_PENDING_PASTE_BYTES,
+                "payload_len={payload_len} produced rest.len()={}",
+                first.rest.len()
+            );
+            if PASTE_START.len() + payload_len <= MAX_PENDING_PASTE_BYTES {
+                assert!(first.keys.is_empty());
+                assert_eq!(first.rest.len(), PASTE_START.len() + payload_len);
+            } else {
+                assert_eq!(first.keys.len(), 1);
+                assert_eq!(first.rest, PASTE_START);
+            }
+
+            let mut second_chunk = first.rest;
+            second_chunk.extend_from_slice(b"q\x1b[201~");
+            let second = decode_keys(&second_chunk);
+            assert!(second.rest.is_empty());
+
+            let mut pasted = String::new();
+            let mut non_paste = Vec::new();
+            for k in first.keys.into_iter().chain(second.keys) {
+                if k.name == "paste" {
+                    pasted.push_str(k.text.as_deref().unwrap_or(""));
+                } else {
+                    non_paste.push(k);
+                }
+            }
+            assert!(
+                non_paste.is_empty(),
+                "payload_len={payload_len} leaked non-paste keys: {non_paste:?}"
+            );
+            assert_eq!(pasted.len(), payload_len + 1);
+            assert!(pasted.ends_with('q'));
+        }
+
+        // A `q` byte arriving after `\x1b[201~` decodes as a typed `q`.
+        let after_end = decode_keys(b"\x1b[200~abc\x1b[201~q");
+        assert_eq!(
+            after_end.keys,
+            vec![
+                Key {
+                    name: "paste".to_owned(),
+                    text: Some("abc".to_owned()),
+                    ..Key::default()
+                },
+                Key::typed("q"),
+            ]
+        );
+
+        // When `\r\n` straddles a sixty-four-kibibyte flush boundary, `\r` stays in `rest` and
+        // normalizing each paste event produces one line break. Two carriage returns produce two
+        // line breaks.
+        let mut cr_chunk = Vec::with_capacity(PASTE_START.len() + 65_531);
+        cr_chunk.extend_from_slice(PASTE_START);
+        cr_chunk.resize(PASTE_START.len() + 65_530, b'x');
+        cr_chunk.push(b'\r');
+
+        let cr_first = decode_keys(&cr_chunk);
+        assert_eq!(cr_first.rest, b"\x1b[200~\r");
+        assert_eq!(cr_first.keys.len(), 1);
+        assert_eq!(cr_first.keys[0].text.as_ref().map(String::len), Some(65_530));
+
+        let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+
+        let mut lf_second_buf = cr_first.rest.clone();
+        lf_second_buf.extend_from_slice(b"\ny\x1b[201~");
+        let lf_second = decode_keys(&lf_second_buf);
+        assert!(lf_second.rest.is_empty());
+        assert_eq!(lf_second.keys.len(), 1);
+        assert_eq!(lf_second.keys[0].text.as_deref(), Some("\r\ny"));
+        let crlf_normalized = format!(
+            "{}{}",
+            normalize(cr_first.keys[0].text.as_deref().unwrap()),
+            normalize(lf_second.keys[0].text.as_deref().unwrap())
+        );
+        assert_eq!(crlf_normalized.matches('\n').count(), 1);
+        assert!(crlf_normalized.ends_with("x\ny"));
+
+        let mut cr_second_buf = cr_first.rest;
+        cr_second_buf.extend_from_slice(b"\ry\x1b[201~");
+        let cr_second = decode_keys(&cr_second_buf);
+        let crcr_normalized = format!(
+            "{}{}",
+            normalize(cr_first.keys[0].text.as_deref().unwrap()),
+            normalize(cr_second.keys[0].text.as_deref().unwrap())
+        );
+        assert_eq!(crcr_normalized.matches('\n').count(), 2);
     }
 }

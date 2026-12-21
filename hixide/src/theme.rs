@@ -148,10 +148,6 @@ pub fn bracket_style(depth: usize) -> Style {
     fg_bold(BRACKET_COLORS[depth % BRACKET_COLORS.len()])
 }
 
-pub fn is_token_class(name: &str) -> bool {
-    TokenClass::from_name(name).is_some()
-}
-
 pub mod ui {
     use super::{C, Style, fg_bg, fg_bg_bold, fg_bold, fg_style};
     use crate::ansi::Rgb;
@@ -183,7 +179,6 @@ pub mod ui {
     pub const OVERLAY_SOURCE_BORDER: Style = fg_bold(C::CYAN);
     pub const OVERLAY_HIGHLIGHT_BG: Rgb = C::PANEL_HI;
     pub const OVERLAY_SHADOW: Style = fg_bg(C::FG_DIM, C::SHADOW);
-    pub const OVERLAY_TITLE: Style = fg_bold(C::FG_BRIGHT);
 
     pub const DIALOG_TEXT: Style = fg_style(C::FG);
     pub const DIALOG_EMPHASIS: Style = fg_bold(C::FG_BRIGHT);
@@ -212,7 +207,4 @@ pub mod ui {
 
     pub const SLIDER_TRACK: Style = fg_bg(C::FG_DIM, C::EDITOR_BG);
     pub const SLIDER_THUMB: Style = fg_bg_bold(C::CYAN, C::EDITOR_BG);
-
-    pub const SCROLLBAR_TRACK: Style = fg_style(C::FG_DIM);
-    pub const SCROLLBAR_THUMB: Style = fg_style(C::CYAN);
 }

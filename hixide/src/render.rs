@@ -629,13 +629,13 @@ fn matches_on_line<'a>(view: &'a ViewState, line: usize) -> Option<LineMatches<'
 }
 
 fn match_block_prefix(matches: &[Match], from: usize, to: usize) -> Vec<usize> {
-    let blocks = (to - from).div_ceil(MATCH_BLOCK_SIZE);
+    let slice = &matches[from..to];
+    let blocks = slice.len().div_ceil(MATCH_BLOCK_SIZE);
     let mut prefix = vec![0usize; blocks];
     let mut max_end = 0usize;
-    for i in from..to {
-        max_end = max_end.max(matches[i].end);
-        let relative = i - from;
-        if relative % MATCH_BLOCK_SIZE == MATCH_BLOCK_SIZE - 1 || i + 1 == to {
+    for (relative, m) in slice.iter().enumerate() {
+        max_end = max_end.max(m.end);
+        if relative % MATCH_BLOCK_SIZE == MATCH_BLOCK_SIZE - 1 || relative + 1 == slice.len() {
             prefix[relative / MATCH_BLOCK_SIZE] = max_end;
         }
     }
@@ -847,12 +847,11 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
             None
         };
 
-        let annotation_suffix = if first_of_line
+        let shows_expand_label = (first_of_line
             && annotation == Some(DiffAnnotationKind::DiffMetadata)
-            && Some(line_idx) == metadata_label_line
-        {
-            clip_annotation("^L█", content_width)
-        } else if labels_wrapped_expansion {
+            && Some(line_idx) == metadata_label_line)
+            || labels_wrapped_expansion;
+        let annotation_suffix = if shows_expand_label {
             clip_annotation("^L█", content_width)
         } else if has_diff_end_connector && row_idx == diff_end_row {
             diff_end_suffix(content_width)

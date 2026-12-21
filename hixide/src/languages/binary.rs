@@ -92,7 +92,7 @@ pub fn try_render_binary_lines(
             let code = ch as u32;
             if code > 0xff {
                 return Err(format!(
-                    "Binary source contains a non-byte code unit at offset {idx}."
+                    "Binary source contains a character above U+00FF at offset {idx}."
                 ));
             }
             shown.push(code as u8);
@@ -172,23 +172,29 @@ fn format_bounded_bytes(shown: &[u8], byte_length: usize, complete: bool) -> Vec
 
 pub fn dump_byte_line(bytes: &[u8], offset: usize) -> Line {
     let length = bytes.len().min(BYTES_PER_LINE);
+    let shown = &bytes[..length];
     let mut row = String::with_capacity(80);
     let _ = write!(row, "{}  ", hex_offset(offset));
-    for index in 0..BYTES_PER_LINE {
+    for (index, &b) in shown.iter().enumerate() {
         if index == 8 {
             row.push(' ');
         }
-        if index < length {
-            let _ = write!(row, "{:02x}", bytes[index]);
-        } else {
-            row.push_str("  ");
+        let _ = write!(row, "{b:02x}");
+        if index + 1 < BYTES_PER_LINE {
+            row.push(' ');
         }
+    }
+    for index in length..BYTES_PER_LINE {
+        if index == 8 {
+            row.push(' ');
+        }
+        row.push_str("  ");
         if index + 1 < BYTES_PER_LINE {
             row.push(' ');
         }
     }
     row.push_str("  |");
-    for &b in &bytes[..length] {
+    for &b in shown {
         row.push(byte_glyph(b));
     }
     row.push('|');
@@ -237,10 +243,6 @@ impl<R: Read> BinaryLineIter<R> {
             emitted_footer: false,
         }
     }
-}
-
-pub fn binary_lines_from_reader<R: Read>(reader: R) -> BinaryLineIter<R> {
-    BinaryLineIter::new(reader)
 }
 
 impl<R: Read> Iterator for BinaryLineIter<R> {
@@ -539,6 +541,6 @@ mod tests {
         );
 
         let err = try_render_binary_lines("Aλ", None).unwrap_err();
-        assert!(err.contains("non-byte code unit at offset 1"));
+        assert!(err.contains("above U+00FF at offset 1"));
     }
 }

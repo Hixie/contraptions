@@ -609,9 +609,6 @@ fn build_structure(
                     if tok.cls == TokenClass::Bracket && bytes[tok.start] == b'}' {
                         cur_i += 1;
                         Action::FinishContainer
-                    } else if is_punct(tok, bytes, b',') || is_punct(tok, bytes, b':') {
-                        cur_i += 1;
-                        Action::Continue
                     } else if !matches!(tok.cls, TokenClass::PropertyName | TokenClass::String) {
                         cur_i += 1;
                         Action::Continue

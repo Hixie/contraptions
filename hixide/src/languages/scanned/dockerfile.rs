@@ -11,7 +11,7 @@ use crate::languages::scanned::common::next_char_boundary;
 use crate::languages::structure::{LocatedEntry, TreeEntry, scanned_document};
 use crate::languages::{
     Highlighter, HunkStructureContext, Language, LanguageMetadata, lookup_language_by_name,
-    lookup_language_for_source, shebang_words,
+    lookup_language_for_source,
 };
 use crate::model::{Document, Line, StructureKind, StructureNode, TokenClass};
 
@@ -65,26 +65,8 @@ fn modifier_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\A(?::?[-+?]|##?|%%?|//?)").unwrap())
 }
 
-fn is_posix_shell_name(shell: &str) -> bool {
-    if let Some(shell_lang) = lookup_language_by_name("shell") {
-        let rules = shell_lang.metadata().interpreters;
-        if !rules.is_empty() {
-            return rules
-                .iter()
-                .any(|rule| rule.0.len() == 1 && rule.0[0].matches(shell));
-        }
-    }
-    matches!(shell, "sh" | "bash" | "dash" | "ash")
-}
-
 fn script_shebang_is_shell(script: &str) -> bool {
-    let resolved = lookup_language_for_source(None, script);
-    if resolved.id() != "plain-text" {
-        return resolved.id() == "shell";
-    }
-    shebang_words(script)
-        .and_then(|words| words.first().cloned())
-        .is_some_and(|w| is_posix_shell_name(&w))
+    lookup_language_for_source(None, script).id() == "shell"
 }
 
 #[derive(Clone, Copy)]
@@ -431,6 +413,7 @@ impl<'a> Scanner<'a> {
                                     .next()
                                     .unwrap_or(&js.value);
                                 if base.len() >= 4
+                                    && base.is_char_boundary(base.len() - 4)
                                     && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
                                 {
                                     base[..base.len() - 4].to_owned()
@@ -445,7 +428,13 @@ impl<'a> Scanner<'a> {
                         if let Some(sh) = shell
                             && !nested
                         {
-                            self.posix = is_posix_shell_name(sh);
+                            self.posix = lookup_language_by_name("shell")
+                                .is_some_and(|lang| {
+                                    lang.metadata()
+                                        .interpreters
+                                        .iter()
+                                        .any(|rule| rule.0.len() == 1 && rule.0[0].matches(sh))
+                                });
                         }
                     }
                     return end;

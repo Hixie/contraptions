@@ -1,13 +1,16 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::decoder::{DecoderId, encode_raw_bytes, encode_utf8};
 use crate::diff::{DiffHunk, DiffModel};
 use crate::diffcounts::DiffCountFileContext;
 use crate::languages::{
-    Highlighter, Language, LanguageInputKind, RenderInputExtent, RenderLineTopology,
+    Highlighter, Language, LanguageInputKind, RenderInputExtent, RenderLineTopology, basename_of,
     lookup_language_for_file, rendered_lines_for,
 };
 use crate::model::{
@@ -257,16 +260,17 @@ pub trait EditableSource: Send + Sync {
     }
 }
 
+/// Encodes edited UTF-8 document text into on-disk file bytes.
+pub type FileEncoder = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+
 /// Optional byte encoder and preview extent for [`file_source`].
 #[derive(Clone, Default)]
 pub struct FileSourceOptions {
-    pub encode: Option<Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>>,
+    pub encode: Option<FileEncoder>,
     pub render_extent: Option<RenderInputExtent>,
 }
 
-fn default_encoder_for(
-    language: &dyn Language,
-) -> Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync> {
+fn default_encoder_for(language: &dyn Language) -> FileEncoder {
     let decoder = language.decoder_id();
     Arc::new(move |text: &str| match decoder {
         DecoderId::Utf8 => Ok(encode_utf8(text)),
@@ -296,7 +300,7 @@ struct FileSource {
     label: String,
     language: Arc<dyn Language>,
     read_only_reason: Option<String>,
-    encode: Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>,
+    encode: FileEncoder,
     render_extent: Option<RenderInputExtent>,
 }
 
@@ -370,7 +374,7 @@ impl EditableSource for FileSource {
             return Ok(reason.clone());
         }
         let bytes = (self.encode)(text)?;
-        fs::write(&self.path, bytes).map_err(|e| e.to_string())?;
+        atomic_write_regular_file(Path::new(&self.path), &bytes)?;
         Ok("Saved 1 file".to_owned())
     }
 
@@ -544,10 +548,191 @@ pub fn readonly_source(
     })
 }
 
+pub(crate) fn atomic_write_regular_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+    {
+        return Err(format!(
+            "Refusing to overwrite Git internal path: {}",
+            path.display()
+        ));
+    }
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write through symbolic link: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular file: {}",
+                    path.display()
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let mut temp_path = None;
+    let mut temp_file = None;
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".hixide-save-{base_name}-{pid}-{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                temp_path = Some(candidate);
+                temp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let (Some(tmp), Some(mut file)) = (temp_path, temp_file) else {
+        return Err("Unable to allocate temporary file for atomic save.".to_owned());
+    };
+
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
 /// Extract the final filename component of `path` across `/` and `\` separators.
 pub fn short_name(path: &str) -> &str {
-    path.rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(path)
+    basename_of(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::decode_utf8;
+    use crate::keys::Key;
+    use crate::session::{Session, SessionOptions};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn file_source_saves_atomically_preserves_crlf_and_rejects_symlinks_and_git_paths() {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hixide-editsrc-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        let target = dir.join("win.txt");
+        fs::write(&target, b"\xef\xbb\xbfold\r\n").unwrap();
+
+        let decoded = decode_utf8(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(decoded.text, "old\r\n");
+        assert!(decoded.has_utf8_bom);
+        let initial_text = decoded.text.clone();
+        let src = file_source(
+            target.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions {
+                encode: Some(Arc::new(move |t| decoded.encode(t))),
+                render_extent: None,
+            },
+        );
+        assert_eq!(
+            src.save("first\r\nsecond\r\n", &[], None, None).unwrap(),
+            "Saved 1 file"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"\xef\xbb\xbffirst\r\nsecond\r\n");
+
+        // Saving through Session preserves carriage-return line breaks across Enter and multi-line paste.
+        let doc = src.parse(&initial_text, None);
+        let mut sess = Session::new(
+            doc,
+            SessionOptions::default(),
+            80,
+            24,
+            None,
+            Some(src),
+            None,
+        );
+        sess.handle_key(&Key::typed("e"), None);
+        sess.handle_key(&Key::named("end"), None);
+        sess.handle_key(
+            &Key {
+                name: "paste".to_owned(),
+                text: Some(" one\ntwo".to_owned()),
+                ..Key::default()
+            },
+            None,
+        );
+        sess.handle_key(&Key::named("enter"), None);
+        sess.handle_key(&Key::typed("3"), None);
+        sess.handle_key(&Key::named("f3"), None);
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"\xef\xbb\xbfold one\r\ntwo\r\n3\r\n"
+        );
+
+        let lf_target = dir.join("unix.txt");
+        fs::write(&lf_target, b"old\n").unwrap();
+        let lf_src = file_source(
+            lf_target.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        assert_eq!(
+            lf_src.save("first\nsecond\n", &[], None, None).unwrap(),
+            "Saved 1 file"
+        );
+        assert_eq!(fs::read(&lf_target).unwrap(), b"first\nsecond\n");
+
+        let link = dir.join("alias.txt");
+        symlink(&target, &link).unwrap();
+        let link_src = file_source(
+            link.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        assert!(link_src.save("hijack\n", &[], None, None).is_err());
+
+        let git_file = dir.join(".git").join("config");
+        fs::write(&git_file, b"[core]\n").unwrap();
+        let git_src = file_source(
+            git_file.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        assert!(git_src.save("bad\n", &[], None, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

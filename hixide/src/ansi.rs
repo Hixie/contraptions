@@ -13,7 +13,6 @@ pub struct Style {
     pub strikethrough: bool,
 }
 
-pub const ESC: &str = "\x1b";
 pub const CSI: &str = "\x1b[";
 pub const OSC: &str = "\x1b]";
 pub const BEL: &str = "\x07";
@@ -26,6 +25,9 @@ pub const fn hex(value: &str) -> Rgb {
     } else {
         0
     };
+    if bytes.len() < start + 6 {
+        return [0, 0, 0];
+    }
     [
         hex_byte(bytes[start], bytes[start + 1]),
         hex_byte(bytes[start + 2], bytes[start + 3]),
@@ -199,9 +201,7 @@ pub mod term {
     pub const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
     pub const HIDE_CURSOR: &str = "\x1b[?25l";
     pub const SHOW_CURSOR: &str = "\x1b[?25h";
-    pub const CLEAR_SCREEN: &str = "\x1b[2J";
     pub const CLEAR_LINE: &str = "\x1b[2K";
-    pub const CLEAR_TO_EOL: &str = "\x1b[0K";
     pub const HOME: &str = "\x1b[H";
     pub const RESET_DEFAULT_BG: &str = "\x1b]111\x07";
     pub const LINK_END: &str = "\x1b]8;;\x07";
@@ -231,5 +231,68 @@ pub mod term {
 
     pub fn hyperlink(url: &str, text: &str) -> String {
         format!("{}{text}{LINK_END}", link_start(url))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_parses_valid_rgb_and_falls_back_on_short_or_malformed_inputs() {
+        assert_eq!(hex("#1a2B3c"), [0x1a, 0x2b, 0x3c]);
+        assert_eq!(hex("ff8000"), [0xff, 0x80, 0x00]);
+        assert_eq!(hex("#abcdef_extra"), [0xab, 0xcd, 0xef]);
+
+        for short in ["", "#", "#12345", "12345"] {
+            assert_eq!(hex(short), [0, 0, 0], "short input {short:?}");
+        }
+        assert_eq!(hex("#gg10zz"), [0x00, 0x10, 0x00]);
+        assert_ne!(hex("#gg10zz"), hex("#ff10ff"));
+    }
+
+    #[test]
+    fn sgr_paint_hyperlinks_and_ansi_stripping_preserve_plain_text() {
+        assert_eq!(sgr(Style::default()), "");
+        assert_eq!(paint("plain", Style::default()), "plain");
+        assert_eq!(
+            paint(
+                "",
+                Style {
+                    bold: true,
+                    ..Style::default()
+                }
+            ),
+            ""
+        );
+
+        let full = Style {
+            fg: Some([1, 2, 3]),
+            bg: Some([4, 5, 6]),
+            bold: true,
+            dim: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+        };
+        assert_eq!(sgr(full), "\x1b[1;2;3;4;9;38;2;1;2;3;48;2;4;5;6m");
+        let painted = paint("hello", full);
+        assert_ne!(painted, "hello");
+        assert!(painted.ends_with(RESET));
+        assert_eq!(strip_ansi(&painted), "hello");
+
+        let linked = term::hyperlink("https://example.com/a b", &painted);
+        assert!(linked.contains("https://example.com/a%20b"));
+        assert_eq!(strip_ansi(&linked), "hello");
+        assert_eq!(term::move_to(3, 7), "\x1b[3;7H");
+        assert_eq!(term::set_default_bg([0x0a, 0x1b, 0x2c]), "\x1b]11;#0a1b2c\x07");
+
+        // Incomplete CSI and ESC-aborted OSC sequences remain untouched in plain output.
+        assert_eq!(strip_ansi("keep\x1b[31"), "keep\x1b[31");
+        assert_eq!(strip_ansi("\x1b]8;;url\x1bplain"), "\x1b]8;;url\x1bplain");
+        assert_eq!(split_ansi(""), vec![(false, "")]);
+
+        assert_eq!(cp_len("a🦀b"), 3);
+        assert_ne!(cp_len("a🦀b"), "a🦀b".len());
     }
 }

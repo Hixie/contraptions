@@ -199,7 +199,14 @@ pub fn collect_ident_uses_bounded(
 
 /// Ancestor chain of `node` from outermost ancestor down to direct parent.
 pub fn ancestors_of(flat: &[StructureNode], node: &StructureNode) -> Vec<StructureNode> {
-    let Some(idx) = flat.iter().position(|n| n == node) else {
+    let Some(idx) = flat.iter().position(|n| {
+        std::ptr::eq(n, node)
+            || (n.start_offset == node.start_offset
+                && n.end_offset == node.end_offset
+                && n.depth == node.depth
+                && n.kind == node.kind
+                && n.label == node.label)
+    }) else {
         return Vec::new();
     };
     let mut chain = Vec::new();
@@ -227,27 +234,24 @@ mod tests {
         Span::simple(col, text, cls)
     }
 
-    fn make_node(
-        name: Option<&str>,
-        start_line: usize,
-        end_line: usize,
-        start_col: usize,
-        end_col: usize,
-        start_offset: usize,
-        end_offset: usize,
-        depth: usize,
-    ) -> StructureNode {
+    struct NodeSpan {
+        lines: (usize, usize),
+        cols: (usize, usize),
+        offsets: (usize, usize),
+    }
+
+    fn make_node(name: Option<&str>, span: NodeSpan, depth: usize) -> StructureNode {
         StructureNode {
             kind: StructureKind::Function,
             label: name.unwrap_or("node").to_owned(),
             name: name.map(str::to_owned),
             name_offset: None,
-            start_line,
-            end_line,
-            start_col,
-            end_col,
-            start_offset,
-            end_offset,
+            start_line: span.lines.0,
+            end_line: span.lines.1,
+            start_col: span.cols.0,
+            end_col: span.cols.1,
+            start_offset: span.offsets.0,
+            end_offset: span.offsets.1,
             depth,
             children: Vec::new(),
             meta: None,
@@ -281,7 +285,15 @@ mod tests {
             flat_structure: Vec::new(),
             definitions: HashMap::new(),
         };
-        let within = make_node(Some("y"), 0, 1, 5, 5, 5, 14, 0);
+        let within = make_node(
+            Some("y"),
+            NodeSpan {
+                lines: (0, 1),
+                cols: (5, 5),
+                offsets: (5, 14),
+            },
+            0,
+        );
         let refs = find_references(&doc, "bar", Some(&within));
         let summary: Vec<(usize, usize, bool)> =
             refs.iter().map(|r| (r.line, r.col, r.inside)).collect();
@@ -337,7 +349,15 @@ mod tests {
             flat_structure: Vec::new(),
             definitions,
         };
-        let mut fn_node = make_node(Some("run"), 1, 1, 0, 49, 18, text.len(), 0);
+        let mut fn_node = make_node(
+            Some("run"),
+            NodeSpan {
+                lines: (1, 1),
+                cols: (0, 49),
+                offsets: (18, text.len()),
+            },
+            0,
+        );
         fn_node.name_offset = Some(18 + 9);
 
         let deps = find_dependencies(&doc, &fn_node);
@@ -356,11 +376,42 @@ mod tests {
 
     #[test]
     fn ancestors_of_returns_outermost_to_parent() {
-        let root = make_node(Some("sec"), 0, 20, 0, 0, 0, 200, 0);
-        let mid = make_node(Some("fn"), 1, 15, 0, 0, 10, 150, 1);
-        let leaf = make_node(Some("lam"), 3, 10, 0, 0, 30, 100, 2);
-        let flat = vec![root.clone(), mid.clone(), leaf.clone()];
+        let mut root = make_node(
+            Some("sec"),
+            NodeSpan {
+                lines: (0, 20),
+                cols: (0, 0),
+                offsets: (0, 200),
+            },
+            0,
+        );
+        let mut mid = make_node(
+            Some("fn"),
+            NodeSpan {
+                lines: (1, 15),
+                cols: (0, 0),
+                offsets: (10, 150),
+            },
+            1,
+        );
+        let leaf = make_node(
+            Some("lam"),
+            NodeSpan {
+                lines: (3, 10),
+                cols: (0, 0),
+                offsets: (30, 100),
+            },
+            2,
+        );
+        mid.children.push(leaf.clone());
+        root.children.push(mid.clone());
+
+        let flat = crate::model::flatten_structure(std::slice::from_ref(&root));
         assert!(ancestors_of(&flat, &root).is_empty());
-        assert_eq!(ancestors_of(&flat, &leaf), vec![root, mid]);
+        assert_eq!(ancestors_of(&flat, &mid), vec![flat[0].clone()]);
+        assert_eq!(
+            ancestors_of(&flat, &leaf),
+            vec![flat[0].clone(), flat[1].clone()]
+        );
     }
 }

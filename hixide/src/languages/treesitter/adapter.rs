@@ -491,7 +491,7 @@ fn classify(
     compiled: &CompiledGrammar,
     parse: &Parse,
     text: &str,
-    mut memo: Option<&mut EmbeddedMemo>,
+    memo: Option<&mut EmbeddedMemo>,
     mut previous: Option<&mut EmbeddedMemo>,
 ) -> Vec<Option<TokenClass>> {
     let length = text.len();
@@ -553,7 +553,7 @@ fn classify(
     if let Some(embedded_fn) = grammar.embedded {
         let editing = memo.is_some();
         let mut local_memo = EmbeddedMemo::new();
-        let seen = match memo.as_deref_mut() {
+        let seen = match memo {
             Some(m) => m,
             None => &mut local_memo,
         };
@@ -623,8 +623,7 @@ fn can_descend(grammar: &TreeSitterGrammar, node: SyntaxNode<'_>) -> bool {
             .is_none_or(|parents| parents.contains(&node.kind()))
 }
 
-/// Extract structure nodes iteratively using a single TreeCursor without resetting
-/// the cursor at nested nodes (which would walk from the syntax root on every level).
+/// Walk the syntax tree iteratively with a single cursor to build `StructureNode` entries.
 fn structure_nodes(
     grammar: &TreeSitterGrammar,
     root: SyntaxNode<'_>,

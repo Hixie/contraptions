@@ -430,7 +430,7 @@ impl TaskLog {
                 },
             });
         }
-        let light = if time >= KEY_PLUG_MS && ((time - KEY_PLUG_MS) / KEY_BLINK_MS) % 2 == 0 {
+        let light = if time >= KEY_PLUG_MS && ((time - KEY_PLUG_MS) / KEY_BLINK_MS).is_multiple_of(2) {
             SecurityKeyLight::On
         } else {
             SecurityKeyLight::Off

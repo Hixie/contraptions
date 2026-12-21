@@ -1,6 +1,7 @@
+use crate::languages::registry::shebang_command;
 use crate::languages::{
     Language, metadata_matches_shared_extension, metadata_names_filename,
-    metadata_pattern_matches_filename, shebang_words,
+    metadata_pattern_matches_filename,
 };
 use crate::model::{Document, Line, Span, StructureKind, TokenClass, flatten_structure};
 
@@ -186,6 +187,68 @@ fn sql_postgresql_and_mysql_dialects() {
     assert_eq!(mdoc.structure.len(), 1);
     assert_eq!(mdoc.structure[0].label, "procedure `p`");
     assert_eq!(mdoc.structure[0].kind, StructureKind::Function);
+
+    let utf8_pg = concat!(
+        "-- café — résumé\n",
+        "CREATE TABLE données (clé_α int DEFAULT -1);\n",
+        "SELECT données-clé_α/2, 'café'/1, \"résumé\"-\"clé_α\" /* € / - */ FROM données;\n",
+    );
+    let udoc = assert_doc_invariants(lang.as_ref(), utf8_pg, Some("utf8.sql"));
+    assert_eq!(
+        find_span(&udoc, "données").unwrap().cls,
+        TokenClass::InterfaceName
+    );
+    assert_eq!(find_span(&udoc, "clé_α").unwrap().cls, TokenClass::Binding);
+    assert_eq!(find_span(&udoc, "'café'").unwrap().cls, TokenClass::String);
+    assert_eq!(udoc.structure[0].label, "table données");
+
+    let utf8_mysql = "# MySQL\nSELECT 1--é, \"\\é\"/2 -- résumé\n";
+    let my_utf8_doc = assert_doc_invariants(lang.as_ref(), utf8_mysql, Some("my_utf8.sql"));
+    assert_eq!(
+        find_span(&my_utf8_doc, "--").unwrap().cls,
+        TokenClass::Operator
+    );
+    assert_eq!(
+        find_span(&my_utf8_doc, "é").unwrap().cls,
+        TokenClass::Identifier
+    );
+    assert_eq!(
+        find_span(&my_utf8_doc, "\"\\é\"").unwrap().cls,
+        TokenClass::String
+    );
+    assert_eq!(
+        find_span(&my_utf8_doc, "-- résumé").unwrap().cls,
+        TokenClass::Comment
+    );
+
+    let mysql_line_start_utf8 = "# MySQL\nééééé;\n";
+    let my_start_doc = assert_doc_invariants(lang.as_ref(), mysql_line_start_utf8, Some("m.sql"));
+    assert_eq!(
+        find_span(&my_start_doc, "ééééé").unwrap().cls,
+        TokenClass::Identifier
+    );
+    assert_eq!(
+        find_span(&my_start_doc, ";").unwrap().cls,
+        TokenClass::Punctuation
+    );
+
+    let delim_doc = assert_doc_invariants(
+        lang.as_ref(),
+        "DELIMITER //\nSELECT 1 //\n",
+        Some("delim.sql"),
+    );
+    assert_eq!(
+        find_span(&delim_doc, "DELIMITER").unwrap().cls,
+        TokenClass::Keyword
+    );
+    assert!(
+        delim_doc
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.text == "//")
+            .all(|s| s.cls == TokenClass::Punctuation)
+    );
 }
 
 #[test]
@@ -349,7 +412,7 @@ fn dockerfile_metadata_stages_and_heredocs() {
     assert_eq!(find_span(&doc, "FROM").unwrap().cls, TokenClass::Keyword);
     assert_eq!(find_span(&doc, "builder").unwrap().cls, TokenClass::FunctionName);
     assert_eq!(find_span(&doc, "--mount").unwrap().cls, TokenClass::Parameter);
-    assert_eq!(find_span(&doc, "80").is_none(), true);
+    assert!(find_span(&doc, "80").is_none());
     assert_eq!(find_span(&doc, "\"/app\"").unwrap().cls, TokenClass::String);
 
     assert_eq!(doc.structure.len(), 2);
@@ -365,7 +428,7 @@ fn make_rules_variables_and_shebang() {
     let lang = make_language();
     assert!(metadata_names_filename(lang.metadata(), Some("Makefile")));
     assert!(metadata_names_filename(lang.metadata(), Some("rules.mk")));
-    let sb = shebang_words("#!/usr/bin/env gmake -f\n").unwrap();
+    let sb = shebang_command("#!/usr/bin/env gmake -f\n").unwrap();
     assert!(lang.metadata().interpreters[1].0[0].matches(&sb[0]));
 
     let src = concat!(
@@ -649,6 +712,88 @@ fn gitattributes_patterns_quotes_and_macros() {
     // Invalid lines (`!pattern` and `builtin_*`) are rejected by Git and omitted from structure.
     let labels: Vec<&str> = doc.structure.iter().map(|n| n.label.as_str()).collect();
     assert_eq!(labels, vec!["[attr]rust", "*.rs", "\"docs/*.md\""]);
+
+    let octal_src = concat!(
+        "\"caf\\303\\251/*.txt\" text eol=lf\n",
+        "caf\\303\\251/*.txt text\n",
+        "\"\\377/*.bin\" -text\n",
+        "\"\\041negated.txt\" text\n",
+    );
+    let octal_doc = assert_doc_invariants(lang.as_ref(), octal_src, Some(".gitattributes"));
+    let octal_labels: Vec<&str> = octal_doc
+        .structure
+        .iter()
+        .map(|n| n.label.as_str())
+        .collect();
+    assert_eq!(
+        octal_labels,
+        vec![
+            "\"caf\\303\\251/*.txt\"",
+            "caf\\303\\251/*.txt",
+            "\"\\377/*.bin\"",
+        ]
+    );
+    assert_eq!(
+        octal_doc.lines[0].spans[0].text,
+        "\"caf\\303\\251",
+    );
+    assert_eq!(octal_doc.lines[0].spans[0].cls, TokenClass::String);
+    assert_eq!(octal_doc.lines[0].spans[1].text, "/");
+    assert_eq!(octal_doc.lines[0].spans[1].cls, TokenClass::Punctuation);
+    assert_eq!(octal_doc.lines[0].spans[2].text, "*");
+    assert_eq!(octal_doc.lines[0].spans[2].cls, TokenClass::Regex);
+    assert!(
+        !octal_doc.lines[0]
+            .spans
+            .iter()
+            .any(|s| s.text == "\\" && s.cls == TokenClass::Punctuation)
+    );
+    assert!(
+        octal_doc.lines[1]
+            .spans
+            .iter()
+            .any(|s| s.text == "\\" && s.cls == TokenClass::Punctuation)
+    );
+    assert!(
+        octal_doc.lines[3]
+            .spans
+            .iter()
+            .all(|s| matches!(s.cls, TokenClass::Plain | TokenClass::Whitespace))
+    );
+
+    let nul_src = "\"*\\000*.md\" text\n\"[attr]mac\\000extra\" text\n";
+    let nul_doc = assert_doc_invariants(lang.as_ref(), nul_src, Some(".gitattributes"));
+    let pattern_spans: Vec<(&str, TokenClass)> = nul_doc.lines[0]
+        .spans
+        .iter()
+        .filter(|s| s.cls != TokenClass::Whitespace)
+        .map(|s| (s.text.as_str(), s.cls))
+        .collect();
+    assert_eq!(
+        pattern_spans,
+        vec![
+            ("\"", TokenClass::String),
+            ("*", TokenClass::Regex),
+            ("\\000*.md\"", TokenClass::String),
+            ("text", TokenClass::PropertyName),
+        ]
+    );
+    let macro_spans: Vec<(&str, TokenClass)> = nul_doc.lines[1]
+        .spans
+        .iter()
+        .filter(|s| s.cls != TokenClass::Whitespace)
+        .map(|s| (s.text.as_str(), s.cls))
+        .collect();
+    assert_eq!(
+        macro_spans,
+        vec![
+            ("\"", TokenClass::String),
+            ("[attr]", TokenClass::Keyword),
+            ("mac", TokenClass::FunctionName),
+            ("\\000extra\"", TokenClass::String),
+            ("text", TokenClass::PropertyName),
+        ]
+    );
 }
 
 #[test]

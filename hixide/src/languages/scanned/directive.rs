@@ -5,9 +5,9 @@ use regex::Regex;
 
 use crate::diffremap::remap_structure;
 use crate::languages::classes::{RecoloringHighlighter, lines_from_classes};
+use crate::languages::evidence::first_content_line_offset;
 use crate::languages::scanned::common::{
-    ArenaEntry, build_tree_entries, first_content_line_offset, next_char_boundary,
-    prev_char_boundary,
+    ArenaEntry, build_tree_entries, next_char_boundary, prev_char_boundary,
 };
 use crate::languages::structure::{LocatedEntry, TreeEntry, scanned_document};
 use crate::languages::{
@@ -618,7 +618,9 @@ fn is_directive_conf(text: &str) -> bool {
     });
     let assign_head_re = ASSIGN_HEAD_RE.get_or_init(|| Regex::new(r"\A[^\s=]*[^\S\n]*=").unwrap());
 
-    let line_start = first_content_line_offset(text, b"#;");
+    let Some(line_start) = first_content_line_offset(text, "#;") else {
+        return false;
+    };
     let mut first = line_start;
     while first < text.len() {
         let ch = text[first..].chars().next().unwrap_or('\n');

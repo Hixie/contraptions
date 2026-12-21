@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::languages::classes::{RecoloringHighlighter, lines_from_classes};
-use crate::languages::scanned::common::{GlobSyntax, color_glob, next_char_boundary};
+use crate::languages::glob::{GlobSyntax, color_glob};
+use crate::languages::scanned::common::next_char_boundary;
 use crate::languages::{Highlighter, HunkStructureContext, Language, LanguageMetadata};
 use crate::model::{Document, Line, StructureNode, TokenClass};
 

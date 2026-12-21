@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -6,17 +6,20 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use serde_json::{Value, json};
 
 use crate::decoder::decode_utf8;
+use crate::gitenv::WakePipe;
 use crate::languages::{
     DefTarget, DiffOffsetMap, FileLocation, Semantics, SemanticsOptions, lookup_language_for_file,
     probe_is_binary,
 };
 use crate::lines::{compute_line_starts, line_index_of};
 use crate::model::Line;
+
+const MAX_LSP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Command specification for launching an external LSP server over stdio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +157,6 @@ fn default_virtual_filename(language_id: &str) -> &'static str {
 }
 
 const PROJECT_MARKERS: &[&str] = &[
-    ".git",
     "Cargo.toml",
     "deno.json",
     "deno.jsonc",
@@ -166,19 +168,66 @@ const PROJECT_MARKERS: &[&str] = &[
     "pubspec.yaml",
 ];
 
-/// Walk upward from `cwd` to locate the enclosing workspace root.
+/// Walk upward from `cwd` to locate the enclosing `.git` root, falling back to the nearest
+/// ancestor containing a project marker or `cwd` itself without climbing onto or past
+/// `$HOME` or the system temporary directory.
 pub fn discover_workspace_root(cwd: &str) -> PathBuf {
-    let start = Path::new(cwd);
-    let mut root = start.to_path_buf();
-    let mut dir = start;
-    for _ in 0..64 {
-        for marker in PROJECT_MARKERS {
-            if dir.join(marker).exists() {
-                root = dir.to_path_buf();
+    let temp_boundary = env::temp_dir();
+    let home_boundary = env::var_os("HOME").map(PathBuf::from);
+    discover_workspace_root_with_boundaries(
+        Path::new(cwd),
+        &temp_boundary,
+        home_boundary.as_deref(),
+    )
+}
+
+pub(crate) fn is_workspace_stop_boundary(
+    dir: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: Option<&Path>,
+) -> bool {
+    let norm_dir = normalize_lexical(dir);
+    let canonical_dir = fs::canonicalize(dir).ok();
+    let matches_boundary = |boundary: &Path| -> bool {
+        if dir == boundary || norm_dir == normalize_lexical(boundary) {
+            return true;
+        }
+        if canonical_dir.as_deref() == Some(boundary) {
+            return true;
+        }
+        if let Ok(canonical_boundary) = fs::canonicalize(boundary) {
+            if dir == canonical_boundary || norm_dir == canonical_boundary {
+                return true;
+            }
+            if canonical_dir.as_deref() == Some(canonical_boundary.as_path()) {
+                return true;
             }
         }
-        if dir.join(".git").exists() {
+        false
+    };
+    home_dir.is_some_and(matches_boundary) || temp_dir.is_some_and(matches_boundary)
+}
+
+fn discover_workspace_root_with_boundaries(
+    start: &Path,
+    temp_boundary: &Path,
+    home_boundary: Option<&Path>,
+) -> PathBuf {
+    let mut dir = start;
+    let mut fallback: Option<PathBuf> = None;
+    for _ in 0..64 {
+        if is_workspace_stop_boundary(dir, home_boundary, Some(temp_boundary)) {
             break;
+        }
+        if dir.join(".git").exists() {
+            return dir.to_path_buf();
+        }
+        if fallback.is_none()
+            && PROJECT_MARKERS
+                .iter()
+                .any(|marker| dir.join(marker).exists())
+        {
+            fallback = Some(dir.to_path_buf());
         }
         let Some(parent) = dir.parent() else {
             break;
@@ -188,27 +237,40 @@ pub fn discover_workspace_root(cwd: &str) -> PathBuf {
         }
         dir = parent;
     }
-    root
+    fallback.unwrap_or_else(|| start.to_path_buf())
 }
 
 /// Normalize `.` and `..` path components lexically without accessing the filesystem.
 pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    let mut has_root = false;
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::Prefix(_))
-                ) {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    if !has_root {
+                        out.push("..");
+                    }
+                }
+            },
+            Component::Normal(seg) => out.push(seg),
         }
     }
-    out
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 /// Physical containment check: `child` must exist, must not traverse outside `parent`
@@ -322,13 +384,20 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Decode a `file://` URI back into a filesystem `PathBuf`.
+/// Decode a local `file://` URI back into a filesystem `PathBuf`, rejecting non-local authorities
+/// and embedded NUL bytes.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let path_part = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
-        format!("/{after_localhost}")
-    } else {
+    let without_query = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rest = without_query.strip_prefix("file://")?;
+    let path_part = if rest.starts_with('/') {
         rest.to_owned()
+    } else if let Some((authority, tail)) = rest.split_once('/') {
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        format!("/{tail}")
+    } else {
+        return None;
     };
     let bytes = path_part.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -344,6 +413,9 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
             decoded.push(bytes[i]);
             i += 1;
         }
+    }
+    if decoded.contains(&0) {
+        return None;
     }
     let s = String::from_utf8(decoded).ok()?;
     Some(PathBuf::from(s))
@@ -592,6 +664,12 @@ fn read_rpc_message(reader: &mut BufReader<ChildStdout>) -> std::io::Result<Opti
     let len = content_length.ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "Missing Content-Length")
     })?;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "LSP Content-Length exceeds 32 MiB limit",
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let parsed: Value = serde_json::from_slice(&buf)
@@ -599,92 +677,167 @@ fn read_rpc_message(reader: &mut BufReader<ChildStdout>) -> std::io::Result<Opti
     Ok(Some(parsed))
 }
 
+struct PendingReply {
+    slot: Arc<Mutex<Option<Option<Value>>>>,
+    ready: Arc<AtomicBool>,
+    wake: Arc<WakePipe>,
+}
+
+impl PendingReply {
+    fn deliver(&self, value: Option<Value>) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(value);
+        }
+        self.ready.store(true, Ordering::Release);
+        self.wake.wake();
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if !self.ready.load(Ordering::Acquire) {
+            if let Ok(mut guard) = self.slot.lock()
+                && guard.is_none()
+            {
+                *guard = Some(None);
+            }
+            self.ready.store(true, Ordering::Release);
+            self.wake.wake();
+        }
+    }
+}
+
 enum WorkerCmd {
+    InitCompleted(bool),
     EnsureOpen {
         uri: String,
         language_id: String,
         text: String,
     },
+    DidChange {
+        uri: String,
+        version: i32,
+        text: String,
+    },
     Request {
         method: &'static str,
         params: Value,
-        reply_tx: mpsc::Sender<Option<Value>>,
+        reply: PendingReply,
     },
     ServerReply {
         id: Value,
         result: Value,
     },
-    Shutdown,
+}
+
+type SharedWriteTx = Arc<Mutex<Option<mpsc::Sender<WorkerCmd>>>>;
+
+fn send_shared_cmd(shared_tx: &SharedWriteTx, cmd: WorkerCmd) {
+    let guard = shared_tx.lock().unwrap();
+    if let Some(ref tx) = *guard {
+        let _ = tx.send(cmd);
+    }
 }
 
 struct WorkerHandle {
-    cmd_tx: mpsc::Sender<WorkerCmd>,
+    write_tx: SharedWriteTx,
     child_slot: Arc<Mutex<Option<Child>>>,
-    writer_join: Mutex<Option<JoinHandle<()>>>,
-    reader_join: Arc<Mutex<Option<JoinHandle<()>>>>,
+    writer_join: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl WorkerHandle {
+    fn send(&self, cmd: WorkerCmd) -> bool {
+        let guard = self.write_tx.lock().unwrap();
+        guard.as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+    }
+}
+
+struct SingleDocState {
+    text: String,
+    line_starts: Vec<usize>,
+    version: i32,
 }
 
 enum DocumentBacking {
     Single {
         virtual_path: PathBuf,
         virtual_uri: String,
-        text: String,
-        line_starts: Vec<usize>,
+        state: Mutex<SingleDocState>,
     },
     Diff {
-        diff_text: String,
+        diff_text: Mutex<String>,
         maps: Arc<dyn DiffOffsetMap>,
     },
 }
 
+fn lsp_language_id_for_path(path: &Path, default_lang: &str) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("tsx") => "typescriptreact".to_owned(),
+        Some("jsx") => "javascriptreact".to_owned(),
+        Some("js" | "mjs" | "cjs") => "javascript".to_owned(),
+        Some("ts" | "mts" | "cts") => "typescript".to_owned(),
+        Some("rs") => "rust".to_owned(),
+        Some("dart") => "dart".to_owned(),
+        Some("pas" | "pp" | "dpr" | "lpr") => "pascal".to_owned(),
+        Some("c") => "c".to_owned(),
+        Some("h" | "hpp" | "hh" | "hxx" | "cc" | "cpp" | "cxx") => "cpp".to_owned(),
+        Some("cu" | "cuh") => "cuda-cpp".to_owned(),
+        Some("swift") => "swift".to_owned(),
+        Some("go") => "go".to_owned(),
+        Some("py" | "pyi") => "python".to_owned(),
+        Some("kt" | "kts") => "kotlin".to_owned(),
+        _ => default_lang.to_owned(),
+    }
+}
+
 /// Universal background LSP JSON-RPC 2.0 semantic client over stdio.
 pub struct LspSemantics {
-    candidates: Vec<LspServerCommand>,
+    command: LspServerCommand,
     cwd: PathBuf,
     root: PathBuf,
     backing: DocumentBacking,
     worker: OnceLock<Option<WorkerHandle>>,
     disposed: Arc<AtomicBool>,
-    real_files: Mutex<HashMap<PathBuf, Option<(String, Vec<usize>)>>>,
+    dispose_wake: Option<Arc<WakePipe>>,
 }
 
 impl LspSemantics {
-    /// Construct an LSP semantic client for a single document buffer using the
-    /// standard language server table for `language_id`.
-    pub fn for_language(language_id: &str, text: &str, options: &SemanticsOptions) -> Self {
-        let candidates = server_candidates_for_language(language_id, options.file_name.as_deref());
-        Self::with_candidates(candidates, language_id, text, options)
-    }
-
     /// Construct an LSP semantic client for a single document buffer with an explicit server command.
     pub fn with_command(
         command: LspServerCommand,
         text: &str,
         options: &SemanticsOptions,
     ) -> Self {
-        let lang = command.lsp_language_id.clone();
-        Self::with_candidates(vec![command], &lang, text, options)
-    }
-
-    /// Construct an LSP semantic client for a diff view using `DiffOffsetMap`.
-    pub fn for_diff(
-        language_id: &str,
-        diff_text: &str,
-        maps: Arc<dyn DiffOffsetMap>,
-        options: &SemanticsOptions,
-    ) -> Option<Self> {
+        let cwd = PathBuf::from(&options.cwd);
         let root = discover_workspace_root(&options.cwd);
-        let has_in_root = maps
-            .root_files()
-            .iter()
-            .any(|p| within_workspace(Path::new(p), &root));
-        if !has_in_root {
-            return None;
+        let virtual_path = match options.file_name.as_deref() {
+            Some(f) if Path::new(f).is_absolute() => PathBuf::from(f),
+            Some(f) => cwd.join(f),
+            None => cwd.join(default_virtual_filename(&command.lsp_language_id)),
+        };
+        let virtual_uri = path_to_file_uri(&virtual_path);
+        let line_starts = compute_line_starts(text);
+        Self {
+            command,
+            cwd,
+            root,
+            backing: DocumentBacking::Single {
+                virtual_path,
+                virtual_uri,
+                state: Mutex::new(SingleDocState {
+                    text: text.to_owned(),
+                    line_starts,
+                    version: 1,
+                }),
+            },
+            worker: OnceLock::new(),
+            disposed: Arc::new(AtomicBool::new(false)),
+            dispose_wake: WakePipe::new().ok().map(Arc::new),
         }
-        let candidates = server_candidates_for_language(language_id, options.file_name.as_deref());
-        Some(Self::with_diff_candidates(
-            candidates, diff_text, maps, options, root,
-        ))
     }
 
     /// Construct a diff-mode LSP semantic client with an explicit server command.
@@ -702,83 +855,43 @@ impl LspSemantics {
         if !has_in_root {
             return None;
         }
-        Some(Self::with_diff_candidates(
-            vec![command],
-            diff_text,
-            maps,
-            options,
-            root,
-        ))
-    }
-
-    fn with_candidates(
-        candidates: Vec<LspServerCommand>,
-        language_id: &str,
-        text: &str,
-        options: &SemanticsOptions,
-    ) -> Self {
-        let cwd = PathBuf::from(&options.cwd);
-        let root = discover_workspace_root(&options.cwd);
-        let virtual_path = match options.file_name.as_deref() {
-            Some(f) if Path::new(f).is_absolute() => PathBuf::from(f),
-            Some(f) => cwd.join(f),
-            None => cwd.join(default_virtual_filename(language_id)),
-        };
-        let virtual_uri = path_to_file_uri(&virtual_path);
-        let line_starts = compute_line_starts(text);
-        Self {
-            candidates,
-            cwd,
-            root,
-            backing: DocumentBacking::Single {
-                virtual_path,
-                virtual_uri,
-                text: text.to_owned(),
-                line_starts,
-            },
-            worker: OnceLock::new(),
-            disposed: Arc::new(AtomicBool::new(false)),
-            real_files: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn with_diff_candidates(
-        candidates: Vec<LspServerCommand>,
-        diff_text: &str,
-        maps: Arc<dyn DiffOffsetMap>,
-        options: &SemanticsOptions,
-        root: PathBuf,
-    ) -> Self {
-        Self {
-            candidates,
+        Some(Self {
+            command,
             cwd: PathBuf::from(&options.cwd),
             root,
             backing: DocumentBacking::Diff {
-                diff_text: diff_text.to_owned(),
+                diff_text: Mutex::new(diff_text.to_owned()),
                 maps,
             },
             worker: OnceLock::new(),
             disposed: Arc::new(AtomicBool::new(false)),
-            real_files: Mutex::new(HashMap::new()),
-        }
+            dispose_wake: WakePipe::new().ok().map(Arc::new),
+        })
     }
 
-    fn ensure_worker(&self) -> Option<&WorkerHandle> {
+    fn get_or_spawn_worker(&self) -> Option<&WorkerHandle> {
         if self.disposed.load(Ordering::Acquire) {
             return None;
         }
-        self.worker
-            .get_or_init(|| self.spawn_worker())
-            .as_ref()
+        let worker = self.worker.get_or_init(|| self.spawn_worker()).as_ref();
+        if self.disposed.load(Ordering::Acquire) {
+            self.shutdown_worker();
+            return None;
+        }
+        worker
     }
 
     fn spawn_worker(&self) -> Option<WorkerHandle> {
         if self.disposed.load(Ordering::Acquire) {
             return None;
         }
-        let chosen = self.pick_server_command()?;
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-        let worker_cmd_tx = cmd_tx.clone();
+        let resolved_prog = resolve_executable(&self.command.program)?;
+        let mut chosen = self.command.clone();
+        chosen.program = resolved_prog.to_string_lossy().into_owned();
+
+        let (raw_tx, write_rx) = mpsc::channel::<WorkerCmd>();
+        let write_tx: SharedWriteTx = Arc::new(Mutex::new(Some(raw_tx)));
+        let reader_write_tx = Arc::clone(&write_tx);
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let slot_for_thread = Arc::clone(&child_slot);
         let disposed = Arc::clone(&self.disposed);
@@ -786,310 +899,370 @@ impl LspSemantics {
         let root_for_init = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         let initial_open = match &self.backing {
             DocumentBacking::Single {
-                virtual_uri, text, ..
-            } => Some((
-                virtual_uri.clone(),
-                chosen.lsp_language_id.clone(),
-                text.clone(),
-            )),
+                virtual_uri, state, ..
+            } => {
+                let s = state.lock().unwrap();
+                Some((
+                    virtual_uri.clone(),
+                    chosen.lsp_language_id.clone(),
+                    s.version,
+                    s.text.clone(),
+                ))
+            }
             DocumentBacking::Diff { .. } => None,
         };
 
-        let reader_join_holder: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-        let reader_holder_for_thread = Arc::clone(&reader_join_holder);
-
-        let writer_join = thread::spawn(move || {
-            if disposed.load(Ordering::Acquire) {
-                return;
-            }
-            let spawn_dir = if cwd.is_dir() {
-                cwd.as_path()
-            } else {
-                Path::new(".")
-            };
-            let mut child = match Command::new(&chosen.program)
-                .args(&chosen.args)
-                .current_dir(spawn_dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-
-            let Some(mut stdin) = child.stdin.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            };
-            let Some(stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            };
-
-            {
-                let mut guard = slot_for_thread.lock().unwrap();
+        let writer_handle = thread::Builder::new()
+            .name("hixide-lsp-writer".to_owned())
+            .spawn(move || {
                 if disposed.load(Ordering::Acquire) {
-                    drop(stdin);
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return;
                 }
-                *guard = Some(child);
-            }
-
-            let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Option<Value>>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let pending_for_reader = Arc::clone(&pending);
-
-            let reader_handle = thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                while let Ok(Some(msg)) = read_rpc_message(&mut reader) {
-                    let has_method = msg.get("method").and_then(Value::as_str);
-                    let id_field = msg.get("id");
-                    if let (Some(method), Some(req_id)) = (has_method, id_field) {
-                        let result = if method == "workspace/configuration" {
-                            let count = msg
-                                .get("params")
-                                .and_then(|p| p.get("items"))
-                                .and_then(Value::as_array)
-                                .map_or(1, Vec::len);
-                            Value::Array(vec![Value::Null; count])
-                        } else {
-                            Value::Null
-                        };
-                        let _ = worker_cmd_tx.send(WorkerCmd::ServerReply {
-                            id: req_id.clone(),
-                            result,
-                        });
-                        continue;
-                    }
-                    if has_method.is_none()
-                        && let Some(id_num) = id_field.and_then(Value::as_u64)
-                    {
-                        let tx = pending_for_reader.lock().unwrap().remove(&id_num);
-                        if let Some(tx) = tx {
-                            let res = if msg.get("error").is_some() {
-                                None
-                            } else {
-                                msg.get("result").cloned()
-                            };
-                            let _ = tx.send(res);
-                        }
-                    }
+                let spawn_dir = if cwd.is_dir() {
+                    cwd.as_path()
+                } else {
+                    Path::new(".")
+                };
+                let mut cmd_builder = Command::new(&chosen.program);
+                cmd_builder
+                    .args(&chosen.args)
+                    .current_dir(spawn_dir)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt as _;
+                    cmd_builder.process_group(0);
                 }
-                pending_for_reader.lock().unwrap().clear();
-            });
-            *reader_holder_for_thread.lock().unwrap() = Some(reader_handle);
 
-            let root_uri = path_to_file_uri(&root_for_init);
-            let root_name = root_for_init
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("workspace");
+                let mut child = match cmd_builder.spawn() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
 
-            let mut next_id: u64 = 1;
-            let init_id = next_id;
-            next_id += 1;
-            let (init_tx, init_rx) = mpsc::channel();
-            pending.lock().unwrap().insert(init_id, init_tx);
+                let Some(mut stdin) = child.stdin.take() else {
+                    terminate_raw_child(&mut child);
+                    return;
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    drop(stdin);
+                    terminate_raw_child(&mut child);
+                    return;
+                };
 
-            let init_req = json!({
-                "jsonrpc": "2.0",
-                "id": init_id,
-                "method": "initialize",
-                "params": {
-                    "processId": std::process::id(),
-                    "rootUri": root_uri,
-                    "workspaceFolders": [{
-                        "uri": root_uri,
-                        "name": root_name,
-                    }],
-                    "capabilities": {
-                        "general": {
-                            "positionEncodings": ["utf-16"]
-                        },
-                        "textDocument": {
-                            "hover": {
-                                "contentFormat": ["markdown", "plaintext"]
+                {
+                    let mut guard = slot_for_thread.lock().unwrap();
+                    if disposed.load(Ordering::Acquire) {
+                        drop(stdin);
+                        terminate_raw_child(&mut child);
+                        return;
+                    }
+                    *guard = Some(child);
+                }
+
+                let init_id: u64 = 1;
+                let mut next_id: u64 = 2;
+                let pending: Arc<Mutex<HashMap<u64, PendingReply>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let pending_for_reader = Arc::clone(&pending);
+
+                let _ = thread::Builder::new()
+                    .name("hixide-lsp-reader".to_owned())
+                    .spawn(move || {
+                        let mut reader = BufReader::new(stdout);
+                        while let Ok(Some(msg)) = read_rpc_message(&mut reader) {
+                            let has_method = msg.get("method").and_then(Value::as_str);
+                            let id_field = msg.get("id");
+                            if let (Some(method), Some(req_id)) = (has_method, id_field) {
+                                let result = if method == "workspace/configuration" {
+                                    let count = msg
+                                        .get("params")
+                                        .and_then(|p| p.get("items"))
+                                        .and_then(Value::as_array)
+                                        .map_or(1, Vec::len);
+                                    Value::Array(vec![Value::Null; count])
+                                } else {
+                                    Value::Null
+                                };
+                                send_shared_cmd(
+                                    &reader_write_tx,
+                                    WorkerCmd::ServerReply {
+                                        id: req_id.clone(),
+                                        result,
+                                    },
+                                );
+                                continue;
+                            }
+                            if has_method.is_none()
+                                && let Some(id_num) = id_field.and_then(Value::as_u64)
+                            {
+                                if id_num == init_id {
+                                    let ok = msg.get("error").is_none() && msg.get("result").is_some();
+                                    send_shared_cmd(&reader_write_tx, WorkerCmd::InitCompleted(ok));
+                                    continue;
+                                }
+                                let waiter = pending_for_reader.lock().unwrap().remove(&id_num);
+                                if let Some(waiter) = waiter {
+                                    let res = if msg.get("error").is_some() {
+                                        None
+                                    } else {
+                                        msg.get("result").cloned()
+                                    };
+                                    waiter.deliver(res);
+                                }
+                            }
+                        }
+                        send_shared_cmd(&reader_write_tx, WorkerCmd::InitCompleted(false));
+                        pending_for_reader.lock().unwrap().clear();
+                    });
+
+                let root_uri = path_to_file_uri(&root_for_init);
+                let root_name = root_for_init
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("workspace");
+
+                let init_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": init_id,
+                    "method": "initialize",
+                    "params": {
+                        "processId": std::process::id(),
+                        "rootUri": root_uri,
+                        "workspaceFolders": [{
+                            "uri": root_uri,
+                            "name": root_name,
+                        }],
+                        "capabilities": {
+                            "general": {
+                                "positionEncodings": ["utf-16"]
                             },
-                            "definition": {
-                                "linkSupport": true
+                            "textDocument": {
+                                "hover": {
+                                    "contentFormat": ["markdown", "plaintext"]
+                                },
+                                "definition": {
+                                    "linkSupport": true
+                                }
                             }
                         }
                     }
-                }
-            });
-
-            if write_rpc_message(&mut stdin, &init_req).is_err() {
-                pending.lock().unwrap().clear();
-                terminate_child(&slot_for_thread);
-                return;
-            }
-
-            let mut deferred_cmds: Vec<WorkerCmd> = Vec::new();
-            let init_ok = wait_for_init(&init_rx, &cmd_rx, &mut stdin, &mut deferred_cmds);
-
-            if !init_ok {
-                pending.lock().unwrap().clear();
-                terminate_child(&slot_for_thread);
-                return;
-            }
-
-            let initialized_notif = json!({
-                "jsonrpc": "2.0",
-                "method": "initialized",
-                "params": {}
-            });
-            if write_rpc_message(&mut stdin, &initialized_notif).is_err() {
-                pending.lock().unwrap().clear();
-                terminate_child(&slot_for_thread);
-                return;
-            }
-
-            let mut opened_uris: HashSet<String> = HashSet::new();
-            if let Some((uri, lang_id, text)) = initial_open {
-                let did_open = json!({
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/didOpen",
-                    "params": {
-                        "textDocument": {
-                            "uri": uri,
-                            "languageId": lang_id,
-                            "version": 1,
-                            "text": text,
-                        }
-                    }
                 });
-                if write_rpc_message(&mut stdin, &did_open).is_err() {
+
+                if disposed.load(Ordering::Acquire)
+                    || write_rpc_message(&mut stdin, &init_req).is_err()
+                {
+                    drop(stdin);
                     pending.lock().unwrap().clear();
                     terminate_child(&slot_for_thread);
                     return;
                 }
-                opened_uris.insert(uri);
-            }
 
-            for cmd in deferred_cmds {
-                if !handle_worker_cmd(
-                    cmd,
-                    &mut stdin,
-                    &mut next_id,
-                    &pending,
-                    &mut opened_uris,
-                ) {
+                let mut deferred_cmds: Vec<WorkerCmd> = Vec::new();
+                let init_ok = wait_for_init(&write_rx, &disposed, &mut stdin, &mut deferred_cmds);
+                if !init_ok || disposed.load(Ordering::Acquire) {
+                    drop(stdin);
+                    pending.lock().unwrap().clear();
                     terminate_child(&slot_for_thread);
                     return;
                 }
-            }
 
-            while let Ok(cmd) = cmd_rx.recv() {
-                if !handle_worker_cmd(
-                    cmd,
-                    &mut stdin,
-                    &mut next_id,
-                    &pending,
-                    &mut opened_uris,
-                ) {
-                    break;
+                let initialized_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                    "params": {}
+                });
+                if write_rpc_message(&mut stdin, &initialized_notif).is_err() {
+                    drop(stdin);
+                    pending.lock().unwrap().clear();
+                    terminate_child(&slot_for_thread);
+                    return;
                 }
-            }
 
-            drop(stdin);
-            pending.lock().unwrap().clear();
-            terminate_child(&slot_for_thread);
-        });
+                let mut opened_docs: HashMap<String, (i32, String)> = HashMap::new();
+                if let Some((uri, lang_id, version, text)) = initial_open {
+                    if disposed.load(Ordering::Acquire) {
+                        drop(stdin);
+                        pending.lock().unwrap().clear();
+                        terminate_child(&slot_for_thread);
+                        return;
+                    }
+                    let did_open = json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didOpen",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "languageId": lang_id,
+                                "version": version,
+                                "text": text,
+                            }
+                        }
+                    });
+                    if write_rpc_message(&mut stdin, &did_open).is_err() {
+                        drop(stdin);
+                        pending.lock().unwrap().clear();
+                        terminate_child(&slot_for_thread);
+                        return;
+                    }
+                    opened_docs.insert(uri, (version, text));
+                }
+
+                for cmd in deferred_cmds {
+                    if disposed.load(Ordering::Acquire)
+                        || !handle_worker_cmd(
+                            cmd,
+                            &mut stdin,
+                            &mut next_id,
+                            &pending,
+                            &mut opened_docs,
+                        )
+                    {
+                        drop(stdin);
+                        pending.lock().unwrap().clear();
+                        terminate_child(&slot_for_thread);
+                        return;
+                    }
+                }
+
+                while let Ok(cmd) = write_rx.recv() {
+                    if disposed.load(Ordering::Acquire)
+                        || !handle_worker_cmd(
+                            cmd,
+                            &mut stdin,
+                            &mut next_id,
+                            &pending,
+                            &mut opened_docs,
+                        )
+                    {
+                        break;
+                    }
+                }
+
+                drop(stdin);
+                pending.lock().unwrap().clear();
+                terminate_child(&slot_for_thread);
+            })
+            .ok()?;
 
         Some(WorkerHandle {
-            cmd_tx,
+            write_tx,
             child_slot,
-            writer_join: Mutex::new(Some(writer_join)),
-            reader_join: reader_join_holder,
+            writer_join: Mutex::new(Some(writer_handle)),
         })
     }
 
-    fn pick_server_command(&self) -> Option<LspServerCommand> {
-        for mut candidate in self.candidates.clone() {
-            if let Some(resolved) = resolve_executable(&candidate.program) {
-                candidate.program = resolved.to_string_lossy().into_owned();
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
     fn read_workspace_file(&self, path: &Path) -> Option<(String, Vec<usize>)> {
-        let mut cache = self.real_files.lock().unwrap();
-        if let Some(cached) = cache.get(path) {
-            return cached.clone();
-        }
-        let loaded = if within_workspace(path, &self.root) {
+        if within_workspace(path, &self.root) {
             load_utf8_source_file(path)
         } else {
             None
-        };
-        cache.insert(path.to_path_buf(), loaded.clone());
-        loaded
+        }
     }
 
     fn locate_query(&self, offset: usize) -> Option<(String, LspPosition)> {
         match &self.backing {
             DocumentBacking::Single {
-                virtual_uri,
-                text,
-                line_starts,
-                ..
+                virtual_uri, state, ..
             } => {
-                if offset >= text.len() {
+                let s = state.lock().unwrap();
+                if offset >= s.text.len() {
                     return None;
                 }
-                let pos = utf8_offset_to_lsp_position(text, line_starts, offset);
+                let pos = utf8_offset_to_lsp_position(&s.text, &s.line_starts, offset);
                 Some((virtual_uri.clone(), pos))
             }
             DocumentBacking::Diff { maps, .. } => {
-                let FileLocation { path, offset: file_offset } = maps.to_file(offset)?;
+                let FileLocation {
+                    path,
+                    offset: file_offset,
+                } = maps.to_file(offset)?;
                 let file_path = Path::new(&path);
                 let (content, starts) = self.read_workspace_file(file_path)?;
                 if file_offset >= content.len() {
                     return None;
                 }
                 let uri = path_to_file_uri(file_path);
-                let lang_id = self
-                    .candidates
-                    .first()
-                    .map_or("plaintext", |c| c.lsp_language_id.as_str())
-                    .to_owned();
-                if let Some(worker) = self.ensure_worker() {
-                    let _ = worker.cmd_tx.send(WorkerCmd::EnsureOpen {
+                let lang_id = lsp_language_id_for_path(file_path, &self.command.lsp_language_id);
+                let pos = utf8_offset_to_lsp_position(&content, &starts, file_offset);
+                if let Some(worker) = self.get_or_spawn_worker() {
+                    let _ = worker.send(WorkerCmd::EnsureOpen {
                         uri: uri.clone(),
                         language_id: lang_id,
                         text: content,
                     });
                 }
-                let pos = utf8_offset_to_lsp_position(
-                    &self.read_workspace_file(file_path)?.0,
-                    &starts,
-                    file_offset,
-                );
                 Some((uri, pos))
             }
         }
     }
 
     fn send_request(&self, method: &'static str, params: Value) -> Option<Value> {
-        let worker = self.ensure_worker()?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        worker
-            .cmd_tx
-            .send(WorkerCmd::Request {
-                method,
-                params,
-                reply_tx,
-            })
-            .ok()?;
-        reply_rx.recv().ok().flatten()
+        if self.disposed.load(Ordering::Acquire) || crate::pager::has_pending_termination_signal() {
+            return None;
+        }
+        let worker = self.get_or_spawn_worker()?;
+        let wake = Arc::new(WakePipe::new().ok()?);
+        let slot: Arc<Mutex<Option<Option<Value>>>> = Arc::new(Mutex::new(None));
+        let ready = Arc::new(AtomicBool::new(false));
+        let pending_reply = PendingReply {
+            slot: Arc::clone(&slot),
+            ready: Arc::clone(&ready),
+            wake: Arc::clone(&wake),
+        };
+        if !worker.send(WorkerCmd::Request {
+            method,
+            params,
+            reply: pending_reply,
+        }) {
+            return None;
+        }
+
+        while !ready.load(Ordering::Acquire) {
+            if self.disposed.load(Ordering::Acquire)
+                || crate::pager::has_pending_termination_signal()
+            {
+                return None;
+            }
+            let mut pfds = Vec::with_capacity(3);
+            pfds.push(libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if let Some(ref dw) = self.dispose_wake {
+                pfds.push(libc::pollfd {
+                    fd: dw.read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            if let Some(sig_fd) = crate::pager::termination_signal_pipe_read_fd() {
+                pfds.push(libc::pollfd {
+                    fd: sig_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if ready.load(Ordering::Acquire) {
+                break;
+            }
+            if self.disposed.load(Ordering::Acquire)
+                || crate::pager::has_pending_termination_signal()
+            {
+                return None;
+            }
+        }
+        slot.lock().unwrap().take().flatten()
     }
 
     fn matches_single_virtual_path(&self, target_path: &Path) -> bool {
@@ -1109,54 +1282,62 @@ impl LspSemantics {
     }
 
     fn shutdown_worker(&self) {
-        if self.disposed.swap(true, Ordering::AcqRel) {
-            return;
+        let was_disposed = self.disposed.swap(true, Ordering::AcqRel);
+        if !was_disposed
+            && let Some(ref dw) = self.dispose_wake
+        {
+            dw.wake();
         }
-        if let Some(Some(worker)) = self.worker.get() {
-            let _ = worker.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(worker) = self.worker.get_or_init(|| None) {
+            let dropped_tx = worker.write_tx.lock().unwrap().take();
+            drop(dropped_tx);
             terminate_child(&worker.child_slot);
-            if let Some(jh) = worker.writer_join.lock().unwrap().take() {
-                let _ = jh.join();
+            let mut join_guard = worker.writer_join.lock().unwrap();
+            if let Some(handle) = join_guard.take() {
+                let _ = handle.join();
             }
-            if let Some(jh) = worker.reader_join.lock().unwrap().take() {
-                let _ = jh.join();
-            }
+            terminate_child(&worker.child_slot);
         }
     }
 }
 
 fn wait_for_init(
-    init_rx: &mpsc::Receiver<Option<Value>>,
-    cmd_rx: &mpsc::Receiver<WorkerCmd>,
+    write_rx: &mpsc::Receiver<WorkerCmd>,
+    disposed: &AtomicBool,
     stdin: &mut ChildStdin,
     deferred: &mut Vec<WorkerCmd>,
 ) -> bool {
-    let ok = matches!(init_rx.recv(), Ok(Some(_)));
-    while let Ok(cmd) = cmd_rx.try_recv() {
+    while let Ok(cmd) = write_rx.recv() {
+        if disposed.load(Ordering::Acquire) {
+            return false;
+        }
         match cmd {
+            WorkerCmd::InitCompleted(ok) => return ok,
             WorkerCmd::ServerReply { id, result } => {
                 let reply = json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": result,
                 });
-                let _ = write_rpc_message(stdin, &reply);
+                if write_rpc_message(stdin, &reply).is_err() {
+                    return false;
+                }
             }
             other => deferred.push(other),
         }
     }
-    ok
+    false
 }
 
 fn handle_worker_cmd(
     cmd: WorkerCmd,
     stdin: &mut ChildStdin,
     next_id: &mut u64,
-    pending: &Arc<Mutex<HashMap<u64, mpsc::Sender<Option<Value>>>>>,
-    opened_uris: &mut HashSet<String>,
+    pending: &Arc<Mutex<HashMap<u64, PendingReply>>>,
+    opened_docs: &mut HashMap<String, (i32, String)>,
 ) -> bool {
     match cmd {
-        WorkerCmd::Shutdown => false,
+        WorkerCmd::InitCompleted(_) => true,
         WorkerCmd::ServerReply { id, result } => {
             let reply = json!({
                 "jsonrpc": "2.0",
@@ -1170,7 +1351,26 @@ fn handle_worker_cmd(
             language_id,
             text,
         } => {
-            if opened_uris.insert(uri.clone()) {
+            if let Some((version, prev_text)) = opened_docs.get_mut(&uri) {
+                if *prev_text != text {
+                    *version += 1;
+                    *prev_text = text.clone();
+                    let did_change = json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/didChange",
+                        "params": {
+                            "textDocument": {
+                                "uri": uri,
+                                "version": *version,
+                            },
+                            "contentChanges": [{ "text": text }],
+                        }
+                    });
+                    if write_rpc_message(stdin, &did_change).is_err() {
+                        return false;
+                    }
+                }
+            } else {
                 let did_open = json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/didOpen",
@@ -1186,17 +1386,39 @@ fn handle_worker_cmd(
                 if write_rpc_message(stdin, &did_open).is_err() {
                     return false;
                 }
+                opened_docs.insert(uri, (1, text));
+            }
+            true
+        }
+        WorkerCmd::DidChange { uri, version, text } => {
+            if let Some((v, prev)) = opened_docs.get_mut(&uri) {
+                *v = version;
+                *prev = text.clone();
+                let did_change = json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {
+                            "uri": uri,
+                            "version": version,
+                        },
+                        "contentChanges": [{ "text": text }],
+                    }
+                });
+                if write_rpc_message(stdin, &did_change).is_err() {
+                    return false;
+                }
             }
             true
         }
         WorkerCmd::Request {
             method,
             params,
-            reply_tx,
+            reply,
         } => {
             let id = *next_id;
             *next_id += 1;
-            pending.lock().unwrap().insert(id, reply_tx);
+            pending.lock().unwrap().insert(id, reply);
             let req = json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1212,15 +1434,31 @@ fn handle_worker_cmd(
     }
 }
 
+fn terminate_raw_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn terminate_child(slot: &Arc<Mutex<Option<Child>>>) {
     let child = slot.lock().unwrap().take();
     if let Some(mut c) = child {
-        let _ = c.kill();
-        let _ = c.wait();
+        terminate_raw_child(&mut c);
     }
 }
 
 fn load_utf8_source_file(path: &Path) -> Option<(String, Vec<usize>)> {
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     let selected = lookup_language_for_file(path.to_str());
     if selected.read_only_reason().is_some() {
         return None;
@@ -1232,6 +1470,27 @@ fn load_utf8_source_file(path: &Path) -> Option<(String, Vec<usize>)> {
     let decoded = decode_utf8(&bytes).ok()?;
     let starts = compute_line_starts(&decoded.text);
     Some((decoded.text, starts))
+}
+
+fn map_file_offset_into_diff(
+    maps: &dyn DiffOffsetMap,
+    target_path: &Path,
+    file_offset: usize,
+) -> Option<usize> {
+    let target_str = target_path.to_string_lossy();
+    if let Some(off) = maps.from_file(&target_str, file_offset) {
+        return Some(off);
+    }
+    let real_target = fs::canonicalize(target_path).ok()?;
+    for root_file in maps.root_files() {
+        if let Ok(real_root) = fs::canonicalize(&root_file)
+            && real_root == real_target
+            && let Some(off) = maps.from_file(&root_file, file_offset)
+        {
+            return Some(off);
+        }
+    }
+    None
 }
 
 impl Semantics for LspSemantics {
@@ -1268,13 +1527,12 @@ impl Semantics for LspSemantics {
             };
 
             if self.matches_single_virtual_path(&target_path)
-                && let DocumentBacking::Single {
-                    text, line_starts, ..
-                } = &self.backing
+                && let DocumentBacking::Single { state, .. } = &self.backing
             {
-                let blob_offset = lsp_position_to_utf8_offset(text, line_starts, target_pos);
-                let name = identifier_at(text, blob_offset);
-                let (line, col, preview) = line_and_preview(text, blob_offset);
+                let s = state.lock().unwrap();
+                let blob_offset = lsp_position_to_utf8_offset(&s.text, &s.line_starts, target_pos);
+                let name = identifier_at(&s.text, blob_offset);
+                let (line, col, preview) = line_and_preview(&s.text, blob_offset);
                 out.push(DefTarget {
                     name,
                     blob_offset: Some(blob_offset),
@@ -1297,9 +1555,11 @@ impl Semantics for LspSemantics {
             if let DocumentBacking::Diff {
                 diff_text, maps, ..
             } = &self.backing
-                && let Some(blob_offset) = maps.from_file(&target_path_str, file_offset)
+                && let Some(blob_offset) =
+                    map_file_offset_into_diff(maps.as_ref(), &target_path, file_offset)
             {
-                let (line, col, preview) = line_and_preview(diff_text, blob_offset);
+                let current_diff = diff_text.lock().unwrap();
+                let (line, col, preview) = line_and_preview(&current_diff, blob_offset);
                 out.push(DefTarget {
                     name,
                     blob_offset: Some(blob_offset),
@@ -1337,7 +1597,43 @@ impl Semantics for LspSemantics {
         if self.disposed.load(Ordering::Acquire) {
             return;
         }
-        let _ = self.ensure_worker();
+        let _ = self.get_or_spawn_worker();
+    }
+
+    fn notify_text_changed(&self, new_text: &str) {
+        match &self.backing {
+            DocumentBacking::Single {
+                virtual_uri, state, ..
+            } => {
+                let version = {
+                    let mut s = state.lock().unwrap();
+                    if s.text == new_text {
+                        return;
+                    }
+                    s.text = new_text.to_owned();
+                    s.line_starts = compute_line_starts(new_text);
+                    s.version += 1;
+                    s.version
+                };
+                if let Some(Some(worker)) = self.worker.get() {
+                    let _ = worker.send(WorkerCmd::DidChange {
+                        uri: virtual_uri.clone(),
+                        version,
+                        text: new_text.to_owned(),
+                    });
+                }
+            }
+            DocumentBacking::Diff { diff_text, .. } => {
+                let mut current = diff_text.lock().unwrap();
+                if *current != new_text {
+                    *current = new_text.to_owned();
+                }
+            }
+        }
+    }
+
+    fn is_external_rpc(&self) -> bool {
+        true
     }
 
     fn dispose(&self) {
@@ -1411,6 +1707,18 @@ mod tests {
         let decoded = file_uri_to_path(&uri).unwrap();
         assert_eq!(decoded, original);
         assert_eq!(file_uri_to_path("https://example.com/a.ts"), None);
+        assert_eq!(file_uri_to_path("file://remote.host/tmp/a.ts"), None);
+        assert_eq!(
+            file_uri_to_path("file://localhost/tmp/a.ts?x=1#L2"),
+            Some(PathBuf::from("/tmp/a.ts"))
+        );
+        assert_eq!(file_uri_to_path("file:///tmp/bad%00name.ts"), None);
+        assert_eq!(
+            normalize_lexical(Path::new("../foo/./bar/..")),
+            PathBuf::from("../foo")
+        );
+        assert_eq!(normalize_lexical(Path::new("..")), PathBuf::from(".."));
+        assert_eq!(normalize_lexical(Path::new("")), PathBuf::from("."));
     }
 
     #[test]
@@ -1574,6 +1882,10 @@ while True:
         break
     method = msg.get('method')
     if method == 'initialize':
+        # Verify server-to-client requests during initialize do not deadlock wait_for_init.
+        send_msg({{'jsonrpc': '2.0', 'id': 77, 'method': 'workspace/configuration', 'params': {{'items': [{{}}]}}}})
+        cfg_reply = read_msg()
+        assert cfg_reply and cfg_reply.get('id') == 77
         send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'capabilities': {{'hoverProvider': True, 'definitionProvider': True}}}}}})
     elif method == 'initialized':
         send_msg({{'jsonrpc': '2.0', 'id': 99, 'method': 'client/registerCapability', 'params': {{}}}})
@@ -1691,5 +2003,243 @@ while True:
         assert_eq!(defs[0].line, 0);
 
         sem.dispose();
+    }
+
+    #[test]
+    fn discover_workspace_root_climbs_to_git_falls_back_to_nearest_marker_and_stops_at_boundaries() {
+        let tmp = TempDir::new();
+
+        // Subcrate inside a `.git` repository resolves the enclosing `.git` root.
+        let repo = tmp.path.join("repo");
+        let subcrate_src = repo.join("crates/foo/src");
+        fs::create_dir_all(&subcrate_src).unwrap();
+        fs::write(repo.join(".git"), "").unwrap();
+        fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(repo.join("crates/foo/Cargo.toml"), "[package]\nname = \"foo\"\n").unwrap();
+        assert_eq!(
+            discover_workspace_root(subcrate_src.to_str().unwrap()),
+            repo
+        );
+
+        // Standalone project without `.git` falls back to the nearest directory containing a project marker.
+        let standalone = tmp.path.join("standalone");
+        let standalone_src = standalone.join("src/nested");
+        fs::create_dir_all(&standalone_src).unwrap();
+        fs::write(standalone.join("Cargo.toml"), "[package]\nname = \"solo\"\n").unwrap();
+        assert_eq!(
+            discover_workspace_root(standalone_src.to_str().unwrap()),
+            standalone
+        );
+
+        // Markerless directory inside `std::env::temp_dir()` returns `cwd` without climbing past `temp_dir()`.
+        let markerless = tmp.path.join("scratch/inner");
+        fs::create_dir_all(&markerless).unwrap();
+        assert_eq!(
+            discover_workspace_root(markerless.to_str().unwrap()),
+            markerless
+        );
+
+        // Boundary check stops before `.git` situated on or above `temp_boundary` or `home_boundary`,
+        // including when `start` is the boundary directory itself or a canonicalized path under it.
+        let fake_outer = tmp.path.join("outer_with_git");
+        let fake_temp = fake_outer.join("tmp_root");
+        let fake_home = fake_outer.join("home_root");
+        let inside_temp = fake_temp.join("work/sub");
+        let inside_home = fake_home.join("work/sub");
+        fs::create_dir_all(&inside_temp).unwrap();
+        fs::create_dir_all(&inside_home).unwrap();
+        fs::write(fake_outer.join(".git"), "").unwrap();
+        fs::write(fake_outer.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(fake_temp.join(".git"), "").unwrap();
+        fs::write(fake_temp.join("Cargo.toml"), "[package]\nname = \"tmp\"\n").unwrap();
+        fs::write(fake_home.join(".git"), "").unwrap();
+        fs::write(fake_home.join("Cargo.toml"), "[package]\nname = \"home\"\n").unwrap();
+        assert_eq!(
+            discover_workspace_root_with_boundaries(&inside_temp, &fake_temp, Some(&fake_home)),
+            inside_temp
+        );
+        assert_eq!(
+            discover_workspace_root_with_boundaries(&inside_home, &fake_temp, Some(&fake_home)),
+            inside_home
+        );
+        assert_eq!(
+            discover_workspace_root_with_boundaries(&fake_temp, &fake_temp, Some(&fake_home)),
+            fake_temp
+        );
+        assert_eq!(
+            discover_workspace_root_with_boundaries(&fake_home, &fake_temp, Some(&fake_home)),
+            fake_home
+        );
+
+        let canonical_markerless = fs::canonicalize(&markerless).unwrap();
+        assert_eq!(
+            discover_workspace_root(canonical_markerless.to_str().unwrap()),
+            canonical_markerless
+        );
+        let canonical_temp_root = fs::canonicalize(env::temp_dir()).unwrap();
+        assert!(is_workspace_stop_boundary(
+            &canonical_temp_root,
+            None,
+            Some(env::temp_dir().as_path()),
+        ));
+        assert!(!is_workspace_stop_boundary(
+            &canonical_markerless,
+            None,
+            Some(env::temp_dir().as_path()),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispose_joins_writer_reaps_server_and_does_not_block_on_stdout_grandchild() {
+        let Some(python) = resolve_executable("python3") else {
+            return;
+        };
+        let workspace = TempDir::new();
+        fs::write(workspace.path.join(".git"), "").unwrap();
+        let hold_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hold_port = hold_listener.local_addr().unwrap().port();
+        let pid_file = workspace.path.join("server.pid");
+        let script = workspace.path.join("spawn_race_lsp.py");
+        fs::write(
+            &script,
+            format!(
+                r#"import json, os, subprocess, sys
+
+with open({pid_path:?}, 'w') as f:
+    f.write(str(os.getpid()))
+    f.flush()
+
+# Detached grandchild inherits stdout and holds it open until the test closes the socket.
+subprocess.Popen(
+    [
+        sys.executable,
+        '-c',
+        'import socket; s = socket.create_connection(("127.0.0.1", {hold_port})); s.recv(1)',
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('ascii', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length).decode('utf-8'))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f'Content-Length: {{len(raw)}}\r\n\r\n'.encode('ascii') + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get('method')
+    if method == 'initialize':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'capabilities': {{'hoverProvider': True}}}}}})
+    elif method == 'textDocument/hover':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'contents': '```c\nint live\n```'}}}})
+"#,
+                pid_path = pid_file.to_string_lossy(),
+                hold_port = hold_port,
+            ),
+        )
+        .unwrap();
+
+        let cmd = LspServerCommand {
+            program: python.to_string_lossy().into_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+            lsp_language_id: "c".to_owned(),
+        };
+        let sem = Arc::new(LspSemantics::with_command(
+            cmd,
+            "int live = 1;\n",
+            &SemanticsOptions {
+                cwd: workspace.path.to_string_lossy().into_owned(),
+                file_name: Some("live.c".to_owned()),
+            },
+        ));
+        assert_eq!(sem.type_at(4), Some("int live".to_owned()));
+        let (grandchild_conn, _) = hold_listener.accept().unwrap();
+        let server_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(server_pid, 0) }, 0);
+
+        sem.dispose();
+        assert_eq!(unsafe { libc::kill(server_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        drop(grandchild_conn);
+
+        // Concurrent `prewarm()` and `dispose()` synchronized on child startup leaves no running child process.
+        let race_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let race_port = race_listener.local_addr().unwrap().port();
+        let pid_file_race = workspace.path.join("race.pid");
+        let race_script = workspace.path.join("race_only.py");
+        fs::write(
+            &race_script,
+            format!(
+                r#"import os, socket, sys
+with open({pid_path:?}, 'w') as f:
+    f.write(str(os.getpid()))
+    f.flush()
+sock = socket.create_connection(("127.0.0.1", {race_port}))
+sys.stdin.buffer.read()
+"#,
+                pid_path = pid_file_race.to_string_lossy(),
+                race_port = race_port,
+            ),
+        )
+        .unwrap();
+        let race_sem = Arc::new(LspSemantics::with_command(
+            LspServerCommand {
+                program: python.to_string_lossy().into_owned(),
+                args: vec![race_script.to_string_lossy().into_owned()],
+                lsp_language_id: "c".to_owned(),
+            },
+            "int r = 0;\n",
+            &SemanticsOptions {
+                cwd: workspace.path.to_string_lossy().into_owned(),
+                file_name: Some("race.c".to_owned()),
+            },
+        ));
+        let prewarm_ref = Arc::clone(&race_sem);
+        let t = thread::spawn(move || prewarm_ref.prewarm());
+        let (race_conn, _) = race_listener.accept().unwrap();
+        let race_pid: libc::pid_t = fs::read_to_string(&pid_file_race)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        race_sem.dispose();
+        t.join().unwrap();
+        drop(race_conn);
+        if let Some(Some(worker)) = race_sem.worker.get() {
+            assert!(worker.child_slot.lock().unwrap().is_none());
+            assert!(worker.writer_join.lock().unwrap().is_none());
+        }
+        assert_eq!(unsafe { libc::kill(race_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }

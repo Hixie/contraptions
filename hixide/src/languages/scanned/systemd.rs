@@ -4,7 +4,7 @@ use regex::Regex;
 
 use crate::diffremap::remap_structure;
 use crate::languages::classes::{RecoloringHighlighter, lines_from_classes};
-use crate::languages::scanned::common::first_content_line_offset;
+use crate::languages::evidence::first_content_line_offset;
 use crate::languages::structure::{LocatedEntry, TreeEntry, scanned_document};
 use crate::languages::{
     Highlighter, HunkStructureContext, Language, LanguageMetadata, SharedExtension,
@@ -479,7 +479,9 @@ fn is_systemd_unit_conf(text: &str) -> bool {
         )
         .unwrap()
     });
-    let at = first_content_line_offset(text, b"#;");
+    let Some(at) = first_content_line_offset(text, "#;") else {
+        return false;
+    };
     re.is_match(&text[at..])
 }
 

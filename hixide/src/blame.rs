@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
+use std::collections::HashMap;
+use std::io::{self, ErrorKind, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -41,7 +41,7 @@ impl BlameCancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.state.lock().map_or(false, |s| s.cancelled)
+        self.state.lock().is_ok_and(|s| s.cancelled)
     }
 
     pub fn cancel(&self) {
@@ -80,73 +80,8 @@ impl BlameCancel {
     }
 }
 
-/// Snapshot of the current process environment as UTF-8 key-value pairs.
-pub fn current_env_map() -> HashMap<String, String> {
-    std::env::vars().collect()
-}
-
-/// Strip repository-pinning git environment variables except `GIT_CONFIG*`.
-pub fn repository_independent_env(
-    env: &HashMap<String, String>,
-) -> Result<HashMap<String, String>, String> {
-    let cancel = BlameCancel::never();
-    let listed = run_git(
-        &["rev-parse", "--local-env-vars"],
-        None,
-        env,
-        None,
-        true,
-        &cancel,
-    )?;
-    without_local_variables(env, &listed)
-}
-
-/// Build the git environment for repository queries originating from `start`.
-pub fn repository_env(
-    env: &HashMap<String, String>,
-    start: &str,
-) -> Result<HashMap<String, String>, String> {
-    let cancel = BlameCancel::never();
-    let listed = run_git(
-        &["rev-parse", "--local-env-vars"],
-        None,
-        env,
-        None,
-        true,
-        &cancel,
-    )?;
-    let mut independent = without_local_variables(env, &listed)?;
-    let probe_args = ["rev-parse", "--absolute-git-dir", "--show-toplevel"];
-    let named = run_git(&probe_args, Some(start), env, None, false, &cancel)?;
-    let found = run_git(&probe_args, Some(start), &independent, None, false, &cancel)?;
-    if !named.success || found.stdout == named.stdout {
-        return Ok(independent);
-    }
-    let mut lines = named.stdout.split('\n');
-    let git_dir = lines.next().unwrap_or("").to_owned();
-    let work_tree = lines.next().unwrap_or("").to_owned();
-    independent.insert("GIT_DIR".to_owned(), git_dir);
-    independent.insert("GIT_WORK_TREE".to_owned(), work_tree);
-    Ok(independent)
-}
-
-fn without_local_variables(
-    env: &HashMap<String, String>,
-    listed: &GitRunOutput,
-) -> Result<HashMap<String, String>, String> {
-    if !listed.success {
-        return Err(format!(
-            "git rev-parse --local-env-vars failed: {}",
-            listed.stderr.trim()
-        ));
-    }
-    let local: HashSet<&str> = listed.stdout.split('\n').collect();
-    Ok(env
-        .iter()
-        .filter(|(name, _)| !local.contains(name.as_str()) || name.starts_with("GIT_CONFIG"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect())
-}
+pub use crate::gitenv::{current_env_map, repository_env, repository_independent_env};
+pub use crate::github::github_repository_page;
 
 /// Runner contract for resolving file or commit blame requests.
 pub trait BlameRunner: Send + Sync {
@@ -430,6 +365,20 @@ fn run_git(
         (out_buf, err_buf)
     });
 
+    unsafe {
+        let mut siginfo: libc::siginfo_t = std::mem::zeroed();
+        loop {
+            let rc = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &raw mut siginfo,
+                libc::WEXITED | libc::WNOWAIT,
+            );
+            if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
     cancel.unregister_pid(pid);
     let status = child.wait().map_err(|e| e.to_string())?;
     if cancel.is_cancelled() {
@@ -518,22 +467,6 @@ pub fn parse_commit_line(output: &str) -> Result<BlameLine, String> {
         text: String::new(),
         url: None,
     })
-}
-
-fn github_remote_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\A(?:(?:https?|ssh|git)://(?:[^@/]+@)?github\.com(?::[0-9]+)?/|[^@/:]+@github\.com:)([0-9A-Za-z._-]+)/([0-9A-Za-z._-]+?)(?:\.git)?/?\z",
-        )
-        .expect("github remote regex")
-    })
-}
-
-/// Derive the canonical `https://github.com/owner/repo` URL for a GitHub remote URL.
-pub fn github_repository_page(remote: &str) -> Option<String> {
-    let caps = github_remote_re().captures(remote)?;
-    Some(format!("https://github.com/{}/{}", &caps[1], &caps[2]))
 }
 
 fn porcelain_header_re() -> &'static Regex {

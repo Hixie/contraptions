@@ -323,6 +323,15 @@ pub struct SchemaField {
     pub fields: Vec<SchemaField>,
 }
 
+impl Drop for SchemaField {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.fields);
+        while let Some(mut child) = stack.pop() {
+            stack.append(&mut child.fields);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaMeta {
     pub root_type: String,
@@ -397,7 +406,7 @@ pub struct StructureNode {
 }
 
 impl StructureNode {
-    fn clone_without_children(&self) -> Self {
+    pub(crate) fn clone_without_children(&self) -> Self {
         Self {
             kind: self.kind,
             label: self.label.clone(),
@@ -511,7 +520,7 @@ pub struct Definition {
     pub end_offset: usize,
 }
 
-/// Flatten a structure tree into its pre-order sequence iteratively in O(N) time and memory.
+/// Flatten a structure tree into its pre-order sequence without recursion.
 pub fn flatten_structure(nodes: &[StructureNode]) -> Vec<StructureNode> {
     let mut out = Vec::new();
     let mut stack: Vec<&StructureNode> = nodes.iter().rev().collect();
@@ -620,4 +629,111 @@ pub struct BlameLine {
     pub time: i64,
     pub text: String,
     pub url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_schema_field_chain_drops_on_512k_stack_and_distinct_fields_differ() {
+        let a = SchemaField {
+            name: "id".to_owned(),
+            ty: "string".to_owned(),
+            required: true,
+            fields: Vec::new(),
+        };
+        let same_as_a = SchemaField {
+            name: "id".to_owned(),
+            ty: "string".to_owned(),
+            required: true,
+            fields: Vec::new(),
+        };
+        let b = SchemaField {
+            name: "id".to_owned(),
+            ty: "number".to_owned(),
+            required: true,
+            fields: Vec::new(),
+        };
+        assert_eq!(a, same_as_a);
+        assert_ne!(a, b);
+
+        let handle = std::thread::Builder::new()
+            .name("schema-drop-512k".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let mut chain = SchemaField {
+                    name: "leaf".to_owned(),
+                    ty: "string".to_owned(),
+                    required: true,
+                    fields: Vec::new(),
+                };
+                for level in 0..12_000usize {
+                    chain = SchemaField {
+                        name: format!("level_{level}"),
+                        ty: "object".to_owned(),
+                        required: level % 2 == 0,
+                        fields: vec![chain],
+                    };
+                }
+                assert_eq!(chain.name, "level_11999");
+                drop(chain);
+                12_000usize
+            })
+            .expect("spawn 512 KiB stack thread");
+
+        assert_eq!(handle.join().expect("iterative SchemaField drop"), 12_000);
+    }
+
+    #[test]
+    fn flatten_structure_preserves_preorder_depths_and_strips_children() {
+        fn make(kind: StructureKind, label: &str, line: usize, depth: usize, children: Vec<StructureNode>) -> StructureNode {
+            StructureNode {
+                kind,
+                label: label.to_owned(),
+                name: Some(label.to_owned()),
+                name_offset: Some(line * 10),
+                start_line: line,
+                end_line: line,
+                start_col: 0,
+                end_col: label.len(),
+                start_offset: line * 10,
+                end_offset: line * 10 + label.len(),
+                depth,
+                children,
+                meta: None,
+                ast_kinds: Vec::new(),
+            }
+        }
+
+        let grandchild = make(StructureKind::Return, "ret", 2, 2, Vec::new());
+        let child_a = make(StructureKind::Method, "m1", 1, 1, vec![grandchild]);
+        let child_b = make(StructureKind::Method, "m2", 3, 1, Vec::new());
+        let root_a = make(StructureKind::Class, "First", 0, 0, vec![child_a, child_b]);
+        let root_b = make(StructureKind::Function, "second", 4, 0, Vec::new());
+
+        let tree = vec![root_a, root_b];
+        let flat = flatten_structure(&tree);
+        let empty = flatten_structure(&[]);
+        assert!(empty.is_empty());
+        assert_ne!(flat, empty);
+
+        let summary: Vec<(&str, usize, bool)> = flat
+            .iter()
+            .map(|n| (n.label.as_str(), n.depth, n.children.is_empty()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("First", 0, true),
+                ("m1", 1, true),
+                ("ret", 2, true),
+                ("m2", 1, true),
+                ("second", 0, true),
+            ]
+        );
+        assert_eq!(flat[0], tree[0].clone_without_children());
+        assert_ne!(flat[0], tree[0]);
+        assert_eq!(flat[4], tree[1]);
+    }
 }

@@ -11,6 +11,7 @@ case ${target} in
     fi
     ;;
 esac
+case ${target} in -*) target="./${target}" ;; esac
 
 hops=0
 while [ -L "${target}" ]; do
@@ -19,31 +20,31 @@ while [ -L "${target}" ]; do
     echo "hixide: too many symbolic link levels resolving ${0}" >&2
     exit 1
   fi
-  safe_target=${target}
-  case ${safe_target} in
-    -*) safe_target="./${safe_target}" ;;
-  esac
-  link=$(readlink "${safe_target}")
+  link=$(readlink "${target}")
   case ${link} in
     /*) target=${link} ;;
     *)
-      parent=$(CDPATH= cd -P -- "$(dirname -- "${safe_target}")" && pwd -P)
+      parent=$(CDPATH= cd -P -- "$(dirname -- "${target}")" && pwd -P)
       target="${parent%/}/${link}"
       ;;
   esac
 done
 
-safe_target=${target}
-case ${safe_target} in
-  -*) safe_target="./${safe_target}" ;;
-esac
-dir=$(CDPATH= cd -P -- "$(dirname -- "${safe_target}")" && pwd -P)
+dir=$(CDPATH= cd -P -- "$(dirname -- "${target}")" && pwd -P)
+target_script="${dir}/$(basename -- "${target}")"
 
 bin="${dir}/target/release/hixide"
+stamp="${dir}/target/release/.hixide.stamp"
 
 needs_build() {
-  [ ! -x "${bin}" ] ||
-    [ -n "$(find "${dir}/Cargo.toml" "${dir}/Cargo.lock" "${dir}/src" -newer "${bin}")" ]
+  if [ ! -x "${bin}" ] || [ ! -f "${stamp}" ]; then
+    return 0
+  fi
+  lock_or_manifest="${dir}/Cargo.toml"
+  if [ -f "${dir}/Cargo.lock" ]; then
+    lock_or_manifest="${dir}/Cargo.lock"
+  fi
+  [ -n "$(find "${dir}/Cargo.toml" "${lock_or_manifest}" "${dir}/src" -type f ! -name 'tests.rs' ! -name '*_tests.rs' -newer "${stamp}" -print -quit)" ]
 }
 
 find_cargo() {
@@ -69,7 +70,13 @@ find_cargo() {
 prepare_locked() {
   if needs_build; then
     cargo_bin=$(find_cargo)
-    "${cargo_bin}" build --release --locked --quiet --manifest-path "${dir}/Cargo.toml"
+    cargo_dir=$(dirname -- "${cargo_bin}")
+    CARGO_TARGET_DIR="${dir}/target" \
+    PATH="${cargo_dir}${PATH:+:${PATH}}" \
+      "${cargo_bin}" build --release --locked --quiet \
+      --manifest-path "${dir}/Cargo.toml" \
+      --target-dir "${dir}/target" </dev/null >&2
+    touch "${stamp}"
   fi
 }
 
@@ -82,14 +89,14 @@ if needs_build; then
   mkdir -p "${dir}/target"
   lock_file="${dir}/target/.hixide-build.lock"
   if [ "$(uname -s)" != "Darwin" ] && command -v flock >/dev/null 2>&1; then
-    HIXIDE_PREPARE_ONLY=1 flock "${lock_file}" /bin/sh "${dir}/hixide"
+    HIXIDE_PREPARE_ONLY=1 flock "${lock_file}" /bin/sh -- "${target_script}" </dev/null >&2
   elif command -v perl >/dev/null 2>&1; then
     HIXIDE_PREPARE_ONLY=1 perl -MFcntl=:flock -e '
       open(my $fh, ">>", shift) or die $!;
       flock($fh, LOCK_EX) or die $!;
       my $rc = system(@ARGV);
       exit($rc == -1 ? 1 : ($rc & 127) ? 128 + ($rc & 127) : ($rc >> 8));
-    ' "${lock_file}" /bin/sh "${dir}/hixide"
+    ' "${lock_file}" /bin/sh -- "${target_script}" </dev/null >&2
   else
     prepare_locked
   fi

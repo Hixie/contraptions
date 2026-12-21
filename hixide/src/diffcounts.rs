@@ -6,7 +6,9 @@ use std::sync::{Arc, OnceLock};
 use regex::Regex;
 use ring::digest::{Algorithm, Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 
-use crate::diff::{DiffFile, DiffHunk, DiffLine, DiffLineKind, parse_diff};
+use crate::diff::{
+    DiffFile, DiffHunk, DiffLine, DiffLineKind, parse_diff, side_start, strip_first_char,
+};
 use crate::diffdoc::{DiffFileLanguages, DiffWorkspace, diff_languages};
 use crate::languages::Language;
 use crate::model::{Line, TokenClass};
@@ -135,12 +137,6 @@ struct ChangedLine {
     text: String,
     fallback_text: Option<String>,
     line: Line,
-}
-
-fn strip_first_char(s: &str) -> &str {
-    let mut chars = s.chars();
-    chars.next();
-    chars.as_str()
 }
 
 fn is_js_whitespace(c: char) -> bool {
@@ -692,14 +688,6 @@ fn fallback_comment_lines(
     }
 
     result
-}
-
-fn side_start(start: usize, count: usize) -> usize {
-    if count == 0 {
-        start
-    } else {
-        start.saturating_sub(1)
-    }
 }
 
 fn scan_complete_lines(
@@ -1265,75 +1253,7 @@ fn comment_syntax_for(path: &str, language: &dyn Language) -> CommentSyntax {
 // Test-path detection (shared with file folding)
 //
 
-fn is_test_segment(segment: &str) -> bool {
-    static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
-    static HELPER_RE: OnceLock<Regex> = OnceLock::new();
-    static CAMEL_RE: OnceLock<Regex> = OnceLock::new();
-
-    let s = segment.to_ascii_lowercase();
-    if matches!(
-        s.as_str(),
-        "test"
-            | "tests"
-            | "__tests__"
-            | "testdata"
-            | "fixtures"
-            | "fixture"
-            | "mocks"
-            | "__mocks__"
-            | "__snapshots__"
-            | "baselines"
-            | "integration"
-            | "e2e"
-    ) {
-        return true;
-    }
-    let suffix_re =
-        SUFFIX_RE.get_or_init(|| Regex::new(r"[-_.]tests$").expect("test segment suffix re"));
-    let helper_re = HELPER_RE.get_or_init(|| {
-        Regex::new(r"^test[-_]?(support|utils?|helpers?)$").expect("test helper segment re")
-    });
-    let camel_re = CAMEL_RE.get_or_init(|| {
-        Regex::new(r"([a-z\d]Tests?|[A-Z]Tests)$").expect("camel test segment re")
-    });
-    suffix_re.is_match(&s) || helper_re.is_match(&s) || camel_re.is_match(segment)
-}
-
-/// Whether `path` conventionally names a test, fixture, or test-support file.
-pub fn is_test_path(path: &str) -> bool {
-    static EXT_RE: OnceLock<Regex> = OnceLock::new();
-    static CAMEL_FILE_RE: OnceLock<Regex> = OnceLock::new();
-    static PYTEST_RE: OnceLock<Regex> = OnceLock::new();
-    static HELPER_FILE_RE: OnceLock<Regex> = OnceLock::new();
-
-    let mut segs: Vec<&str> = path.split(['/', '\\']).collect();
-    let name = segs.pop().unwrap_or("");
-    if segs.iter().any(|seg| is_test_segment(seg)) {
-        return true;
-    }
-    let base = name.to_ascii_lowercase();
-    let ext_re = EXT_RE.get_or_init(|| {
-        Regex::new(r"(\.(test|spec|stories)|[-_]test|[-_]fixtures?)(\.d)?\.[^.]+$")
-            .expect("test ext re")
-    });
-    let camel_file_re = CAMEL_FILE_RE.get_or_init(|| {
-        Regex::new(r"([A-Z][a-z\d]+(Tests?|Fixtures?)|[A-Z](Tests|Fixtures))(\.d)?\.[^.]+$")
-            .expect("camel test file re")
-    });
-    let pytest_re =
-        PYTEST_RE.get_or_init(|| Regex::new(r"^test_.*\.py$").expect("pytest file re"));
-    let helper_file_re = HELPER_FILE_RE.get_or_init(|| {
-        Regex::new(r"^test[-_]?(support|utils?|helpers?)\.").expect("helper file re")
-    });
-
-    ext_re.is_match(&base)
-        || camel_file_re.is_match(name)
-        || pytest_re.is_match(&base)
-        || base.ends_with("_spec.rb")
-        || helper_file_re.is_match(&base)
-        || base == "conftest.py"
-        || base.ends_with(".golden")
-}
+pub use crate::fold::is_test_path;
 
 #[cfg(test)]
 mod tests {

@@ -88,10 +88,6 @@ impl EditBuffer {
         self.text() != self.original
     }
 
-    pub fn commit_saved(&mut self) {
-        self.original = self.text();
-    }
-
     pub fn set_baseline(&mut self, text: impl Into<String>) {
         self.original = text.into();
     }
@@ -331,11 +327,20 @@ impl EditBuffer {
         self.insert_raw(s);
     }
 
+    fn insert_segment(&mut self, seg: &str) {
+        if seg.is_empty() {
+            return;
+        }
+        let line = &mut self.lines[self.row];
+        let (idx, byte_idx) = char_col_to_byte(line, self.col);
+        line.insert_str(byte_idx, seg);
+        self.col = idx + seg.chars().count();
+    }
+
     pub fn insert_char(&mut self, ch: char) {
-        let mut cps = self.chars_of(self.row);
-        let idx = self.col.min(cps.len());
-        cps.insert(idx, ch);
-        self.lines[self.row] = cps.into_iter().collect();
+        let line = &mut self.lines[self.row];
+        let (idx, byte_idx) = char_col_to_byte(line, self.col);
+        line.insert(byte_idx, ch);
         self.col = idx + 1;
     }
 
@@ -423,10 +428,6 @@ impl EditBuffer {
             self.lines.remove(self.row + 1);
             self.line_endings.remove(self.row + 1);
         }
-    }
-
-    pub fn kill_line(&mut self) {
-        self.kill_line_at(None);
     }
 
     pub fn kill_line_at(&mut self, end_column: Option<usize>) {
@@ -574,12 +575,11 @@ impl EditBuffer {
     }
 
     fn insert_raw(&mut self, s: &str) {
-        for ch in s.chars() {
-            if ch == '\n' {
+        for (idx, seg) in s.split('\n').enumerate() {
+            if idx > 0 {
                 self.split_line(None, "");
-            } else {
-                self.insert_char(ch);
             }
+            self.insert_segment(seg);
         }
     }
 
@@ -742,6 +742,17 @@ fn is_word_char(ch: char) -> bool {
     }
     let mut buf = [0u8; 4];
     word_char_re().is_match(ch.encode_utf8(&mut buf))
+}
+
+fn char_col_to_byte(line: &str, col: usize) -> (usize, usize) {
+    let mut seen = 0usize;
+    for (byte_idx, _) in line.char_indices() {
+        if seen == col {
+            return (col, byte_idx);
+        }
+        seen += 1;
+    }
+    (seen, line.len())
 }
 
 fn order_points(a: CursorPoint, b: CursorPoint) -> (CursorPoint, CursorPoint) {

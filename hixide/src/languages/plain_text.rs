@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use crate::diffremap::remap_structure;
 use crate::languages::classes::RecoloringHighlighter;
 use crate::languages::{
     Highlighter, HunkStructureContext, Language, LanguageMetadata, SharedExtension,
@@ -14,16 +14,6 @@ fn opens_without_object(text: &str) -> bool {
 
 pub fn plain_text_lines(text: &str) -> Vec<Line> {
     text.split('\n').map(Line::plain).collect()
-}
-
-pub fn plain_text_document(text: &str) -> Document {
-    Document {
-        text: text.to_owned(),
-        lines: plain_text_lines(text),
-        structure: Vec::new(),
-        flat_structure: Vec::new(),
-        definitions: HashMap::new(),
-    }
 }
 
 pub fn create_plain_text_highlighter(initial: &str) -> Box<dyn Highlighter> {
@@ -93,7 +83,7 @@ impl Language for PlainTextLanguage {
     }
 
     fn parse_document(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Document {
-        plain_text_document(text)
+        Document::plain(text)
     }
 
     fn highlight_lines(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Vec<Line> {
@@ -104,8 +94,8 @@ impl Language for PlainTextLanguage {
         create_plain_text_highlighter(text)
     }
 
-    fn hunk_structure(&self, _ctx: HunkStructureContext<'_>) -> Vec<StructureNode> {
-        Vec::new()
+    fn hunk_structure(&self, ctx: HunkStructureContext<'_>) -> Vec<StructureNode> {
+        remap_structure(ctx)
     }
 }
 

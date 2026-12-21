@@ -156,7 +156,7 @@ fn inside_backticks(
 ) -> Option<bool> {
     let comment_start = comment.start_byte();
     let last_before = |offset: usize| -> bool {
-        offset + 1 <= comment_start
+        offset < comment_start
             && unescaped_backticks(&source[offset + 1..comment_start]).is_empty()
     };
     if let Some(sub) = place.substitution {
@@ -182,7 +182,7 @@ fn inside_backticks(
             .collect()
     });
     let before = first_index_at_least(offsets, comment_start);
-    if before % 2 == 0 {
+    if before.is_multiple_of(2) {
         return Some(false);
     }
     let last = offsets[before - 1];

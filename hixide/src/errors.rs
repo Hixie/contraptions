@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Expected user-facing failure printed to standard error without a stack trace.
+/// User-facing command-line or input failure message printed to standard error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewError {
     pub message: String,

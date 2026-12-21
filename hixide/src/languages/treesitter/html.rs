@@ -6,9 +6,8 @@ use crate::languages::classes::classes_from_lines;
 use crate::languages::treesitter::adapter::{
     EmbeddedClasses, EmbeddedColoring, EmbeddedStretch, EmbeddedUpdater, StructureEntry,
     SyntaxNode, TreeSitterGrammar, collapse_whitespace, create_highlighter, descendants_of_type,
-    highlight_lines, named_children, node_text, parse_document, token_classes,
+    highlight_lines, named_children, node_text, parse_document,
 };
-use crate::languages::treesitter::css::{CSS_GRAMMAR, css_language};
 use crate::languages::{
     Highlighter, HunkStructureContext, Language, LanguageMetadata, lookup_language_by_name,
 };
@@ -469,8 +468,11 @@ fn highlighted_from_box(highlighter: Box<dyn Highlighter>) -> EmbeddedColoring {
 }
 
 #[cfg(test)]
+type HostLanguageLookup = Arc<dyn Fn(&str) -> Option<Arc<dyn Language>> + Send + Sync>;
+
+#[cfg(test)]
 thread_local! {
-    static TEST_HOST_LOOKUP: std::cell::RefCell<Option<Arc<dyn Fn(&str) -> Option<Arc<dyn Language>> + Send + Sync>>> =
+    static TEST_HOST_LOOKUP: std::cell::RefCell<Option<HostLanguageLookup>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -480,64 +482,49 @@ fn resolve_host_language(name: &str) -> Option<Arc<dyn Language>> {
     {
         return Some(found);
     }
-    lookup_language_by_name(name).or_else(|| if name == "css" { Some(css_language()) } else { None })
+    lookup_language_by_name(name)
+}
+
+fn highlight_embedded_language(
+    lang: &dyn Language,
+    text: &str,
+    file_name: Option<&str>,
+    editing: bool,
+) -> EmbeddedColoring {
+    if editing {
+        highlighted_from_box(lang.create_highlighter(text, file_name))
+    } else {
+        let lines = lang.highlight_lines(text, file_name, false);
+        EmbeddedColoring {
+            classes: classes_from_lines(&lines).into(),
+            updater: None,
+        }
+    }
 }
 
 fn color_with_colorer(colorer: Colorer, text: &str, editing: bool) -> Option<EmbeddedColoring> {
     match colorer {
         Colorer::JavaScript => {
             let lang = resolve_host_language("typescript")?;
-            if editing {
-                Some(highlighted_from_box(
-                    lang.create_highlighter(text, Some("script.js")),
-                ))
-            } else {
-                let lines = lang.highlight_lines(text, Some("script.js"), false);
-                Some(EmbeddedColoring {
-                    classes: classes_from_lines(&lines).into(),
-                    updater: None,
-                })
-            }
+            Some(highlight_embedded_language(
+                lang.as_ref(),
+                text,
+                Some("script.js"),
+                editing,
+            ))
         }
         Colorer::Json => {
             let lang = resolve_host_language("json")?;
-            if editing {
-                Some(highlighted_from_box(lang.create_highlighter(text, None)))
-            } else {
-                let lines = lang.highlight_lines(text, None, false);
-                Some(EmbeddedColoring {
-                    classes: classes_from_lines(&lines).into(),
-                    updater: None,
-                })
-            }
+            Some(highlight_embedded_language(lang.as_ref(), text, None, editing))
         }
         Colorer::Css => {
-            if let Some(lang) = lookup_language_by_name("css") {
-                if editing {
-                    Some(highlighted_from_box(lang.create_highlighter(text, None)))
-                } else {
-                    let lines = lang.highlight_lines(text, None, false);
-                    Some(EmbeddedColoring {
-                        classes: classes_from_lines(&lines).into(),
-                        updater: None,
-                    })
-                }
-            } else if editing {
-                Some(highlighted_from_box(create_highlighter(&CSS_GRAMMAR, text)))
-            } else {
-                Some(EmbeddedColoring {
-                    classes: token_classes(&CSS_GRAMMAR, text).into(),
-                    updater: None,
-                })
-            }
+            let lang = lookup_language_by_name("css")?;
+            Some(highlight_embedded_language(lang.as_ref(), text, None, editing))
         }
         Colorer::Declarations => {
+            let lang = lookup_language_by_name("css")?;
             let wrapped = format!("x{{{text}}}");
-            let full = if let Some(lang) = lookup_language_by_name("css") {
-                classes_from_lines(&lang.highlight_lines(&wrapped, None, false))
-            } else {
-                token_classes(&CSS_GRAMMAR, &wrapped)
-            };
+            let full = classes_from_lines(&lang.highlight_lines(&wrapped, None, false));
             let slice = full.get(2..2 + text.len())?.to_vec();
             Some(EmbeddedColoring {
                 classes: slice.into(),

@@ -5,21 +5,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::decoder::{DecodedLanguageSource, DecoderId, Utf8BinaryProbe};
-use crate::display::glyph_for;
-use crate::languages::classes::RecoloringHighlighter;
+use crate::commitmsg::lexical_normalize;
+use crate::decoder::{DecodedLanguageSource, Utf8BinaryProbe};
+use crate::editsource::{EditableSource, FileSourceOptions, file_source, short_name};
+use crate::languages::binary::{binary_language, binary_preview_extent};
 use crate::languages::{
-    Highlighter, HunkStructureContext, Language, LanguageInputKind, LanguageMetadata,
-    RenderInputExtent, RenderLineTopology, decode_with_decoder, lookup_language_by_name,
-    lookup_language_for_file, lookup_language_for_source, rendered_lines_for,
+    Language, LanguageInputKind, RenderInputExtent, decode_with_decoder, lookup_language_for_file,
+    lookup_language_for_source,
 };
-use crate::model::{
-    BlameRequest, BlameTarget, Document, FileBlameRequest, Line, StructureNode, TokenClass,
-    ViewMode,
-};
-
-pub const BYTES_PER_LINE: usize = 16;
-pub const MAX_BINARY_VIEW_BYTES: usize = 256 * 1024;
 
 /// One directory entry surfaced in the interactive file picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,106 +21,12 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-/// File opened through `FileGateway`, pairing decoded text with its language-backed operations.
+/// File opened through `FileGateway`, pairing decoded text with its [`EditableSource`].
 pub struct OpenedFile {
     pub path: String,
     pub label: String,
-    pub language: Arc<dyn Language>,
-    pub decoded: DecodedLanguageSource,
-    pub render_extent: RenderInputExtent,
-    pub editable: bool,
-    pub reason: Option<&'static str>,
-    pub default_view_mode: ViewMode,
-    pub render_line_topology: RenderLineTopology,
-    pub allows_empty_input: bool,
     pub text: String,
-}
-
-impl OpenedFile {
-    pub fn parse(&self, text: &str) -> Document {
-        self.language.parse_document(text, Some(&self.path), false)
-    }
-
-    pub fn has_renderer(&self) -> bool {
-        self.language.has_renderer()
-    }
-
-    pub fn render(&self, source: &Document) -> Result<Option<Document>, String> {
-        let Some(lines) = rendered_lines_for(
-            self.language.as_ref(),
-            &source.text,
-            Some(&self.path),
-            Some(self.render_extent),
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut rendered = source.clone();
-        rendered.lines = lines;
-        Ok(Some(rendered))
-    }
-
-    pub fn highlight(&self, text: &str) -> Vec<Line> {
-        self.language.highlight_lines(text, Some(&self.path), false)
-    }
-
-    pub fn create_highlighter(&self, text: &str) -> Box<dyn Highlighter> {
-        self.language.create_highlighter(text, Some(&self.path))
-    }
-
-    pub fn dirty_labels(&self, original: &str, current: &str) -> Vec<String> {
-        if original == current {
-            Vec::new()
-        } else {
-            vec![self.label.clone()]
-        }
-    }
-
-    pub fn blame_targets(&self, text: &str) -> Result<Option<Vec<BlameTarget>>, String> {
-        if self.language.input_kind() != LanguageInputKind::Text {
-            return Ok(None);
-        }
-        let encoded = self.decoded.encode(text)?;
-        let request = BlameRequest::File(FileBlameRequest {
-            cwd: parent_dir(&self.path),
-            path: base_name(&self.path),
-            rev: None,
-            contents: Some(encoded),
-            object: None,
-        });
-        let targets = text
-            .split('\n')
-            .enumerate()
-            .map(|(line, _)| BlameTarget {
-                request: request.clone(),
-                line,
-                text: None,
-            })
-            .collect();
-        Ok(Some(targets))
-    }
-
-    pub fn revert(
-        &self,
-        original: &str,
-        current: &str,
-        cursor_line: usize,
-    ) -> Option<(String, usize)> {
-        if original == current {
-            return None;
-        }
-        let max_line = original.split('\n').count().saturating_sub(1);
-        Some((original.to_owned(), cursor_line.min(max_line)))
-    }
-
-    pub fn save(&self, text: &str) -> Result<String, String> {
-        if let Some(reason) = self.reason {
-            return Ok(reason.to_owned());
-        }
-        let bytes = self.decoded.encode(text)?;
-        fs::write(&self.path, bytes).map_err(|e| e.to_string())?;
-        Ok("Saved 1 file".to_owned())
-    }
+    pub edit_source: Box<dyn EditableSource>,
 }
 
 /// Filesystem port consumed by the interactive `C-x C-f` file picker.
@@ -201,6 +100,7 @@ impl FileGatewayIo for DefaultFileGatewayIo {
                 .read(true)
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&candidate)
             {
@@ -318,7 +218,7 @@ fn open_file_sync(path: &str, io: &dyn FileGatewayIo) -> Result<OpenedFile, Stri
     } else {
         None
     };
-    let fallback_byte_lang = byte_fallback_language();
+    let fallback_byte_lang = binary_language();
     let preview_byte_limit = match &known_byte_language {
         Some(lang) => lang.preview_byte_limit(),
         None => fallback_byte_lang.preview_byte_limit(),
@@ -464,20 +364,22 @@ fn build_opened_file(
     decoded: DecodedLanguageSource,
     render_extent: RenderInputExtent,
 ) -> OpenedFile {
-    let reason = language.read_only_reason();
     let text = decoded.text.clone();
+    let label = short_name(path).to_owned();
+    let encode_source = decoded;
+    let edit_source = file_source(
+        path.to_owned(),
+        Some(language),
+        FileSourceOptions {
+            encode: Some(Arc::new(move |t: &str| encode_source.encode(t))),
+            render_extent: Some(render_extent),
+        },
+    );
     OpenedFile {
         path: path.to_owned(),
-        label: short_name(path),
-        editable: reason.is_none(),
-        reason,
-        default_view_mode: language.default_view_mode(),
-        render_line_topology: language.render_line_topology(),
-        allows_empty_input: language.allows_empty_input(),
-        language,
-        decoded,
-        render_extent,
+        label,
         text,
+        edit_source,
     }
 }
 
@@ -508,247 +410,15 @@ fn write_all_sync(handle: &mut dyn SyncSpoolHandle, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// Compute `RenderInputExtent` for a bounded binary preview.
-pub fn binary_preview_extent(
-    shown_byte_length: usize,
-    total_bytes_read: usize,
-    reached_eof: bool,
-    reported_byte_length: Option<usize>,
-) -> RenderInputExtent {
-    if reached_eof {
-        return RenderInputExtent {
-            byte_length: total_bytes_read,
-            complete: true,
-        };
-    }
-    if let Some(reported) = reported_byte_length
-        && reported >= total_bytes_read
-    {
-        return RenderInputExtent {
-            byte_length: reported,
-            complete: true,
-        };
-    }
-    RenderInputExtent {
-        byte_length: shown_byte_length,
-        complete: false,
-    }
-}
-
-/// Format raw-byte string `raw` into canonical `hexdump -C` display lines.
-pub fn render_binary_lines(raw: &str, extent: Option<RenderInputExtent>) -> Vec<Line> {
-    let raw_bytes: Vec<u8> = raw.chars().map(|ch| ch as u8).collect();
-    let shown_len = raw_bytes.len().min(MAX_BINARY_VIEW_BYTES);
-    let shown = &raw_bytes[..shown_len];
-    let ext = extent.unwrap_or(RenderInputExtent {
-        byte_length: raw_bytes.len(),
-        complete: true,
-    });
-    let byte_length = if ext.complete {
-        ext.byte_length.max(raw_bytes.len())
-    } else {
-        shown.len()
-    };
-
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    while offset < shown.len() {
-        let len = BYTES_PER_LINE.min(shown.len() - offset);
-        out.push(dump_byte_line(&shown[offset..offset + len], offset));
-        offset += BYTES_PER_LINE;
-    }
-    if !ext.complete {
-        out.push(Line::single_span(
-            format!(
-                "{:08x}  … preview stopped; total byte count unavailable …",
-                shown.len()
-            ),
-            TokenClass::Plain,
-        ));
-        return out;
-    }
-    if byte_length > shown.len() {
-        out.push(Line::single_span(
-            format!(
-                "{:08x}  … {} bytes omitted; use --plain for the complete dump …",
-                shown.len(),
-                byte_length - shown.len()
-            ),
-            TokenClass::Plain,
-        ));
-    }
-    out.push(Line::single_span(
-        format!("{byte_length:08x}"),
-        TokenClass::Number,
-    ));
-    out
-}
-
-fn dump_byte_line(slice: &[u8], offset: usize) -> Line {
-    let mut hex = String::with_capacity(49);
-    for idx in 0..BYTES_PER_LINE {
-        if idx == 8 {
-            hex.push(' ');
-        }
-        if let Some(&b) = slice.get(idx) {
-            hex.push_str(&format!("{b:02x}"));
-        } else {
-            hex.push_str("  ");
-        }
-        if idx + 1 < BYTES_PER_LINE {
-            hex.push(' ');
-        }
-    }
-    let mut characters = String::with_capacity(slice.len() * 3);
-    for &b in slice {
-        let ch = if (0x20..=0x7e).contains(&b) {
-            char::from(b)
-        } else if b <= 0x7f {
-            glyph_for(char::from(b))
-        } else {
-            glyph_for('\u{0080}')
-        };
-        characters.push(ch);
-    }
-    Line::single_span(
-        format!("{offset:08x}  {hex}  |{characters}|"),
-        TokenClass::Plain,
-    )
-}
-
-struct BinaryFallbackLanguage;
-
-static BINARY_META: LanguageMetadata = LanguageMetadata {
-    extensions: &[
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".gz", ".tar",
-        ".wasm", ".o", ".a", ".so", ".dylib", ".exe", ".bin",
-    ],
-    filenames: &[],
-    filename_patterns: &[],
-    aliases: &["binary"],
-    interpreters: &[],
-    signatures: &[],
-    shared_extensions: &[],
-};
-
-impl Language for BinaryFallbackLanguage {
-    fn id(&self) -> &str {
-        "binary"
-    }
-
-    fn metadata(&self) -> &LanguageMetadata {
-        &BINARY_META
-    }
-
-    fn input_kind(&self) -> LanguageInputKind {
-        LanguageInputKind::Bytes
-    }
-
-    fn decoder_id(&self) -> DecoderId {
-        DecoderId::RawBytes
-    }
-
-    fn read_only_reason(&self) -> Option<&'static str> {
-        Some("Binary files are read-only")
-    }
-
-    fn preview_byte_limit(&self) -> usize {
-        MAX_BINARY_VIEW_BYTES
-    }
-
-    fn default_view_mode(&self) -> ViewMode {
-        ViewMode::Rendered
-    }
-
-    fn render_line_topology(&self) -> RenderLineTopology {
-        RenderLineTopology::Independent
-    }
-
-    fn allows_empty_input(&self) -> bool {
-        true
-    }
-
-    fn parse_document(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Document {
-        Document::plain(text)
-    }
-
-    fn render_lines(
-        &self,
-        text: &str,
-        _file_name: Option<&str>,
-        extent: Option<RenderInputExtent>,
-    ) -> Option<Vec<Line>> {
-        Some(render_binary_lines(text, extent))
-    }
-
-    fn create_highlighter(&self, text: &str, _file_name: Option<&str>) -> Box<dyn Highlighter> {
-        Box::new(RecoloringHighlighter::new(text, |s| {
-            s.split('\n').map(Line::plain).collect()
-        }))
-    }
-
-    fn hunk_structure(&self, _ctx: HunkStructureContext<'_>) -> Vec<StructureNode> {
-        Vec::new()
-    }
-}
-
-fn byte_fallback_language() -> Arc<dyn Language> {
-    if let Some(registered) = lookup_language_by_name("binary") {
-        return registered;
-    }
-    static FALLBACK: OnceLock<Arc<dyn Language>> = OnceLock::new();
-    FALLBACK
-        .get_or_init(|| Arc::new(BinaryFallbackLanguage))
-        .clone()
-}
-
-pub fn short_name(path: &str) -> String {
-    path.rsplit(['/', '\\'])
-        .find(|s| !s.is_empty())
-        .unwrap_or(path)
-        .to_owned()
-}
-
 fn normalize_joined(dir: &str, segment: &str) -> String {
     let combined = if dir.is_empty() {
-        segment.to_owned()
+        Path::new(segment).to_path_buf()
     } else if segment.is_empty() {
-        dir.to_owned()
+        Path::new(dir).to_path_buf()
     } else {
-        format!("{dir}/{segment}")
+        Path::new(dir).join(segment)
     };
-    normalize_posix_path(&combined)
-}
-
-fn normalize_posix_path(path: &str) -> String {
-    if path.is_empty() {
-        return ".".to_owned();
-    }
-    let is_abs = path.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            if let Some(&last) = stack.last()
-                && last != ".."
-            {
-                stack.pop();
-            } else if !is_abs {
-                stack.push("..");
-            }
-        } else {
-            stack.push(part);
-        }
-    }
-    if is_abs {
-        format!("/{}", stack.join("/"))
-    } else if stack.is_empty() {
-        ".".to_owned()
-    } else {
-        stack.join("/")
-    }
+    lexical_normalize(&combined).to_string_lossy().into_owned()
 }
 
 fn parent_dir(path: &str) -> String {
@@ -771,6 +441,8 @@ fn base_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::binary::MAX_BINARY_VIEW_BYTES;
+    use crate::model::ViewMode;
     use std::ffi::CString;
     use std::os::unix::fs::symlink;
     use std::sync::Mutex;
@@ -851,14 +523,18 @@ mod tests {
         fs::write(&empty_path, b"").unwrap();
         let empty = gw.open(&empty_path).expect("open empty");
         assert_eq!(empty.text, "");
-        assert!(empty.editable);
+        assert!(empty.edit_source.editable());
 
         let bin_path = gw.join(&tmp.path, "payload.data");
         fs::write(&bin_path, [0x41u8, 0x00, 0xff]).unwrap();
         let bin = gw.open(&bin_path).expect("open binary");
-        assert!(!bin.editable);
-        assert_eq!(bin.default_view_mode, ViewMode::Rendered);
-        let rendered = bin.render(&bin.parse(&bin.text)).unwrap().unwrap();
+        assert!(!bin.edit_source.editable());
+        assert_eq!(bin.edit_source.default_view_mode(), ViewMode::Rendered);
+        let rendered = bin
+            .edit_source
+            .render(&bin.edit_source.parse(&bin.text, None))
+            .unwrap()
+            .unwrap();
         assert!(rendered.lines[0].text.ends_with("|A␀␦|"));
         assert_eq!(rendered.lines.last().unwrap().text, "00000003");
 
@@ -869,7 +545,8 @@ mod tests {
         let opened_large_bin = gw.open(&large_bin_path).expect("open large bin");
         assert_eq!(opened_large_bin.text.chars().count(), MAX_BINARY_VIEW_BYTES);
         let rendered_large = opened_large_bin
-            .render(&opened_large_bin.parse(&opened_large_bin.text))
+            .edit_source
+            .render(&opened_large_bin.edit_source.parse(&opened_large_bin.text, None))
             .unwrap()
             .unwrap();
         assert!(
@@ -882,7 +559,7 @@ mod tests {
         let trunc_path = gw.join(&tmp.path, "truncated.data");
         fs::write(&trunc_path, [0x41u8, 0xe2]).unwrap();
         let trunc = gw.open(&trunc_path).expect("open truncated utf8");
-        assert!(!trunc.editable);
+        assert!(!trunc.edit_source.editable());
 
         let large_text_path = gw.join(&tmp.path, "large.txt");
         let expected_len = MAX_BINARY_VIEW_BYTES + 2 * 64 * 1024;
@@ -911,7 +588,7 @@ mod tests {
             spool: recorded_spool.clone(),
         }));
         let spooled = tracked_gw.open(&large_text_path).expect("open spooled text");
-        assert!(spooled.editable);
+        assert!(spooled.edit_source.editable());
         assert_eq!(spooled.text.len(), expected_len);
         let spool_path = recorded_spool.lock().unwrap().clone().expect("used spool");
         assert!(!Path::new(&spool_path).exists());

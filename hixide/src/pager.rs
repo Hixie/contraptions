@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -10,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::ansi::{CSI, Rgb, term};
 use crate::blame::{BlameCancel, BlameLine, BlameRunner, blame_runner};
-use crate::diffdoc::{ParseJob, ParseOutcome, recolor_batch, start_background_parse};
+use crate::diffdoc::{ParseJob, ParseOutcome, recolor_batch};
 use crate::editsource::EditableSource;
 use crate::errors::ViewError;
 use crate::filegateway::{FileGateway, real_file_gateway};
@@ -61,6 +63,7 @@ const SYNC_END: &str = "\x1b[?2026l";
 const RETRY_CREATE: &str = "Create PR";
 const RETRY_MERGE: &str = "Merge PR";
 const RETRY_PUSH: &str = "Retry push";
+const MAX_DECODE_LEFTOVER_BYTES: usize = crate::keys::MAX_PENDING_PASTE_BYTES + 1024;
 
 /// Options configuring an interactive pager session and any deferred background parses.
 #[derive(Default)]
@@ -128,6 +131,7 @@ const ALL_TIMERS: [TimerSlot; 7] = [
 pub enum PagerPollEvent {
     TtyBytes(Vec<u8>),
     TtyEof,
+    TtyError(String),
     Signal(PagerSignal),
     TimerFired(TimerSlot),
     Woken,
@@ -183,15 +187,133 @@ pub trait PagerDeps: Send + Sync {
 // ============================================================================
 
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
+static TERM_SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static TERM_SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
+static TERMINATION_SIGNAL_PENDING: AtomicBool = AtomicBool::new(false);
+static REPORTING_ALL_KEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SIGNAL_INSTALL_MUTEX: Mutex<()> = Mutex::new(());
+static ACTIVE_TTY_RESTORE: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
+static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+thread_local! {
+    static SUPPRESS_TERMINAL_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PanicHookSuppressionGuard {
+    prev: bool,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for PanicHookSuppressionGuard {
+    fn drop(&mut self) {
+        let _ = SUPPRESS_TERMINAL_PANIC_HOOK.try_with(|flag| flag.set(self.prev));
+    }
+}
+
+/// Suppress terminal restoration in the panic hook on the calling thread while running
+/// a `catch_unwind` boundary.
+pub(crate) fn suppress_terminal_panic_hook() -> impl Drop {
+    let prev = SUPPRESS_TERMINAL_PANIC_HOOK
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(false);
+    PanicHookSuppressionGuard {
+        prev,
+        _not_send: PhantomData,
+    }
+}
+
+const PANIC_RESET_WITH_POP_KEYS: &[u8] =
+    b"\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b]111\x07\x1b[?1049l";
+const PANIC_RESET_WITHOUT_POP_KEYS: &[u8] =
+    b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?25h\x1b]111\x07\x1b[?1049l";
+
+fn restore_terminal_on_panic() {
+    if SUPPRESS_TERMINAL_PANIC_HOOK
+        .try_with(Cell::get)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let mut guard = ACTIVE_TTY_RESTORE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((fd, termios)) = guard.take() {
+        unsafe {
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const termios);
+        }
+        let reset = if REPORTING_ALL_KEYS_ACTIVE.swap(false, Ordering::AcqRel) {
+            PANIC_RESET_WITH_POP_KEYS
+        } else {
+            PANIC_RESET_WITHOUT_POP_KEYS
+        };
+        let written = unsafe {
+            libc::write(fd, reset.as_ptr().cast::<libc::c_void>(), reset.len())
+        };
+        if written < 0 && fd != libc::STDOUT_FILENO {
+            unsafe {
+                let _ = libc::write(
+                    libc::STDOUT_FILENO,
+                    reset.as_ptr().cast::<libc::c_void>(),
+                    reset.len(),
+                );
+            }
+        }
+    }
+}
+
+fn install_terminal_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if SUPPRESS_TERMINAL_PANIC_HOOK.with(Cell::get) {
+                return;
+            }
+            restore_terminal_on_panic();
+            prev(info);
+        }));
+    });
+}
+
+/// Read end of the active POSIX signal pipe while the interactive pager is running.
+pub fn signal_pipe_read_fd() -> Option<RawFd> {
+    let fd = SIGNAL_READ_FD.load(Ordering::Acquire);
+    (fd >= 0).then_some(fd)
+}
+
+/// Read end of the dedicated termination-signal pipe (`SIGINT` and `SIGTERM` only) while the
+/// interactive pager is running.
+pub fn termination_signal_pipe_read_fd() -> Option<RawFd> {
+    let fd = TERM_SIGNAL_READ_FD.load(Ordering::Acquire);
+    (fd >= 0).then_some(fd)
+}
+
+/// Report whether `SIGINT` or `SIGTERM` is pending without making system calls or reading the signal pipe.
+pub fn has_pending_termination_signal() -> bool {
+    TERMINATION_SIGNAL_PENDING.load(Ordering::Acquire)
+}
 
 extern "C" fn posix_signal_handler(sig: libc::c_int) {
     let saved_errno = unsafe { *errno_ptr() };
-    let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 && (0..=255).contains(&sig) {
+    let is_term = sig == libc::SIGINT || sig == libc::SIGTERM;
+    if is_term {
+        TERMINATION_SIGNAL_PENDING.store(true, Ordering::Release);
+    }
+    if (0..=255).contains(&sig) {
         let byte = sig as u8;
-        unsafe {
-            let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            unsafe {
+                let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            }
+        }
+        if is_term {
+            let term_fd = TERM_SIGNAL_WRITE_FD.load(Ordering::Relaxed);
+            if term_fd >= 0 {
+                unsafe {
+                    let _ = libc::write(term_fd, (&raw const byte).cast::<libc::c_void>(), 1);
+                }
+            }
         }
     }
     unsafe {
@@ -199,7 +321,12 @@ extern "C" fn posix_signal_handler(sig: libc::c_int) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
 unsafe fn errno_ptr() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
@@ -209,49 +336,15 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
 unsafe fn errno_ptr() -> *mut libc::c_int {
-    static mut FALLBACK_ERRNO: libc::c_int = 0;
-    &raw mut FALLBACK_ERRNO
+    unsafe { libc::__errno() }
 }
 
-fn set_fd_cloexec(fd: RawFd) {
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        }
-    }
-}
+use crate::gitenv::{WakePipe, open_nonblocking_pipe, set_cloexec as set_fd_cloexec, set_nonblock};
 
 fn set_fd_nonblock(fd: RawFd) -> io::Result<()> {
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-fn open_nonblocking_pipe() -> io::Result<(RawFd, RawFd)> {
-    let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    set_fd_cloexec(fds[0]);
-    set_fd_cloexec(fds[1]);
-    if let Err(err) = set_fd_nonblock(fds[0]).and_then(|()| set_fd_nonblock(fds[1])) {
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-        return Err(err);
-    }
-    Ok((fds[0], fds[1]))
+    set_nonblock(fd, true)
 }
 
 fn drain_pipe(fd: RawFd, mut on_byte: impl FnMut(u8)) {
@@ -276,15 +369,30 @@ fn drain_pipe(fd: RawFd, mut on_byte: impl FnMut(u8)) {
 struct SignalHubInner {
     read_fd: RawFd,
     write_fd: RawFd,
+    term_read_fd: RawFd,
+    term_write_fd: RawFd,
     saved: HashMap<PagerSignal, libc::sigaction>,
 }
 
 impl SignalHubInner {
     fn new() -> io::Result<Self> {
         let (read_fd, write_fd) = open_nonblocking_pipe()?;
+        let (term_read_fd, term_write_fd) = match open_nonblocking_pipe() {
+            Ok(pair) => pair,
+            Err(err) => {
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(err);
+            }
+        };
+        TERMINATION_SIGNAL_PENDING.store(false, Ordering::Release);
         Ok(Self {
             read_fd,
             write_fd,
+            term_read_fd,
+            term_write_fd,
             saved: HashMap::new(),
         })
     }
@@ -293,10 +401,13 @@ impl SignalHubInner {
         let _guard = SIGNAL_INSTALL_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.write_fd < 0 {
+        if self.write_fd < 0 || self.term_write_fd < 0 {
             return Err("signal pipe is closed".to_owned());
         }
         SIGNAL_WRITE_FD.store(self.write_fd, Ordering::Release);
+        SIGNAL_READ_FD.store(self.read_fd, Ordering::Release);
+        TERM_SIGNAL_WRITE_FD.store(self.term_write_fd, Ordering::Release);
+        TERM_SIGNAL_READ_FD.store(self.term_read_fd, Ordering::Release);
 
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = posix_signal_handler as *const () as libc::sighandler_t;
@@ -326,8 +437,15 @@ impl SignalHubInner {
                 return Err(io::Error::last_os_error().to_string());
             }
         }
-        if self.saved.is_empty() && SIGNAL_WRITE_FD.load(Ordering::Acquire) == self.write_fd {
-            SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+        if self.saved.is_empty() {
+            if SIGNAL_WRITE_FD.load(Ordering::Acquire) == self.write_fd {
+                SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                SIGNAL_READ_FD.store(-1, Ordering::Release);
+            }
+            if TERM_SIGNAL_WRITE_FD.load(Ordering::Acquire) == self.term_write_fd {
+                TERM_SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                TERM_SIGNAL_READ_FD.store(-1, Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -341,17 +459,32 @@ impl SignalHubInner {
 
     fn close_fds(&mut self) {
         self.restore_all();
-        if self.write_fd >= 0 {
-            unsafe {
-                libc::close(self.write_fd);
+        {
+            let _guard = SIGNAL_INSTALL_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if SIGNAL_WRITE_FD.load(Ordering::Acquire) == self.write_fd {
+                SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                SIGNAL_READ_FD.store(-1, Ordering::Release);
             }
-            self.write_fd = -1;
+            if TERM_SIGNAL_WRITE_FD.load(Ordering::Acquire) == self.term_write_fd {
+                TERM_SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                TERM_SIGNAL_READ_FD.store(-1, Ordering::Release);
+            }
         }
-        if self.read_fd >= 0 {
-            unsafe {
-                libc::close(self.read_fd);
+        TERMINATION_SIGNAL_PENDING.store(false, Ordering::Release);
+        for fd_slot in [
+            &mut self.write_fd,
+            &mut self.read_fd,
+            &mut self.term_write_fd,
+            &mut self.term_read_fd,
+        ] {
+            if *fd_slot >= 0 {
+                unsafe {
+                    libc::close(*fd_slot);
+                }
+                *fd_slot = -1;
             }
-            self.read_fd = -1;
         }
     }
 }
@@ -368,12 +501,48 @@ struct RealTty {
     orig_termios: libc::termios,
     in_raw_mode: bool,
     closed: bool,
-    wake_read_fd: RawFd,
-    wake_write_fd: Arc<Mutex<RawFd>>,
+    wake_pipe: Option<WakePipe>,
     signals: Arc<Mutex<Option<SignalHubInner>>>,
     sig_read_fd: RawFd,
     pending_signals: VecDeque<PagerSignal>,
     timers: HashMap<TimerSlot, Instant>,
+}
+
+fn open_tty_cstr(path: *const libc::c_char) -> RawFd {
+    let fd = unsafe { libc::open(path, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        return fd;
+    }
+    unsafe { libc::open(path, libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC) }
+}
+
+/// Open the concrete terminal device attached to standard output, standard error, or standard
+/// input, falling back to `/dev/tty` when all three standard streams are redirected.
+fn open_controlling_tty_fd() -> Result<RawFd, io::Error> {
+    for candidate_fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
+        if unsafe { libc::isatty(candidate_fd) } != 1 {
+            continue;
+        }
+        let mut name_buf = [0 as libc::c_char; 256];
+        let rc = unsafe { libc::ttyname_r(candidate_fd, name_buf.as_mut_ptr(), name_buf.len()) };
+        if rc != 0 || name_buf[0] == 0 {
+            continue;
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) };
+        if cstr.to_bytes() == b"/dev/tty" {
+            continue;
+        }
+        let opened = open_tty_cstr(name_buf.as_ptr());
+        if opened >= 0 {
+            return Ok(opened);
+        }
+    }
+    let fallback = open_tty_cstr(c"/dev/tty".as_ptr());
+    if fallback >= 0 {
+        Ok(fallback)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 impl RealTty {
@@ -381,23 +550,7 @@ impl RealTty {
         shared_tty_fd: Arc<AtomicI32>,
         signals: Arc<Mutex<Option<SignalHubInner>>>,
     ) -> Result<Self, String> {
-        let mut fd = unsafe {
-            libc::open(
-                c"/dev/tty".as_ptr(),
-                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            fd = unsafe {
-                libc::open(
-                    c"/dev/tty".as_ptr(),
-                    libc::O_RDONLY | libc::O_NOCTTY | libc::O_CLOEXEC,
-                )
-            };
-        }
-        if fd < 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
+        let fd = open_controlling_tty_fd().map_err(|e| e.to_string())?;
         set_fd_cloexec(fd);
 
         if unsafe { libc::isatty(fd) } != 1 {
@@ -423,8 +576,8 @@ impl RealTty {
             return Err(err.to_string());
         }
 
-        let (wake_read_fd, wake_write_raw) = match open_nonblocking_pipe() {
-            Ok(pair) => pair,
+        let wake_pipe = match WakePipe::new() {
+            Ok(pipe) => pipe,
             Err(err) => {
                 unsafe {
                     libc::close(fd);
@@ -439,9 +592,8 @@ impl RealTty {
                 match SignalHubInner::new() {
                     Ok(hub) => *guard = Some(hub),
                     Err(err) => {
+                        drop(wake_pipe);
                         unsafe {
-                            libc::close(wake_read_fd);
-                            libc::close(wake_write_raw);
                             libc::close(fd);
                         }
                         return Err(err.to_string());
@@ -459,13 +611,16 @@ impl RealTty {
             orig_termios,
             in_raw_mode: false,
             closed: false,
-            wake_read_fd,
-            wake_write_fd: Arc::new(Mutex::new(wake_write_raw)),
+            wake_pipe: Some(wake_pipe),
             signals,
             sig_read_fd,
             pending_signals: VecDeque::new(),
             timers: HashMap::new(),
         })
+    }
+
+    fn wake_read_fd(&self) -> RawFd {
+        self.wake_pipe.as_ref().map_or(-1, WakePipe::read_fd)
     }
 
     fn earliest_expired_timer(&self, now: Instant) -> Option<TimerSlot> {
@@ -477,10 +632,40 @@ impl RealTty {
     }
 
     fn restore_raw_mode_quietly(&mut self) {
+        *ACTIVE_TTY_RESTORE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if self.in_raw_mode && self.tty_fd >= 0 {
             self.in_raw_mode = false;
             unsafe {
                 let _ = libc::tcsetattr(self.tty_fd, libc::TCSANOW, &raw const self.orig_termios);
+            }
+        }
+    }
+
+    fn sync_termination_signal_state(&self) {
+        let has_queued_term = self
+            .pending_signals
+            .iter()
+            .any(|s| matches!(s, PagerSignal::SigInt | PagerSignal::SigTerm));
+        if !has_queued_term {
+            TERMINATION_SIGNAL_PENDING.store(false, Ordering::Release);
+            let term_fd = TERM_SIGNAL_READ_FD.load(Ordering::Acquire);
+            if term_fd >= 0 {
+                drain_pipe(term_fd, |_| {});
+                if TERMINATION_SIGNAL_PENDING.load(Ordering::Acquire) {
+                    let term_wfd = TERM_SIGNAL_WRITE_FD.load(Ordering::Acquire);
+                    if term_wfd >= 0 {
+                        let byte = libc::SIGINT as u8;
+                        unsafe {
+                            let _ = libc::write(
+                                term_wfd,
+                                (&raw const byte).cast::<libc::c_void>(),
+                                1,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -490,6 +675,7 @@ impl RealTty {
             return;
         }
         self.closed = true;
+        REPORTING_ALL_KEYS_ACTIVE.store(false, Ordering::Release);
         self.restore_raw_mode_quietly();
 
         if let Ok(mut guard) = self.signals.lock()
@@ -498,21 +684,8 @@ impl RealTty {
             hub.close_fds();
         }
         self.sig_read_fd = -1;
+        self.wake_pipe = None;
 
-        if let Ok(mut wguard) = self.wake_write_fd.lock()
-            && *wguard >= 0
-        {
-            unsafe {
-                libc::close(*wguard);
-            }
-            *wguard = -1;
-        }
-        if self.wake_read_fd >= 0 {
-            unsafe {
-                libc::close(self.wake_read_fd);
-            }
-            self.wake_read_fd = -1;
-        }
         if self.tty_fd >= 0 {
             let fd = self.tty_fd;
             self.tty_fd = -1;
@@ -522,10 +695,8 @@ impl RealTty {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            if fd > 2 {
-                unsafe {
-                    libc::close(fd);
-                }
+            unsafe {
+                libc::close(fd);
             }
         }
     }
@@ -547,8 +718,15 @@ impl PagerTty for RealTty {
                 return Err(io::Error::last_os_error().to_string());
             }
             self.in_raw_mode = true;
+            install_terminal_panic_hook();
+            *ACTIVE_TTY_RESTORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((self.tty_fd, self.orig_termios));
         } else if self.in_raw_mode {
             self.in_raw_mode = false;
+            *ACTIVE_TTY_RESTORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             if unsafe { libc::tcsetattr(self.tty_fd, libc::TCSANOW, &raw const self.orig_termios) }
                 != 0
             {
@@ -564,17 +742,10 @@ impl PagerTty for RealTty {
     }
 
     fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let write_fd = Arc::clone(&self.wake_write_fd);
-        Arc::new(move || {
-            if let Ok(guard) = write_fd.lock()
-                && *guard >= 0
-            {
-                let byte: u8 = 1;
-                unsafe {
-                    let _ = libc::write(*guard, (&raw const byte).cast::<libc::c_void>(), 1);
-                }
-            }
-        })
+        match self.wake_pipe.as_ref() {
+            Some(pipe) => Arc::new(pipe.waker()),
+            None => Arc::new(|| {}),
+        }
     }
 
     fn set_timer(&mut self, slot: TimerSlot, delay_ms: u64) {
@@ -621,6 +792,7 @@ impl PagerTty for RealTty {
     fn next_event(&mut self) -> PagerPollEvent {
         loop {
             if let Some(sig) = self.pending_signals.pop_front() {
+                self.sync_termination_signal_state();
                 return PagerPollEvent::Signal(sig);
             }
             if self.closed || self.tty_fd < 0 {
@@ -628,66 +800,136 @@ impl PagerTty for RealTty {
             }
 
             let now = Instant::now();
-            if let Some(slot) = self.earliest_expired_timer(now) {
-                self.timers.remove(&slot);
-                return PagerPollEvent::TimerFired(slot);
-            }
-
             let timeout_ms = self.next_poll_timeout_ms(now);
-            let mut pfds = [
-                libc::pollfd {
-                    fd: self.sig_read_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.wake_read_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.tty_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
+            let wake_read_fd = self.wake_read_fd();
+            let fds_fit_select = [self.sig_read_fd, wake_read_fd, self.tty_fd]
+                .into_iter()
+                .all(|fd| fd < 0 || (fd as usize) < libc::FD_SETSIZE);
 
-            let rc = unsafe {
-                libc::poll(
-                    pfds.as_mut_ptr(),
-                    pfds.len() as libc::nfds_t,
-                    timeout_ms,
+            let (rc, sig_ready, wake_ready, tty_ready, tty_hup) = if fds_fit_select {
+                let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::FD_ZERO(&raw mut rfds);
+                }
+                let mut max_fd: RawFd = -1;
+                for fd in [self.sig_read_fd, wake_read_fd, self.tty_fd] {
+                    if fd >= 0 {
+                        unsafe {
+                            libc::FD_SET(fd, &raw mut rfds);
+                        }
+                        if fd > max_fd {
+                            max_fd = fd;
+                        }
+                    }
+                }
+                let mut tv = libc::timeval {
+                    tv_sec: if timeout_ms >= 0 {
+                        (timeout_ms / 1000) as _
+                    } else {
+                        0
+                    },
+                    tv_usec: if timeout_ms >= 0 {
+                        ((timeout_ms % 1000) * 1000) as _
+                    } else {
+                        0
+                    },
+                };
+                let tv_ptr = if timeout_ms < 0 {
+                    std::ptr::null_mut()
+                } else {
+                    &raw mut tv
+                };
+                let rc = unsafe {
+                    libc::select(
+                        max_fd + 1,
+                        &raw mut rfds,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        tv_ptr,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return PagerPollEvent::TtyError(format!(
+                        "terminal event wait failed: {err}"
+                    ));
+                }
+                let sig_r = rc > 0
+                    && self.sig_read_fd >= 0
+                    && unsafe { libc::FD_ISSET(self.sig_read_fd, &raw const rfds) };
+                let wake_r = rc > 0
+                    && wake_read_fd >= 0
+                    && unsafe { libc::FD_ISSET(wake_read_fd, &raw const rfds) };
+                let tty_r = rc > 0
+                    && self.tty_fd >= 0
+                    && unsafe { libc::FD_ISSET(self.tty_fd, &raw const rfds) };
+                (rc, sig_r, wake_r, tty_r, false)
+            } else {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: self.sig_read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.tty_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+
+                let rc = unsafe {
+                    libc::poll(
+                        pfds.as_mut_ptr(),
+                        pfds.len() as libc::nfds_t,
+                        timeout_ms,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return PagerPollEvent::TtyError(format!(
+                        "terminal event poll failed: {err}"
+                    ));
+                }
+                if rc > 0 && (pfds[2].revents & libc::POLLNVAL) != 0 {
+                    return PagerPollEvent::TtyError(
+                        "terminal descriptor does not support poll (POLLNVAL)".to_owned(),
+                    );
+                }
+                (
+                    rc,
+                    rc > 0 && (pfds[0].revents & libc::POLLIN) != 0,
+                    rc > 0 && (pfds[1].revents & libc::POLLIN) != 0,
+                    rc > 0 && (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
+                    rc > 0 && (pfds[2].revents & libc::POLLHUP) != 0,
                 )
             };
-            if rc < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return PagerPollEvent::TtyEof;
-            }
-            if rc == 0 {
-                continue;
-            }
 
-            if (pfds[0].revents & libc::POLLIN) != 0 {
+            if sig_ready {
                 drain_pipe(self.sig_read_fd, |b| {
                     if let Some(sig) = PagerSignal::from_signum(b) {
                         self.pending_signals.push_back(sig);
                     }
                 });
-                if let Some(sig) = self.pending_signals.pop_front() {
+                let popped = self.pending_signals.pop_front();
+                self.sync_termination_signal_state();
+                if let Some(sig) = popped {
                     return PagerPollEvent::Signal(sig);
                 }
             }
 
-            if (pfds[1].revents & libc::POLLIN) != 0 {
-                drain_pipe(self.wake_read_fd, |_| {});
-                return PagerPollEvent::Woken;
-            }
-
-            if (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
-                != 0
-            {
+            if tty_ready {
                 let mut buf = [0u8; 4096];
                 loop {
                     let n = unsafe {
@@ -708,14 +950,29 @@ impl PagerTty for RealTty {
                         continue;
                     }
                     if err.kind() == io::ErrorKind::WouldBlock {
-                        if (pfds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-                        {
+                        if tty_hup {
                             return PagerPollEvent::TtyEof;
                         }
                         break;
                     }
-                    return PagerPollEvent::TtyEof;
+                    if matches!(err.raw_os_error(), Some(code) if code == libc::EIO || code == libc::ENXIO)
+                    {
+                        return PagerPollEvent::TtyEof;
+                    }
+                    return PagerPollEvent::TtyError(format!("terminal read failed: {err}"));
                 }
+            }
+
+            if wake_ready {
+                drain_pipe(wake_read_fd, |_| {});
+                return PagerPollEvent::Woken;
+            }
+
+            if (rc == 0 || timeout_ms == 0)
+                && let Some(slot) = self.earliest_expired_timer(Instant::now())
+            {
+                self.timers.remove(&slot);
+                return PagerPollEvent::TimerFired(slot);
             }
         }
     }
@@ -761,7 +1018,7 @@ fn query_winsize_fd(fd: RawFd) -> Option<(usize, usize)> {
         return None;
     }
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut ws) };
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ as _, &raw mut ws) };
     if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
         Some((usize::from(ws.ws_col), usize::from(ws.ws_row)))
     } else {
@@ -876,7 +1133,7 @@ impl PagerDeps for RealPagerDeps {
         &self,
         _listener: Box<dyn Fn(Option<String>) + Send + Sync>,
     ) -> Box<dyn FnOnce() + Send> {
-        // All Tree-sitter and Oxc grammars in the Rust build are statically linked.
+        // Every compiled grammar is linked directly into the binary.
         Box::new(|| {})
     }
 
@@ -948,7 +1205,11 @@ impl PagerDeps for RealPagerDeps {
         thread::Builder::new()
             .name("hixide-bg-parse".to_owned())
             .spawn(move || {
-                let parser = start_background_parse(jobs, None);
+                let parser = crate::diffdoc::start_background_parse_with_cancel(
+                    jobs,
+                    None,
+                    Arc::clone(&cancel_for_thread),
+                );
                 while let Some(first) = parser.recv() {
                     if cancel_for_thread.load(Ordering::Relaxed) {
                         parser.cancel();
@@ -1288,6 +1549,8 @@ impl ActiveWatchSlot {
     }
 }
 
+type DeliveryMatcher = Box<dyn FnMut(&GitHubDelivery) -> Option<String> + Send>;
+
 fn start_watching_on_worker(
     deps: &Arc<dyn PagerDeps>,
     chan: &WorkerChannel,
@@ -1295,7 +1558,7 @@ fn start_watching_on_worker(
     settings: &ViewSettings,
     task_cancel: &CancelToken,
     waiting: TaskText,
-    matcher_opt: Option<Box<dyn FnMut(&GitHubDelivery) -> Option<String> + Send>>,
+    matcher_opt: Option<DeliveryMatcher>,
 ) {
     if !settings.quit_on_pull_request {
         return;
@@ -1354,9 +1617,15 @@ fn start_watching_on_worker(
         mark_ready(&ready_for_abort);
     }))));
 
+    let ready_for_watch_cancel = Arc::clone(&ready);
+    let _watch_cancel_guard = watch_token.on_cancel(move || {
+        mark_ready(&ready_for_watch_cancel);
+    });
+
     chan.send(WorkerMsg::WatchConnecting { watch_id });
 
     let ready_for_thread = Arc::clone(&ready);
+    let ready_for_err = Arc::clone(&ready);
     let abort_guard_for_conn = Arc::clone(&abort_guard);
     let abort_guard_for_err = Arc::clone(&abort_guard);
     let chan_for_conn = chan.clone();
@@ -1394,6 +1663,7 @@ fn start_watching_on_worker(
                             redraw: true,
                         });
                     }
+                    mark_ready(&ready_for_err);
                 }
             }
         });
@@ -1778,9 +2048,16 @@ impl FramePainter {
         }
         out.push_str(SYNC_END);
 
+        let prev_reporting = self.reporting_all_keys;
         self.reporting_all_keys |= all_keys;
+        if all_keys && !prev_reporting {
+            REPORTING_ALL_KEYS_ACTIVE.store(true, Ordering::Release);
+        }
         deps.write(&out).map_err(ViewError::new)?;
         self.reporting_all_keys = all_keys;
+        if !all_keys && prev_reporting {
+            REPORTING_ALL_KEYS_ACTIVE.store(false, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -1837,12 +2114,6 @@ impl PagerDriver {
             return;
         }
         self.torn_down = true;
-        if let Some(handle) = self.prewarm_handle.take() {
-            let _ = handle.join();
-        }
-        if let Some(sem) = self.shared_sem.take() {
-            sem.dispose();
-        }
         if let Some(stop) = self.stop_parser_listener.take() {
             stop();
         }
@@ -1854,6 +2125,12 @@ impl PagerDriver {
         let _ = self.deps.remove_signal_listener(PagerSignal::SigTerm);
         let _ = self.deps.remove_signal_listener(PagerSignal::SigWinch);
         self.cleanup();
+        if let Some(sem) = self.shared_sem.take() {
+            sem.dispose();
+        }
+        if let Some(handle) = self.prewarm_handle.take() {
+            let _ = handle.join();
+        }
     }
 
     fn cleanup(&mut self) {
@@ -1878,6 +2155,7 @@ impl PagerDriver {
         let mut out = String::with_capacity(96);
         if self.painter.reporting_all_keys {
             out.push_str(term::REPORT_KEYS_AS_BEFORE);
+            self.painter.reporting_all_keys = false;
         }
         out.push_str(term::DISABLE_BRACKETED_PASTE);
         out.push_str(term::DISABLE_MOUSE);
@@ -1893,6 +2171,7 @@ impl PagerDriver {
             out.push('\n');
         }
         let _ = self.deps.write(&out);
+        REPORTING_ALL_KEYS_ACTIVE.store(false, Ordering::Release);
         let _ = self.tty.close();
     }
 
@@ -2223,8 +2502,7 @@ impl PagerDriver {
                             let matcher = head_opt.map(|head| {
                                 Box::new(move |delivery: &GitHubDelivery| {
                                     opened_pull_request(delivery, &head)
-                                })
-                                    as Box<dyn FnMut(&GitHubDelivery) -> Option<String> + Send>
+                                }) as DeliveryMatcher
                             });
                             start_watching_on_worker(
                                 &deps_for_pushed,
@@ -2264,7 +2542,7 @@ impl PagerDriver {
                     next_step_id: Arc::clone(&out.next_step_id),
                     chan: chan.clone(),
                 };
-                let prepare_ask = (!confirmed).then(|| {
+                let prepare_ask = (!confirmed).then_some({
                     move |branch: &str, remote: &PushedBranch| -> Result<AskCallback, String> {
                         let open_text = (|| -> Result<TaskText, TaskError> {
                             let target = pull_request_target(|args| deps_for_ask.git(args), branch)?;
@@ -2405,11 +2683,10 @@ impl PagerDriver {
                         PullRequestTool::Link | PullRequestTool::Browser => {
                             let repo_for_match = target.repository.clone();
                             let num_for_match = found.number;
-                            let matcher: Box<
-                                dyn FnMut(&GitHubDelivery) -> Option<String> + Send,
-                            > = Box::new(move |delivery: &GitHubDelivery| {
-                                merged_pull_request(delivery, &repo_for_match, num_for_match)
-                            });
+                            let matcher: DeliveryMatcher =
+                                Box::new(move |delivery: &GitHubDelivery| {
+                                    merged_pull_request(delivery, &repo_for_match, num_for_match)
+                                });
                             start_watching_on_worker(
                                 &deps,
                                 &chan,
@@ -2619,11 +2896,20 @@ impl PagerDriver {
     }
 
     fn drain_worker_messages(&mut self) -> Result<bool, ViewError> {
+        let mut coalesced_outcomes: Vec<ParseOutcome> = Vec::new();
         while let Ok(msg) = self.worker_rx.try_recv() {
             if self.cleaned_up {
                 return Ok(false);
             }
+            if let WorkerMsg::ParseOutcomes(outcomes) = msg {
+                coalesced_outcomes.extend(outcomes);
+                continue;
+            }
+            if !coalesced_outcomes.is_empty() {
+                self.handle_parse_outcomes(&std::mem::take(&mut coalesced_outcomes))?;
+            }
             match msg {
+                WorkerMsg::ParseOutcomes(_) => unreachable!(),
                 WorkerMsg::GrammarLoaded(failure) => match failure {
                     None => {
                         self.session.reparse(true);
@@ -2635,9 +2921,6 @@ impl PagerDriver {
                         self.draw(false)?;
                     }
                 },
-                WorkerMsg::ParseOutcomes(outcomes) => {
-                    self.handle_parse_outcomes(&outcomes)?;
-                }
                 WorkerMsg::BlameFinished { load, result } => {
                     match result {
                         Ok(lines) => self.session.finish_blame_load(&load, lines),
@@ -2784,6 +3067,9 @@ impl PagerDriver {
                 }
             }
         }
+        if !coalesced_outcomes.is_empty() && !self.cleaned_up {
+            self.handle_parse_outcomes(&coalesced_outcomes)?;
+        }
         Ok(self.session.quit)
     }
 
@@ -2866,11 +3152,17 @@ impl PagerDriver {
                     self.draw(false)
                 } else {
                     self.cleanup();
+                    if let Some(sem) = self.shared_sem.take() {
+                        sem.dispose();
+                    }
                     Err(self.deps.exit(130))
                 }
             }
             PagerSignal::SigTerm => {
                 self.cleanup();
+                if let Some(sem) = self.shared_sem.take() {
+                    sem.dispose();
+                }
                 Err(self.deps.exit(143))
             }
         }
@@ -2898,6 +3190,7 @@ impl PagerDriver {
             let sem_bg = Arc::clone(sem);
             self.prewarm_handle = thread::Builder::new()
                 .name("hixide-prewarm".to_owned())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || sem_bg.prewarm())
                 .ok();
         }
@@ -2912,6 +3205,10 @@ impl PagerDriver {
             let read_bytes = match self.tty.next_event() {
                 PagerPollEvent::TtyBytes(bytes) => bytes,
                 PagerPollEvent::TtyEof => break,
+                PagerPollEvent::TtyError(msg) => {
+                    self.cleanup();
+                    return Err(ViewError::new(format!("hixide: {msg}")));
+                }
                 PagerPollEvent::Woken => {
                     if self.drain_worker_messages()? {
                         break;
@@ -2938,7 +3235,11 @@ impl PagerDriver {
                 joined
             };
             let decoded = decode_keys(&chunk);
-            leftover = decoded.rest;
+            leftover = if decoded.rest.len() > MAX_DECODE_LEFTOVER_BYTES {
+                Vec::new()
+            } else {
+                decoded.rest
+            };
 
             if decoded.keys.is_empty() {
                 continue;
@@ -3114,11 +3415,18 @@ mod tests {
         woken: Arc<(Mutex<usize>, Condvar)>,
     }
 
+    type ParserListener = Box<dyn Fn(Option<String>) + Send + Sync>;
+    type ParserListeners = Arc<Mutex<Vec<ParserListener>>>;
+    type ParseCallback = Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>;
+    type CancelParseFn = Box<dyn FnOnce() + Send>;
+    type BgParseFn =
+        Box<dyn Fn(Vec<ParseJob>, ParseCallback) -> Result<CancelParseFn, String> + Send + Sync>;
+
     struct FakeTty {
         steps: VecDeque<FakeStep>,
         tracker: Arc<Mutex<TtyTracker>>,
         woken: Arc<(Mutex<usize>, Condvar)>,
-        parser_listeners: Arc<Mutex<Vec<Box<dyn Fn(Option<String>) + Send + Sync>>>>,
+        parser_listeners: ParserListeners,
         set_raw_fails_on_disable: bool,
         close_fails: bool,
     }
@@ -3252,17 +3560,8 @@ mod tests {
         installed_signals: Mutex<Vec<PagerSignal>>,
         removed_signals: Mutex<Vec<PagerSignal>>,
         tracker: Arc<Mutex<TtyTracker>>,
-        parser_listeners: Arc<Mutex<Vec<Box<dyn Fn(Option<String>) + Send + Sync>>>>,
-        bg_parse: Option<
-            Box<
-                dyn Fn(
-                        Vec<ParseJob>,
-                        Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
-                    ) -> Result<Box<dyn FnOnce() + Send>, String>
-                    + Send
-                    + Sync,
-            >,
-        >,
+        parser_listeners: ParserListeners,
+        bg_parse: Option<BgParseFn>,
         blame_fn: Option<Arc<dyn BlameRunner>>,
     }
 
@@ -4182,5 +4481,790 @@ mod tests {
         }
         assert_eq!(saw_quit_for_pr, 2);
         assert!(saw_watch_matched);
+    }
+
+    #[test]
+    fn real_tty_waits_on_controlling_dev_tty_without_pollnval_and_reads_key() {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::process::CommandExt as _;
+
+        if std::env::var_os("HIXIDE_REAL_TTY_CHILD").is_some() {
+            // Standard streams are pipes in this child process, so RealTty::open opens `/dev/tty`
+            // on the controlling terminal attached in `pre_exec`.
+            let shared_fd = Arc::new(AtomicI32::new(-1));
+            let signals = Arc::new(Mutex::new(None));
+            let mut tty = RealTty::open(shared_fd, signals).expect("open controlling /dev/tty");
+            tty.set_raw(true).expect("set raw mode on /dev/tty");
+
+            // 1. With no key pressed, next_event waits until the armed timer expires.
+            tty.set_timer(TimerSlot::Spinner, 30);
+            assert_eq!(
+                tty.next_event(),
+                PagerPollEvent::TimerFired(TimerSlot::Spinner)
+            );
+
+            // 2. Signal readiness to the parent over piped stdout, then wait for a real keystroke.
+            io::stdout().write_all(b"READY\n").unwrap();
+            io::stdout().flush().unwrap();
+
+            let ev = tty.next_event();
+            let _ = tty.close();
+            assert_eq!(ev, PagerPollEvent::TtyBytes(vec![b'j']));
+            return;
+        }
+
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &raw mut master,
+                    &raw mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "openpty failed"
+        );
+        set_fd_cloexec(master);
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.env("HIXIDE_REAL_TTY_CHILD", "1")
+            .args([
+                "--exact",
+                "pager::tests::real_tty_waits_on_controlling_dev_tty_without_pollnval_and_reads_key",
+                "--nocapture",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(slave, libc::TIOCSCTTY as _, 0 as libc::c_int) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Keep `slave` open across `exec` to retain the session's controlling terminal.
+                // Descriptors `0`, `1`, and `2` remain pipes so `RealTty::open` opens `/dev/tty`.
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().expect("spawn RealTty child");
+        unsafe {
+            libc::close(slave);
+        }
+
+        let child_out = child.stdout.take().expect("child stdout");
+        let mut reader = io::BufReader::new(child_out);
+        let mut saw_ready = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("read child stdout") > 0 {
+            if line == "READY\n" {
+                saw_ready = true;
+                break;
+            }
+            line.clear();
+        }
+        if !saw_ready {
+            child.stdout = Some(reader.into_inner());
+            let output = child.wait_with_output().expect("wait failed child");
+            panic!(
+                "child exited before READY: status={:?} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        child.stdout = Some(reader.into_inner());
+
+        let key: u8 = b'j';
+        let wn = unsafe { libc::write(master, (&raw const key).cast::<libc::c_void>(), 1) };
+        assert_eq!(wn, 1);
+
+        let output = child.wait_with_output().expect("wait for RealTty child");
+        unsafe {
+            libc::close(master);
+        }
+        assert!(
+            output.status.success(),
+            "RealTty `/dev/tty` child failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn real_tty_reports_diagnostic_error_when_descriptor_becomes_invalid() {
+        if std::env::var_os("HIXIDE_INVALID_FD_CHILD").is_some() {
+            let mut master: RawFd = -1;
+            let mut slave: RawFd = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &raw mut master,
+                        &raw mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            set_fd_cloexec(master);
+            set_fd_cloexec(slave);
+            set_fd_nonblock(slave).unwrap();
+
+            let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(slave, &raw mut orig_termios) }, 0);
+            let hub = SignalHubInner::new().unwrap();
+            let sig_r = hub.read_fd;
+            let mut tty = RealTty {
+                tty_fd: slave,
+                shared_tty_fd: Arc::new(AtomicI32::new(slave)),
+                orig_termios,
+                in_raw_mode: false,
+                closed: false,
+                wake_pipe: Some(WakePipe::new().unwrap()),
+                signals: Arc::new(Mutex::new(Some(hub))),
+                sig_read_fd: sig_r,
+                pending_signals: VecDeque::new(),
+                timers: HashMap::new(),
+            };
+
+            // Closing the slave descriptor underneath RealTty causes select() to fail with EBADF
+            // and return PagerPollEvent::TtyError.
+            unsafe {
+                libc::close(slave);
+            }
+            let ev = tty.next_event();
+            tty.tty_fd = -1;
+            let _ = tty.close();
+            unsafe {
+                libc::close(master);
+            }
+            assert!(
+                matches!(ev, PagerPollEvent::TtyError(ref msg) if !msg.is_empty()),
+                "expected TtyError diagnostic, got {ev:?}"
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .env("HIXIDE_INVALID_FD_CHILD", "1")
+            .args([
+                "--exact",
+                "pager::tests::real_tty_reports_diagnostic_error_when_descriptor_becomes_invalid",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn invalid fd child");
+        assert!(
+            output.status.success(),
+            "invalid fd child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn start_watching_on_worker_does_not_deadlock_when_relay_connection_fails() {
+        struct RefusedRelayDeps(Arc<FakePager>);
+        impl PagerDeps for RefusedRelayDeps {
+            fn open_tty(&self) -> Result<Box<dyn PagerTty>, String> {
+                self.0.open_tty()
+            }
+            fn write(&self, text: &str) -> Result<(), String> {
+                self.0.write(text)
+            }
+            fn console_size(&self) -> Result<(usize, usize), String> {
+                self.0.console_size()
+            }
+            fn env(&self, key: &str) -> Option<String> {
+                self.0.env(key)
+            }
+            fn add_signal_listener(&self, signal: PagerSignal) -> Result<(), String> {
+                self.0.add_signal_listener(signal)
+            }
+            fn remove_signal_listener(&self, signal: PagerSignal) -> Result<(), String> {
+                self.0.remove_signal_listener(signal)
+            }
+            fn exit(&self, code: i32) -> ViewError {
+                self.0.exit(code)
+            }
+            fn on_grammar_load(
+                &self,
+                listener: Box<dyn Fn(Option<String>) + Send + Sync>,
+            ) -> Box<dyn FnOnce() + Send> {
+                self.0.on_grammar_load(listener)
+            }
+            fn push_io(
+                &self,
+                output: Arc<dyn TaskOutput>,
+                cancel: CancelToken,
+            ) -> Result<Box<dyn PushIo>, String> {
+                self.0.push_io(output, cancel)
+            }
+            fn git(&self, args: &[&str]) -> Option<String> {
+                self.0.git(args)
+            }
+            fn open(&self, url: &str) -> bool {
+                self.0.open(url)
+            }
+            fn github(&self) -> Arc<dyn GitHubApi> {
+                self.0.github()
+            }
+            fn touch_gate(&self, token: &str) -> Box<dyn PullRequestService> {
+                self.0.touch_gate(token)
+            }
+            fn pull_request_list(&self, cancel: &CancelToken) -> Result<Option<String>, String> {
+                self.0.pull_request_list(cancel)
+            }
+            fn relay(&self, _address: &str) -> Option<RelayConnect> {
+                Some(Arc::new(|_cancel| {
+                    Err("Connection refused (os error 61)".to_owned())
+                }))
+            }
+            fn blame(&self) -> Arc<dyn BlameRunner> {
+                self.0.blame()
+            }
+            fn files(&self) -> Box<dyn FileGateway> {
+                self.0.files()
+            }
+            fn parse_in_background(
+                &self,
+                jobs: Vec<ParseJob>,
+                deliver: Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
+            ) -> Result<Box<dyn FnOnce() + Send>, String> {
+                self.0.parse_in_background(jobs, deliver)
+            }
+        }
+
+        let deps: Arc<dyn PagerDeps> = Arc::new(RefusedRelayDeps(FakePager::new(Vec::new())));
+        let (tx, rx) = mpsc::channel();
+        let chan = WorkerChannel {
+            tx,
+            waker: Arc::new(|| {}),
+        };
+        let slot = Arc::new(ActiveWatchSlot::new());
+        let settings = ViewSettings {
+            quit_on_pull_request: true,
+            webhook_relay: "127.0.0.1:9".to_owned(),
+            ..ViewSettings::default()
+        };
+        let cancel = CancelToken::new();
+        let head = crate::pullrequest::PullRequestHead {
+            repository: "https://github.com/octo/repo".to_owned(),
+            branch: "feature".to_owned(),
+            commit: "deadbeef".to_owned(),
+        };
+
+        start_watching_on_worker(
+            &deps,
+            &chan,
+            &slot,
+            &settings,
+            &cancel,
+            words("Waiting for pull request"),
+            Some(Box::new(move |delivery| opened_pull_request(delivery, &head))),
+        );
+        drop(chan);
+
+        let saw_stopped = rx
+            .into_iter()
+            .any(|msg| matches!(msg, WorkerMsg::WatchStopped { redraw: true, .. }));
+        assert!(saw_stopped, "expected WatchStopped after failed relay connection");
+    }
+
+    #[test]
+    fn bracketed_paste_64kib_boundaries_and_split_crlf_paste_q_into_buffer_without_quitting() {
+        use crate::editsource::{FileSourceOptions, file_source};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hixide-pager-paste-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        for payload_len in 65_530..=65_542 {
+            let file_path = dir.join(format!("p_{payload_len}.txt"));
+            fs::write(&file_path, b"").unwrap();
+            let src = file_source(
+                file_path.to_string_lossy().into_owned(),
+                None,
+                FileSourceOptions::default(),
+            );
+
+            let mut chunk1 = Vec::with_capacity(6 + payload_len);
+            chunk1.extend_from_slice(b"\x1b[200~");
+            chunk1.resize(6 + payload_len, b'a');
+
+            let fake = FakePager::new(vec![
+                FakeStep::Bytes(b"e".to_vec()),
+                FakeStep::Bytes(chunk1),
+                FakeStep::Bytes(b"q\x1b[201~".to_vec()),
+                FakeStep::Bytes(b"\x1bOR\x1bq".to_vec()),
+            ]);
+            run_pager_with_deps(
+                Document::plain(""),
+                PagerOptions::default(),
+                None,
+                Some(src),
+                fake,
+            )
+            .expect("pager paste run");
+
+            let saved = fs::read_to_string(&file_path).unwrap();
+            assert_eq!(saved.len(), payload_len + 1);
+            assert!(saved.ends_with('q'));
+        }
+
+        // When `\r\n` splits across a sixty-four-kibibyte flush boundary, saving produces one line break.
+        let crlf_split_path = dir.join("split_crlf.txt");
+        fs::write(&crlf_split_path, b"").unwrap();
+        let split_src = file_source(
+            crlf_split_path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut cr_chunk = Vec::with_capacity(6 + 65_531);
+        cr_chunk.extend_from_slice(b"\x1b[200~");
+        cr_chunk.resize(6 + 65_530, b'z');
+        cr_chunk.push(b'\r');
+        let fake_split = FakePager::new(vec![
+            FakeStep::Bytes(b"e".to_vec()),
+            FakeStep::Bytes(cr_chunk),
+            FakeStep::Bytes(b"\ntail\x1b[201~".to_vec()),
+            FakeStep::Bytes(b"\x1bOR\x1bq".to_vec()),
+        ]);
+        run_pager_with_deps(
+            Document::plain(""),
+            PagerOptions::default(),
+            None,
+            Some(split_src),
+            fake_split,
+        )
+        .expect("pager split crlf run");
+        let saved_split = fs::read_to_string(&crlf_split_path).unwrap();
+        assert_eq!(saved_split.matches('\n').count(), 1);
+        assert!(saved_split.ends_with("z\ntail"));
+
+        // An unterminated escape parameter stream longer than MAX_DECODE_LEFTOVER_BYTES is discarded,
+        // and a subsequent `q` quits the pager.
+        let mut runaway_csi = vec![0x1b, b'['];
+        runaway_csi.resize(MAX_DECODE_LEFTOVER_BYTES + 8, b'0');
+        let fake_runaway = FakePager::new(vec![
+            FakeStep::Bytes(runaway_csi),
+            FakeStep::Bytes(b"q".to_vec()),
+        ]);
+        run_pager_with_deps(
+            sample_doc(),
+            PagerOptions::default(),
+            None,
+            None,
+            fake_runaway,
+        )
+        .expect("runaway CSI discarded");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sigwinch_never_flags_pending_termination_signal_while_sigint_and_sigterm_do() {
+        // Delivering SIGWINCH leaves the pending termination flag unset.
+        posix_signal_handler(libc::SIGWINCH);
+        assert!(!has_pending_termination_signal());
+
+        if std::env::var_os("HIXIDE_SIGNAL_PENDING_CHILD").is_some() {
+            let mut master: RawFd = -1;
+            let mut slave: RawFd = -1;
+            assert_eq!(
+                unsafe {
+                    libc::openpty(
+                        &raw mut master,
+                        &raw mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            set_fd_cloexec(master);
+            set_fd_cloexec(slave);
+            set_fd_nonblock(slave).unwrap();
+
+            let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(slave, &raw mut orig_termios) }, 0);
+            let mut hub = SignalHubInner::new().unwrap();
+            assert!(!has_pending_termination_signal());
+            hub.install(PagerSignal::SigWinch).unwrap();
+            hub.install(PagerSignal::SigInt).unwrap();
+            hub.install(PagerSignal::SigTerm).unwrap();
+            let sig_r = hub.read_fd;
+
+            let mut tty = RealTty {
+                tty_fd: slave,
+                shared_tty_fd: Arc::new(AtomicI32::new(slave)),
+                orig_termios,
+                in_raw_mode: false,
+                closed: false,
+                wake_pipe: Some(WakePipe::new().unwrap()),
+                signals: Arc::new(Mutex::new(Some(hub))),
+                sig_read_fd: sig_r,
+                pending_signals: VecDeque::new(),
+                timers: HashMap::new(),
+            };
+
+            let term_pipe_readable = || -> bool {
+                let Some(fd) = termination_signal_pipe_read_fd() else {
+                    return false;
+                };
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+                rc > 0 && (pfd.revents & libc::POLLIN) != 0
+            };
+
+            assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+            assert!(!has_pending_termination_signal());
+            assert!(!term_pipe_readable());
+            assert_eq!(
+                tty.next_event(),
+                PagerPollEvent::Signal(PagerSignal::SigWinch)
+            );
+            assert!(!has_pending_termination_signal());
+            assert!(!term_pipe_readable());
+
+            // Raising SIGWINCH followed by SIGINT keeps termination pending while SIGWINCH is
+            // popped first, then clears the flag and drains the termination pipe once SIGINT is popped.
+            assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            assert!(has_pending_termination_signal());
+            assert!(term_pipe_readable());
+            assert_eq!(
+                tty.next_event(),
+                PagerPollEvent::Signal(PagerSignal::SigWinch)
+            );
+            assert!(has_pending_termination_signal());
+            assert!(term_pipe_readable());
+            assert_eq!(
+                tty.next_event(),
+                PagerPollEvent::Signal(PagerSignal::SigInt)
+            );
+            assert!(!has_pending_termination_signal());
+            assert!(!term_pipe_readable());
+
+            // An in-flight LSP request ignores SIGWINCH (even while SIGWINCH sits undrained in the
+            // main signal pipe) and wakes immediately when a cross-thread SIGINT arrives afterward.
+            if let Some(python) = crate::languages::lsp::resolve_executable("python3") {
+                use std::io::Write as _;
+                let lsp_dir =
+                    std::env::temp_dir().join(format!("hixide-sig-lsp-{}", std::process::id()));
+                fs::create_dir_all(&lsp_dir).unwrap();
+                fs::write(lsp_dir.join(".git"), "").unwrap();
+                let gate_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let gate_port = gate_listener.local_addr().unwrap().port();
+                let lsp_script = lsp_dir.join("gated_lsp.py");
+                fs::write(
+                    &lsp_script,
+                    format!(
+                        r#"import json, socket, sys
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('ascii', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length).decode('utf-8'))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f'Content-Length: {{len(raw)}}\r\n\r\n'.encode('ascii') + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get('method')
+    if method == 'initialize':
+        send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'capabilities': {{'hoverProvider': True}}}}}})
+    elif method == 'textDocument/hover':
+        conn = socket.create_connection(("127.0.0.1", {gate_port}))
+        token = conn.recv(1)
+        conn.close()
+        if token == b'1':
+            send_msg({{'jsonrpc': '2.0', 'id': msg['id'], 'result': {{'contents': '```c\nint survived_winch\n```'}}}})
+        else:
+            sys.stdin.buffer.read()
+            break
+"#
+                    ),
+                )
+                .unwrap();
+
+                let sem = Arc::new(crate::languages::lsp::LspSemantics::with_command(
+                    crate::languages::lsp::LspServerCommand {
+                        program: python.to_string_lossy().into_owned(),
+                        args: vec![lsp_script.to_string_lossy().into_owned()],
+                        lsp_language_id: "c".to_owned(),
+                    },
+                    "int x = 1;\n",
+                    &crate::languages::SemanticsOptions {
+                        cwd: lsp_dir.to_string_lossy().into_owned(),
+                        file_name: Some("x.c".to_owned()),
+                    },
+                ));
+
+                let sem1 = Arc::clone(&sem);
+                let worker1 = thread::spawn(move || sem1.type_at(4));
+                let (mut conn1, _) = gate_listener.accept().unwrap();
+                assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+                conn1.write_all(b"1").unwrap();
+                drop(conn1);
+                assert_eq!(worker1.join().unwrap(), Some("int survived_winch".to_owned()));
+
+                let sem2 = Arc::clone(&sem);
+                let worker2 = thread::spawn(move || sem2.type_at(4));
+                let (_conn2, _) = gate_listener.accept().unwrap();
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                assert_eq!(worker2.join().unwrap(), None);
+
+                assert_eq!(
+                    tty.next_event(),
+                    PagerPollEvent::Signal(PagerSignal::SigWinch)
+                );
+                assert!(has_pending_termination_signal());
+                assert_eq!(
+                    tty.next_event(),
+                    PagerPollEvent::Signal(PagerSignal::SigInt)
+                );
+                assert!(!has_pending_termination_signal());
+                sem.dispose();
+                let _ = fs::remove_dir_all(&lsp_dir);
+            }
+
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            assert!(has_pending_termination_signal());
+            assert!(term_pipe_readable());
+            let _ = tty.close();
+            assert!(!has_pending_termination_signal());
+            assert_eq!(termination_signal_pipe_read_fd(), None);
+            unsafe {
+                libc::close(master);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .env("HIXIDE_SIGNAL_PENDING_CHILD", "1")
+            .args([
+                "--exact",
+                "pager::tests::sigwinch_never_flags_pending_termination_signal_while_sigint_and_sigterm_do",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn signal pending child");
+        assert!(
+            output.status.success(),
+            "signal pending child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn caught_panic_under_suppression_guard_preserves_active_tty_restore_while_unsuppressed_panic_restores_fd()
+    {
+        use crate::languages::{Highlighter, HunkStructureContext, Language, LanguageMetadata};
+        use crate::model::StructureNode;
+
+        struct PanickingLanguage;
+        impl Language for PanickingLanguage {
+            fn id(&self) -> &str {
+                "panicking"
+            }
+            fn metadata(&self) -> &LanguageMetadata {
+                static META: LanguageMetadata = LanguageMetadata {
+                    extensions: &[],
+                    filenames: &[],
+                    filename_patterns: &[],
+                    aliases: &[],
+                    interpreters: &[],
+                    signatures: &[],
+                    shared_extensions: &[],
+                };
+                &META
+            }
+            fn parse_document(
+                &self,
+                _text: &str,
+                _file_name: Option<&str>,
+                _mid_file: bool,
+            ) -> Document {
+                panic!("simulated grammar panic");
+            }
+            fn highlight_lines(
+                &self,
+                _text: &str,
+                _file_name: Option<&str>,
+                _mid_file: bool,
+            ) -> Vec<Line> {
+                panic!("simulated highlighter panic");
+            }
+            fn create_highlighter(
+                &self,
+                _text: &str,
+                _file_name: Option<&str>,
+            ) -> Box<dyn Highlighter> {
+                panic!("simulated highlighter constructor panic");
+            }
+            fn hunk_structure(&self, _ctx: HunkStructureContext<'_>) -> Vec<StructureNode> {
+                Vec::new()
+            }
+        }
+
+        // In an isolated child process, suppressed panics preserve ACTIVE_TTY_RESTORE and write
+        // nothing to stderr, while unsuppressed panics emit to stderr and write the reset sequence.
+        if std::env::var_os("HIXIDE_PANIC_HOOK_CHILD").is_some() {
+            install_terminal_panic_hook();
+            let zero_termios: libc::termios = unsafe { std::mem::zeroed() };
+
+            let (rfd, wfd) = open_nonblocking_pipe().unwrap();
+            *ACTIVE_TTY_RESTORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((wfd, zero_termios));
+
+            let suppressed_inline = std::panic::catch_unwind(|| {
+                let _guard = suppress_terminal_panic_hook();
+                panic!("suppressed inline child panic");
+            });
+            assert!(suppressed_inline.is_err());
+            assert!(
+                ACTIVE_TTY_RESTORE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            );
+
+            let child_pending = PendingParses::new(0);
+            let child_lang: Arc<dyn Language> = Arc::new(PanickingLanguage);
+            assert!(child_pending.document("k", &child_lang, "abc", None).is_none());
+            let jobs = child_pending.take();
+            assert_eq!(jobs.len(), 1);
+            let child_bg = crate::diffdoc::start_background_parse(jobs, None);
+            assert!(matches!(child_bg.recv(), Some(ParseOutcome::Failed { .. })));
+            assert!(
+                ACTIVE_TTY_RESTORE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            );
+            let mut probe = [0u8; 16];
+            assert!(
+                unsafe { libc::read(rfd, probe.as_mut_ptr().cast::<libc::c_void>(), probe.len()) }
+                    < 0,
+                "suppressed panics must not write terminal reset sequences"
+            );
+            *ACTIVE_TTY_RESTORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            unsafe {
+                libc::close(rfd);
+                libc::close(wfd);
+            }
+
+            let (r1, w1) = open_nonblocking_pipe().unwrap();
+            REPORTING_ALL_KEYS_ACTIVE.store(false, Ordering::Release);
+            *ACTIVE_TTY_RESTORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((w1, zero_termios));
+            let _ = std::panic::catch_unwind(|| panic!("unsuppressed without kitty push"));
+            assert!(
+                ACTIVE_TTY_RESTORE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            );
+            let mut out1 = Vec::new();
+            drain_pipe(r1, |b| out1.push(b));
+            assert_eq!(out1, PANIC_RESET_WITHOUT_POP_KEYS);
+            assert!(!out1.starts_with(b"\x1b[<u"));
+            unsafe {
+                libc::close(r1);
+                libc::close(w1);
+            }
+
+            let (r2, w2) = open_nonblocking_pipe().unwrap();
+            REPORTING_ALL_KEYS_ACTIVE.store(true, Ordering::Release);
+            *ACTIVE_TTY_RESTORE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((w2, zero_termios));
+            let _ = std::panic::catch_unwind(|| panic!("unsuppressed with kitty push"));
+            assert!(!REPORTING_ALL_KEYS_ACTIVE.load(Ordering::Acquire));
+            let mut out2 = Vec::new();
+            drain_pipe(r2, |b| out2.push(b));
+            assert_eq!(out2, PANIC_RESET_WITH_POP_KEYS);
+            assert!(out2.starts_with(b"\x1b[<u"));
+            unsafe {
+                libc::close(r2);
+                libc::close(w2);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .env("HIXIDE_PANIC_HOOK_CHILD", "1")
+            .args([
+                "--exact",
+                "pager::tests::caught_panic_under_suppression_guard_preserves_active_tty_restore_while_unsuppressed_panic_restores_fd",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn panic hook child");
+        let child_stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "panic hook child failed: stdout={} stderr={child_stderr}",
+            String::from_utf8_lossy(&output.stdout),
+        );
+        assert!(
+            !child_stderr.contains("suppressed inline child panic"),
+            "suppressed inline panic leaked to stderr: {child_stderr}"
+        );
+        assert!(
+            !child_stderr.contains("simulated grammar panic"),
+            "suppressed background parse panic leaked to stderr: {child_stderr}"
+        );
+        assert!(
+            child_stderr.contains("unsuppressed without kitty push"),
+            "unsuppressed panic did not reach default stderr hook: {child_stderr}"
+        );
+        assert!(
+            child_stderr.contains("unsuppressed with kitty push"),
+            "unsuppressed panic did not reach default stderr hook: {child_stderr}"
+        );
     }
 }

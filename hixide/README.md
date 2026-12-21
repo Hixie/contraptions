@@ -116,7 +116,7 @@ is the same wire protocol used by
   giving the length in bytes, followed immediately by that many bytes containing
   the raw HTTP request GitHub sent
   (`<request-line>\r\n<headers>\r\n\r\n<body>`). The next frame follows
-  immediately with no separator, and the relay sends nothing between frames.
+  immediately with no separator.
   `hixide` rejects frames larger than 32 MiB (`33,554,432` bytes) and ends the
   watch. If the connection closes (either between frames or partway through
   one), the watch fails without reconnecting.

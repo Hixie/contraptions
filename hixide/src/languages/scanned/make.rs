@@ -796,9 +796,9 @@ impl<'a> Scanner<'a> {
                 }
             } else if (flags & (COMMAS | CONDITIONAL)) != 0 && b == b',' {
                 self.classes[i] = Some(TokenClass::Punctuation);
-            } else if (flags & EQUALS) != 0 && b == b'=' {
-                self.classes[i] = Some(TokenClass::Operator);
-            } else if (flags & RULE) != 0 && (b == b'|' || b == b':') {
+            } else if ((flags & EQUALS) != 0 && b == b'=')
+                || ((flags & RULE) != 0 && (b == b'|' || b == b':'))
+            {
                 self.classes[i] = Some(TokenClass::Operator);
             } else if (flags & RULE) != 0 && b == b';' && !self.escaped(i) {
                 self.classes[i] = Some(TokenClass::Punctuation);

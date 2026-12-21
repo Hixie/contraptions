@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -559,38 +559,7 @@ pub fn relay_text(
     Ok(())
 }
 
-/// Strip repository-pinning environment variables reported by `git rev-parse --local-env-vars`,
-/// keeping `GIT_CONFIG*` overrides intact.
-pub fn repository_independent_env(
-    env: &HashMap<String, String>,
-) -> Result<HashMap<String, String>, String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--local-env-vars"])
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("git rev-parse --local-env-vars failed: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "git rev-parse --local-env-vars failed: {}",
-            stderr.trim()
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let local_vars: HashSet<&str> = stdout.split('\n').filter(|s| !s.is_empty()).collect();
-
-    Ok(env
-        .iter()
-        .filter(|(k, _)| !local_vars.contains(k.as_str()) || k.starts_with("GIT_CONFIG"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect())
-}
+pub use crate::gitenv::repository_independent_env;
 
 fn resolve_executable_sync(command: &str, path_env: &str, cwd: &Path) -> io::Result<Option<PathBuf>> {
     if command.is_empty() {
@@ -717,7 +686,7 @@ impl RealPushIoOptions {
     ) -> Self {
         Self {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            env: std::env::vars().collect(),
+            env: crate::gitenv::current_env_map(),
             opener: DEFAULT_OPENER.to_owned(),
             write,
             step,
@@ -1259,15 +1228,17 @@ mod tests {
 
     #[test]
     fn real_push_io_pushes_to_bare_origin_and_invokes_custom_opener() {
-        let raw_root = std::env::temp_dir().join(format!(
-            "hixide-realpush-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&raw_root).unwrap();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let raw_root = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "hixide-realpush-{}-{n}",
+                std::process::id()
+            ));
+            if fs::create_dir(&candidate).is_ok() {
+                break candidate;
+            }
+        };
         let root = fs::canonicalize(&raw_root).unwrap();
         let global_cfg = root.join("gitconfig");
         fs::write(&global_cfg, "").unwrap();

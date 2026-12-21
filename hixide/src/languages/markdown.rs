@@ -1998,7 +1998,10 @@ fn raw_html_block_tag(source: &str) -> Option<String> {
     }
     let rest = source[indent..].strip_prefix('<')?;
     for tag in ["script", "pre", "style", "textarea"] {
-        if rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag) {
+        if rest
+            .get(..tag.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+        {
             let delim = rest.as_bytes().get(tag.len()).copied();
             if matches!(
                 delim,
@@ -3107,51 +3110,55 @@ fn parse_inline_link_destination(source: &str, open_paren: usize) -> Option<(Str
     Some((href, i + 1))
 }
 
+const MAX_INLINE_NESTING: usize = 64;
+
+fn resolve_bracketed_target<'a>(
+    source: &'a str,
+    open_bracket: usize,
+    refs: &RefMap,
+) -> Option<(&'a str, String, usize)> {
+    let close_bracket = find_bracket_label_end(source, open_bracket)?;
+    let label = &source[open_bracket + 1..close_bracket];
+    let after_label = close_bracket + 1;
+    let bytes = source.as_bytes();
+    let (href, end_pos) = match bytes.get(after_label) {
+        Some(b'(') => parse_inline_link_destination(source, after_label),
+        Some(b'[') => find_bracket_label_end(source, after_label).and_then(|ref_close| {
+            let ref_label = &source[after_label + 1..ref_close];
+            let key = normalize_ref_label(if ref_label.is_empty() { label } else { ref_label });
+            refs.get(&key).map(|h| (h.clone(), ref_close + 1))
+        }),
+        _ => None,
+    }
+    .or_else(|| {
+        refs.get(&normalize_ref_label(label))
+            .map(|h| (h.clone(), after_label))
+    })?;
+    Some((label, href, end_pos))
+}
+
 fn try_parse_link_or_image(
     source: &str,
     pos: usize,
     refs: &RefMap,
     allow_links: bool,
+    depth: usize,
 ) -> Option<(InlineToken, usize)> {
+    if depth >= MAX_INLINE_NESTING {
+        return None;
+    }
     let bytes = source.as_bytes();
     let is_image = bytes[pos] == b'!' && bytes.get(pos + 1) == Some(&b'[');
     if !is_image && (!allow_links || bytes[pos] != b'[') {
         return None;
     }
     let open_bracket = if is_image { pos + 1 } else { pos };
-    let close_bracket = find_bracket_label_end(source, open_bracket)?;
-    let label = &source[open_bracket + 1..close_bracket];
-
+    let (label, href, end_pos) = resolve_bracketed_target(source, open_bracket, refs)?;
     if !is_image && contains_unescaped_inline_link(label, refs) {
         return None;
     }
-
-    let after_label = close_bracket + 1;
-    let resolved: Option<(String, usize)> = if bytes.get(after_label) == Some(&b'(') {
-        parse_inline_link_destination(source, after_label)
-    } else if bytes.get(after_label) == Some(&b'[') {
-        if let Some(ref_close) = find_bracket_label_end(source, after_label) {
-            let ref_label = &source[after_label + 1..ref_close];
-            let lookup_key = if ref_label.is_empty() {
-                normalize_ref_label(label)
-            } else {
-                normalize_ref_label(ref_label)
-            };
-            refs.get(&lookup_key).map(|h| (h.clone(), ref_close + 1))
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-    .or_else(|| {
-        let lookup_key = normalize_ref_label(label);
-        refs.get(&lookup_key).map(|h| (h.clone(), after_label))
-    });
-
-    let (href, end_pos) = resolved?;
     let raw = source[pos..end_pos].to_owned();
-    let children = lex_inline(label, refs, is_image);
+    let children = lex_inline_depth(label, refs, is_image, depth + 1);
     let tok = if is_image {
         InlineToken::Image {
             raw,
@@ -3168,18 +3175,84 @@ fn try_parse_link_or_image(
 }
 
 fn contains_unescaped_inline_link(label: &str, refs: &RefMap) -> bool {
-    let tokens = lex_inline(label, refs, true);
-    fn has_link(toks: &[InlineToken]) -> bool {
-        toks.iter().any(|t| match t {
-            InlineToken::Link { .. } => true,
-            InlineToken::Strong(c) | InlineToken::Em(c) | InlineToken::Del(c) => has_link(c),
-            _ => false,
-        })
+    let bytes = label.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                if bytes.get(pos + 1).is_some_and(u8::is_ascii_punctuation) {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            b'`' => {
+                let n = bytes[pos..].iter().take_while(|&&c| c == b'`').count();
+                let mut j = pos + n;
+                let mut close = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'`' {
+                        let m = bytes[j..].iter().take_while(|&&c| c == b'`').count();
+                        if m == n {
+                            close = Some(j + m);
+                            break;
+                        }
+                        j += m;
+                    } else {
+                        j += 1;
+                    }
+                }
+                pos = close.unwrap_or(pos + n);
+            }
+            b'!' if bytes.get(pos + 1) == Some(&b'[') => {
+                if let Some((_, _, end)) = resolve_bracketed_target(label, pos + 1, refs) {
+                    pos = end;
+                } else {
+                    pos += 2;
+                }
+            }
+            b'[' => {
+                if resolve_bracketed_target(label, pos, refs).is_some() {
+                    return true;
+                }
+                pos += 1;
+            }
+            b'<' => {
+                if parse_angle_autolink(&label[pos..]).is_some() {
+                    return true;
+                }
+                if label[pos..].starts_with("<!--")
+                    && let Some(rel) = label[pos + 4..].find("-->")
+                {
+                    pos += 4 + rel + 3;
+                } else if label[pos..].starts_with("<![CDATA[")
+                    && let Some(rel) = label[pos + 9..].find("]]>")
+                {
+                    pos += 9 + rel + 3;
+                } else if let Some(end) = html_markup_end(label, pos) {
+                    pos = end;
+                } else {
+                    pos += 1;
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
     }
-    has_link(&tokens)
+    false
 }
 
 fn lex_inline(source: &str, refs: &RefMap, allow_links: bool) -> Vec<InlineToken> {
+    lex_inline_depth(source, refs, allow_links, 0)
+}
+
+fn lex_inline_depth(
+    source: &str,
+    refs: &RefMap,
+    allow_links: bool,
+    depth: usize,
+) -> Vec<InlineToken> {
     let bytes = source.as_bytes();
     let mut atoms: Vec<InlineAtom> = Vec::new();
     let mut pos = 0usize;
@@ -3240,7 +3313,8 @@ fn lex_inline(source: &str, refs: &RefMap, allow_links: bool) -> Vec<InlineToken
                 }
             }
             b'!' if bytes.get(pos + 1) == Some(&b'[') => {
-                if let Some((tok, next_pos)) = try_parse_link_or_image(source, pos, refs, allow_links)
+                if let Some((tok, next_pos)) =
+                    try_parse_link_or_image(source, pos, refs, allow_links, depth)
                 {
                     atoms.push(InlineAtom::Token(tok));
                     pos = next_pos;
@@ -3250,7 +3324,8 @@ fn lex_inline(source: &str, refs: &RefMap, allow_links: bool) -> Vec<InlineToken
                 }
             }
             b'[' => {
-                if let Some((tok, next_pos)) = try_parse_link_or_image(source, pos, refs, allow_links)
+                if let Some((tok, next_pos)) =
+                    try_parse_link_or_image(source, pos, refs, allow_links, depth)
                 {
                     atoms.push(InlineAtom::Token(tok));
                     pos = next_pos;
@@ -3805,5 +3880,81 @@ mod tests {
         let controls = &render_markdown_lines("safe&#27;[31mred&#7;&#127;\u{0085}")[0];
         assert_eq!(controls.text, "safe␛[31mred␇␡␦");
         assert_eq!(render_markdown_lines("_a_😀\\😀")[0].text, "a😀\\😀");
+    }
+
+    #[test]
+    fn inline_links_handle_deep_brackets_code_spans_and_reject_nested_inline_links() {
+        let balanced = format!("{}x{}", "[".repeat(64), "]".repeat(64));
+        let balanced_doc = markdown_document(&balanced);
+        assert_eq!(balanced_doc.lines.len(), 1);
+        let balanced_rendered = render_markdown_lines(&balanced);
+        assert_eq!(balanced_rendered[0].text, balanced);
+        assert!(balanced_rendered[0].spans.iter().all(|s| s.href.is_none()));
+
+        let unclosed_chain = format!("{}](https://example.com)", "[a ".repeat(60));
+        let chain_doc = markdown_document(&unclosed_chain);
+        assert_eq!(chain_doc.lines.len(), 1);
+        let chain_rendered = render_markdown_lines(&unclosed_chain);
+        assert_eq!(chain_rendered[0].text, format!("{}a ", "[a ".repeat(59)));
+        assert_eq!(chain_rendered[0].spans[0].href, None);
+        assert_eq!(
+            chain_rendered[0].spans[1].href.as_deref(),
+            Some("https://example.com")
+        );
+
+        let outer_with_code = "[outer `[code](https://inner)`](https://outer)";
+        let code_line = &render_markdown_lines(outer_with_code)[0];
+        assert_eq!(code_line.text, "outer [code](https://inner)");
+        assert!(
+            code_line
+                .spans
+                .iter()
+                .all(|s| s.href.as_deref() == Some("https://outer"))
+        );
+
+        let nested_inline_links = "[outer [inner](https://inner)](https://outer)";
+        let nested_line = &render_markdown_lines(nested_inline_links)[0];
+        assert_eq!(nested_line.text, "[outer inner](https://outer)");
+        assert_eq!(nested_line.spans[0].text, "[outer ");
+        assert_eq!(nested_line.spans[0].href, None);
+        assert!(
+            nested_line
+                .spans
+                .iter()
+                .any(|s| s.text == "inner" && s.href.as_deref() == Some("https://inner"))
+        );
+
+        let ref_cases = [
+            "[ref]: https://ref.example",
+            "[img]: https://img.example/pic.png",
+            "[collapsed][ref] and [ref][] and [ref] and [![logo][img]](https://outer)",
+            "[outer [ref]](https://outer)",
+        ]
+        .join("\n");
+        let ref_lines = render_markdown_lines(&ref_cases);
+        assert_eq!(
+            ref_lines[2].text,
+            "collapsed and ref and ref and ▧ logo"
+        );
+        assert!(
+            ref_lines[2]
+                .spans
+                .iter()
+                .any(|s| s.text == "collapsed" && s.href.as_deref() == Some("https://ref.example"))
+        );
+        assert!(
+            ref_lines[2]
+                .spans
+                .iter()
+                .any(|s| s.text == "logo" && s.href.as_deref() == Some("https://outer"))
+        );
+        assert_eq!(ref_lines[3].text, "[outer ref](https://outer)");
+        assert_eq!(ref_lines[3].spans[0].href, None);
+        assert!(
+            ref_lines[3]
+                .spans
+                .iter()
+                .any(|s| s.text == "ref" && s.href.as_deref() == Some("https://ref.example"))
+        );
     }
 }

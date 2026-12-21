@@ -388,14 +388,13 @@ fn argument_symbols(
             argument_start = true;
             continue;
         }
-        if argument_start && kind_opt == Some(AsmTokKind::Word) {
-            if let Some(last) = symbols.last_mut() {
+        if argument_start && kind_opt == Some(AsmTokKind::Word)
+            && let Some(last) = symbols.last_mut() {
                 *last = Some(ArgumentSymbol {
                     name: token,
                     offset: start,
                 });
             }
-        }
         argument_start = false;
     }
     (symbols, offset)

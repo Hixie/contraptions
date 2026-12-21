@@ -4,7 +4,7 @@ use regex::Regex;
 
 use crate::diffremap::remap_structure;
 use crate::languages::classes::{RecoloringHighlighter, lines_from_classes};
-use crate::languages::scanned::common::first_content_line_offset;
+use crate::languages::evidence::first_content_line_offset;
 use crate::languages::structure::{LocatedEntry, TreeEntry, scanned_document};
 use crate::languages::{
     Highlighter, HunkStructureContext, Language, LanguageMetadata, SharedExtension,
@@ -251,7 +251,9 @@ fn check_ini_section_first(text: &str, reject_systemd_units: bool) -> bool {
         .unwrap()
     });
 
-    let mut at = first_content_line_offset(text, b";#");
+    let Some(mut at) = first_content_line_offset(text, ";#") else {
+        return false;
+    };
     while at < text.len() {
         let ch = text[at..].chars().next().unwrap_or('\n');
         if ch != '\n' && ch.is_whitespace() {

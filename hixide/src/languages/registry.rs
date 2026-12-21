@@ -30,10 +30,9 @@ use crate::languages::treesitter::{
 use crate::languages::typescript::type_script_language;
 use crate::languages::yaml::yaml_language;
 use crate::languages::{
-    DiffOffsetMap, FileLocation, InterpreterRule, Language, LanguageInputKind, LanguageResolver,
-    Semantics, SemanticsOptions, basename_of, decode_with_decoder,
-    metadata_matches_shared_extension, metadata_names_filename,
-    metadata_pattern_matches_filename, set_language_resolver,
+    DiffOffsetMap, FileLocation, InterpreterRule, Language, LanguageInputKind, Semantics,
+    SemanticsOptions, basename_of, decode_with_decoder, metadata_matches_shared_extension,
+    metadata_names_filename, metadata_pattern_matches_filename,
 };
 
 pub const TEMPLATE_LANGUAGE_NAMES: &str =
@@ -105,12 +104,15 @@ pub fn all_languages() -> &'static [Arc<dyn Language>] {
     })
 }
 
+pub type LanguageMap = HashMap<String, Arc<dyn Language>>;
+pub type NamedLanguageIndex = (Vec<String>, LanguageMap);
+
 /// Build the explicit-name index and reject ambiguous identifiers or aliases.
 pub fn index_languages_by_name(
     languages: &[Arc<dyn Language>],
-) -> Result<(Vec<String>, HashMap<String, Arc<dyn Language>>), String> {
+) -> Result<NamedLanguageIndex, String> {
     let mut keys = Vec::new();
-    let mut named: HashMap<String, Arc<dyn Language>> = HashMap::new();
+    let mut named: LanguageMap = HashMap::new();
     for language in languages {
         let mut names = Vec::with_capacity(1 + language.metadata().aliases.len());
         names.push(language.id());
@@ -130,42 +132,38 @@ pub fn index_languages_by_name(
     Ok((keys, named))
 }
 
-fn named_languages() -> &'static (Vec<String>, HashMap<String, Arc<dyn Language>>) {
-    static NAMED: OnceLock<(Vec<String>, HashMap<String, Arc<dyn Language>>)> = OnceLock::new();
+fn named_languages() -> &'static NamedLanguageIndex {
+    static NAMED: OnceLock<NamedLanguageIndex> = OnceLock::new();
     NAMED.get_or_init(|| {
         index_languages_by_name(all_languages())
             .unwrap_or_else(|err| panic!("hixide: duplicate language name: {err}"))
     })
 }
 
+pub(crate) const MAX_TEMPLATE_LAYERS: usize = 4;
+
 /// Look up a language by stable identifier or alias, or `<template>-<host>` (such as `jinja-shell`).
 pub fn language_for_name(name: &str) -> Option<Arc<dyn Language>> {
+    language_for_name_depth(name, 0)
+}
+
+fn language_for_name_depth(name: &str, depth: usize) -> Option<Arc<dyn Language>> {
     if let Some(found) = named_languages().1.get(name) {
         return Some(found.clone());
+    }
+    if depth >= MAX_TEMPLATE_LAYERS {
+        return None;
     }
     for &syntax in TEMPLATE_SYNTAXES {
         let prefix = format!("{}-", syntax.id);
         if let Some(rest) = name.strip_prefix(&prefix)
-            && let Some(host) = language_for_name(rest)
+            && let Some(host) = language_for_name_depth(rest, depth + 1)
             && host.input_kind() == LanguageInputKind::Text
         {
             return Some(template_language(syntax, host));
         }
     }
     None
-}
-
-pub fn language_ids() -> Vec<&'static str> {
-    all_languages()
-        .iter()
-        .map(|l| {
-            // Static lifetime via leak-free lookup in `all_languages()`
-            let s: &str = l.id();
-            // Safety: all `all_languages()` live in a static `OnceLock`.
-            // However, we can return `Vec<String>` or keep `id()` references tied to `'static` slice.
-            s
-        })
-        .collect()
 }
 
 pub fn language_names() -> Vec<String> {
@@ -190,10 +188,19 @@ where
 
 /// The language selected by filename metadata alone, or `None` when none claims it.
 pub fn language_matching_filename(file_name: Option<&str>) -> Option<Arc<dyn Language>> {
+    language_matching_filename_depth(file_name, 0)
+}
+
+fn language_matching_filename_depth(
+    file_name: Option<&str>,
+    depth: usize,
+) -> Option<Arc<dyn Language>> {
     let name = file_name?;
-    if let Some(tmpl) = language_under_template(name, |host_name| {
-        language_matching_filename(Some(host_name))
-    }) {
+    if depth < MAX_TEMPLATE_LAYERS
+        && let Some(tmpl) = language_under_template(name, |host_name| {
+            language_matching_filename_depth(Some(host_name), depth + 1)
+        })
+    {
         return Some(tmpl);
     }
     if let Some(lang) = all_languages()
@@ -215,16 +222,23 @@ pub fn language_for_file(file_name: Option<&str>) -> Arc<dyn Language> {
 
 /// Whether `file_name` alone settles its language without reading file content.
 pub fn filename_settles_language(file_name: Option<&str>) -> bool {
+    filename_settles_language_depth(file_name, 0)
+}
+
+fn filename_settles_language_depth(file_name: Option<&str>, depth: usize) -> bool {
     let Some(name) = file_name else {
         return false;
     };
+    if depth >= MAX_TEMPLATE_LAYERS {
+        return false;
+    }
     let mut host_settled = true;
     let template = language_under_template(name, |host_name| {
-        host_settled = filename_settles_language(Some(host_name));
-        language_matching_filename(Some(host_name))
+        host_settled = filename_settles_language_depth(Some(host_name), depth + 1);
+        language_matching_filename_depth(Some(host_name), depth + 1)
     });
     match template {
-        None => language_matching_filename(Some(name)).is_some(),
+        None => language_matching_filename_depth(Some(name), depth).is_some(),
         Some(_) => host_settled,
     }
 }
@@ -266,14 +280,23 @@ fn language_matching_sources_slice(
     file_name: Option<&str>,
     sources: &[&str],
 ) -> Option<Arc<dyn Language>> {
-    if let Some(name) = file_name
+    language_matching_sources_slice_depth(file_name, sources, 0)
+}
+
+fn language_matching_sources_slice_depth(
+    file_name: Option<&str>,
+    sources: &[&str],
+    depth: usize,
+) -> Option<Arc<dyn Language>> {
+    if depth < MAX_TEMPLATE_LAYERS
+        && let Some(name) = file_name
         && let Some(tmpl) = language_under_template(name, |host_name| {
-            language_matching_sources_slice(Some(host_name), sources)
+            language_matching_sources_slice_depth(Some(host_name), sources, depth + 1)
         })
     {
         return Some(tmpl);
     }
-    if let Some(by_filename) = language_matching_filename(file_name) {
+    if let Some(by_filename) = language_matching_filename_depth(file_name, depth) {
         return Some(by_filename);
     }
     for &source in sources {
@@ -398,15 +421,13 @@ fn interpreter_matches(rule: &InterpreterRule, command: &[String]) -> bool {
             .all(|(matcher, actual)| matcher.matches(actual))
 }
 
-fn basename_cross_platform(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
 /// Extract command words from a direct shebang or an `env` (including `env -S`) shebang.
 pub fn shebang_command(text: &str) -> Option<Vec<String>> {
-    let first_line = text.split('\n').next()?.strip_suffix('\r').unwrap_or_else(|| {
-        text.split('\n').next().unwrap_or("")
-    });
+    let first_line = text
+        .split('\n')
+        .next()?
+        .strip_suffix('\r')
+        .unwrap_or_else(|| text.split('\n').next().unwrap_or(""));
     let after_bang = first_line.strip_prefix("#!")?;
     let command = after_bang.trim_start();
     if command.is_empty() {
@@ -417,7 +438,7 @@ pub fn shebang_command(text: &str) -> Option<Vec<String>> {
         None => (command, ""),
         Some(idx) => (&command[..idx], &command[idx..]),
     };
-    let direct = basename_cross_platform(executable);
+    let direct = basename_of(executable);
     if direct != "env" {
         let mut out = vec![direct.to_owned()];
         out.extend(rest.split_whitespace().map(ToOwned::to_owned));
@@ -482,7 +503,7 @@ fn env_command_from_shebang(input: &str) -> Option<Vec<String>> {
             index += 1;
             continue;
         }
-        let mut out = vec![basename_cross_platform(word).to_owned()];
+        let mut out = vec![basename_of(word).to_owned()];
         for &(_, following) in &matches[index + 1..] {
             out.push(following.to_owned());
         }
@@ -622,7 +643,7 @@ fn env_command(initial_words: Vec<EnvWord>) -> Option<Vec<String>> {
             options = false;
             continue;
         }
-        let mut command = vec![basename_cross_platform(text).to_owned()];
+        let mut command = vec![basename_of(text).to_owned()];
         while let Some(following) = next_env_word(&mut frames) {
             command.push(following.text);
         }
@@ -648,7 +669,7 @@ fn env_split_escape(ch: char) -> Option<char> {
 }
 
 fn env_text_is_stable(text: &str, at_start: bool) -> bool {
-    !text.contains([' ', '\t', '\\', '\'', '"', '$']) && !(at_start && text.starts_with('#'))
+    !(text.contains([' ', '\t', '\\', '\'', '"', '$']) || (at_start && text.starts_with('#')))
 }
 
 fn split_shebang_words(input: &str) -> Option<Vec<EnvWord>> {
@@ -816,28 +837,6 @@ pub fn diff_semantics_for(
         }
     }
     None
-}
-
-struct RegistryResolver;
-
-impl LanguageResolver for RegistryResolver {
-    fn for_name(&self, name: &str) -> Option<Arc<dyn Language>> {
-        language_for_name(name)
-    }
-
-    fn for_file(&self, file_name: Option<&str>) -> Arc<dyn Language> {
-        language_for_file(file_name)
-    }
-
-    fn for_source(&self, file_name: Option<&str>, text: &str) -> Arc<dyn Language> {
-        language_for_source(file_name, text)
-    }
-}
-
-/// Install the built-in 55-language registry as the global `LanguageResolver`.
-pub fn install_language_resolver() {
-    let _ = basename_of("");
-    set_language_resolver(Box::new(RegistryResolver));
 }
 
 #[cfg(test)]

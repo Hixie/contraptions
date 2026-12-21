@@ -87,7 +87,7 @@ pub fn encode_raw_bytes(text: &str) -> Result<Vec<u8>, String> {
         let code = ch as u32;
         if code > 0xff {
             return Err(format!(
-                "Raw-byte source contains a non-byte code unit at offset {idx}."
+                "Raw-byte source contains a character above U+00FF at offset {idx}."
             ));
         }
         out.push(code as u8);
@@ -172,5 +172,73 @@ impl Utf8BinaryProbe {
             self.binary = true;
         }
         self.binary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_and_latin1_raw_bytes_round_trip_and_preserve_bom_state() {
+        assert_eq!(DecoderId::Utf8.as_str(), "utf-8");
+        assert_eq!(DecoderId::RawBytes.as_str(), "raw-bytes");
+
+        let plain = b"hello \xe4\xb8\xad\xf0\x9f\xa6\x80\n";
+        let decoded_plain = decode_utf8(plain).expect("valid utf-8");
+        assert!(!decoded_plain.has_utf8_bom);
+        assert_eq!(decoded_plain.decoder_id, DecoderId::Utf8);
+        assert_eq!(decoded_plain.encode(&decoded_plain.text).unwrap(), plain);
+
+        let mut with_bom = UTF8_BOM.to_vec();
+        with_bom.extend_from_slice(plain);
+        assert!(has_utf8_bom_bytes(&with_bom));
+        assert!(!has_utf8_bom_bytes(plain));
+        let decoded_bom = decode_utf8(&with_bom).expect("valid utf-8 with bom");
+        assert!(decoded_bom.has_utf8_bom);
+        assert_eq!(decoded_bom.text, decoded_plain.text);
+        assert_eq!(decoded_bom.encode(&decoded_bom.text).unwrap(), with_bom);
+        assert_ne!(
+            decoded_bom.encode(&decoded_bom.text).unwrap(),
+            encode_utf8(&decoded_bom.text)
+        );
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let raw_decoded = decode_raw_bytes(&all_bytes);
+        assert_eq!(raw_decoded.decoder_id, DecoderId::RawBytes);
+        assert!(!raw_decoded.has_utf8_bom);
+        assert_eq!(raw_decoded.text.chars().count(), 256);
+        assert_eq!(raw_decoded.encode(&raw_decoded.text).unwrap(), all_bytes);
+
+        assert!(encode_raw_bytes("latin-\u{00ff}").is_ok());
+        assert!(encode_raw_bytes("above-\u{0100}").is_err());
+        assert!(encode_raw_bytes("emoji-🦀").is_err());
+    }
+
+    #[test]
+    fn utf16_and_malformed_bytes_are_rejected_and_flagged_as_binary() {
+        let utf16_le = [0xff, 0xfe, b'h', 0x00, b'i', 0x00];
+        let utf16_be = [0xfe, 0xff, 0x00, b'h', 0x00, b'i'];
+        for sample in [&utf16_le[..], &utf16_be[..], &[0x80][..], &[0xc3, 0x28][..]] {
+            assert!(decode_utf8(sample).is_err(), "must reject {sample:?}");
+            let mut probe = Utf8BinaryProbe::new();
+            assert!(probe.write(sample) || probe.finish(), "must detect binary {sample:?}");
+        }
+
+        // Valid multi-byte UTF-8 streamed one byte at a time is not binary.
+        let mut clean_probe = Utf8BinaryProbe::new();
+        for &b in "é中🦀\n".as_bytes() {
+            assert!(!clean_probe.write(&[b]));
+        }
+        assert!(!clean_probe.finish());
+
+        // NUL bytes and truncated multi-byte UTF-8 tails at EOF are binary.
+        let mut nul_probe = Utf8BinaryProbe::new();
+        assert!(nul_probe.write(b"abc\0def"));
+        assert!(nul_probe.write(b"still sticky"));
+
+        let mut truncated_probe = Utf8BinaryProbe::new();
+        assert!(!truncated_probe.write(&[0xe4, 0xb8]));
+        assert!(truncated_probe.finish());
     }
 }

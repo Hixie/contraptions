@@ -109,10 +109,12 @@ pub fn classes_from_lines(lines: &[Line]) -> Vec<Option<TokenClass>> {
     out
 }
 
+type ColorLinesFn = Box<dyn Fn(&str) -> Vec<Line> + Send + Sync>;
+
 pub struct RecoloringHighlighter {
     text: String,
     lines: Vec<Line>,
-    color_fn: Box<dyn Fn(&str) -> Vec<Line> + Send + Sync>,
+    color_fn: ColorLinesFn,
 }
 
 impl RecoloringHighlighter {

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oxc_allocator::Allocator;
@@ -13,8 +14,8 @@ use serde_json::Value;
 
 use crate::decoder::decode_utf8;
 use crate::languages::lsp::{
-    LspSemantics, available_server_for_language, line_and_preview, normalize_lexical,
-    within_workspace,
+    LspSemantics, available_server_for_language, is_workspace_stop_boundary, line_and_preview,
+    normalize_lexical, within_workspace,
 };
 use crate::languages::typescript::parse::{normalize_type, parse_options, source_type_for};
 use crate::languages::{
@@ -120,10 +121,18 @@ fn next_non_trivia_byte(bytes: &[u8], mut j: usize) -> Option<u8> {
 }
 
 #[derive(Debug, Clone)]
+pub struct PrefixMap {
+    pub key_prefix: String,
+    pub base_dir: PathBuf,
+    pub val_prefix: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceConfig {
     pub cwd: PathBuf,
     pub root: PathBuf,
     pub import_map: HashMap<String, PathBuf>,
+    pub prefix_maps: Vec<PrefixMap>,
     pub base_urls: Vec<PathBuf>,
 }
 
@@ -135,13 +144,30 @@ fn is_local_specifier(value: &str) -> bool {
 }
 
 pub fn discover_config(cwd: &str) -> WorkspaceConfig {
-    let cwd_path = PathBuf::from(cwd);
-    let mut root = cwd_path.clone();
+    let temp_boundary = std::env::temp_dir();
+    let home_boundary = std::env::var_os("HOME").map(PathBuf::from);
+    discover_config_with_boundaries(
+        Path::new(cwd),
+        home_boundary.as_deref(),
+        Some(temp_boundary.as_path()),
+    )
+}
+
+fn discover_config_with_boundaries(
+    cwd_path: &Path,
+    home_boundary: Option<&Path>,
+    temp_boundary: Option<&Path>,
+) -> WorkspaceConfig {
+    let mut root = cwd_path.to_path_buf();
     let mut import_map: HashMap<String, PathBuf> = HashMap::new();
+    let mut prefix_maps: Vec<PrefixMap> = Vec::new();
     let mut base_urls: Vec<PathBuf> = Vec::new();
 
-    let mut dir: &Path = &cwd_path;
+    let mut dir: &Path = cwd_path;
     for _ in 0..64 {
+        if is_workspace_stop_boundary(dir, home_boundary, temp_boundary) {
+            break;
+        }
         for deno_file in ["deno.json", "deno.jsonc"] {
             let cfg_path = dir.join(deno_file);
             if let Ok(raw) = fs::read_to_string(&cfg_path) {
@@ -155,6 +181,13 @@ pub fn discover_config(cwd: &str) -> WorkspaceConfig {
                     } else {
                         dir.join(&val)
                     };
+                    if key.ends_with('/') {
+                        prefix_maps.push(PrefixMap {
+                            key_prefix: key.clone(),
+                            base_dir: dir.to_path_buf(),
+                            val_prefix: val.clone(),
+                        });
+                    }
                     import_map.insert(key, resolved);
                 }
             }
@@ -164,7 +197,13 @@ pub fn discover_config(cwd: &str) -> WorkspaceConfig {
         if tsconfig_path.exists() {
             root = dir.to_path_buf();
             if let Ok(raw) = fs::read_to_string(&tsconfig_path) {
-                parse_tsconfig_paths(&raw, dir, &mut import_map, &mut base_urls);
+                parse_tsconfig_paths(
+                    &raw,
+                    dir,
+                    &mut import_map,
+                    &mut prefix_maps,
+                    &mut base_urls,
+                );
             }
         }
 
@@ -187,9 +226,10 @@ pub fn discover_config(cwd: &str) -> WorkspaceConfig {
     }
 
     WorkspaceConfig {
-        cwd: cwd_path,
+        cwd: cwd_path.to_path_buf(),
         root,
         import_map,
+        prefix_maps,
         base_urls,
     }
 }
@@ -215,6 +255,7 @@ fn parse_tsconfig_paths(
     raw: &str,
     config_dir: &Path,
     import_map: &mut HashMap<String, PathBuf>,
+    prefix_maps: &mut Vec<PrefixMap>,
     base_urls: &mut Vec<PathBuf>,
 ) {
     let cleaned = strip_jsonc(raw);
@@ -255,13 +296,12 @@ fn parse_tsconfig_paths(
         if let (Some(key_prefix), Some(val_prefix)) =
             (pattern.strip_suffix('*'), target_str.strip_suffix('*'))
         {
-            if !import_map.contains_key(key_prefix) {
-                let target_path = if Path::new(val_prefix).is_absolute() {
-                    PathBuf::from(val_prefix)
-                } else {
-                    base_dir.join(val_prefix)
-                };
-                import_map.insert(key_prefix.to_owned(), target_path);
+            if !prefix_maps.iter().any(|m| m.key_prefix == key_prefix) {
+                prefix_maps.push(PrefixMap {
+                    key_prefix: key_prefix.to_owned(),
+                    base_dir: base_dir.clone(),
+                    val_prefix: val_prefix.to_owned(),
+                });
             }
         } else if !pattern.contains('*') && !import_map.contains_key(pattern) {
             let target_path = if Path::new(target_str).is_absolute() {
@@ -285,21 +325,37 @@ fn resolve_module_specifier(
         return within_workspace(&found, &config.root).then_some(found);
     }
 
-    let mut best_prefix: Option<(&str, &PathBuf)> = None;
-    for (key, target_dir) in &config.import_map {
-        if key.ends_with('/') && spec.starts_with(key.as_str()) {
+    let mut best_prefix: Option<&PrefixMap> = None;
+    for mapping in &config.prefix_maps {
+        if spec.starts_with(mapping.key_prefix.as_str()) {
             match best_prefix {
-                None => best_prefix = Some((key.as_str(), target_dir)),
-                Some((prev_k, _)) if key.len() > prev_k.len() => {
-                    best_prefix = Some((key.as_str(), target_dir));
+                None => best_prefix = Some(mapping),
+                Some(prev) if mapping.key_prefix.len() > prev.key_prefix.len() => {
+                    best_prefix = Some(mapping);
                 }
                 _ => {}
             }
         }
     }
-    if let Some((prefix, target_dir)) = best_prefix {
-        let remainder = &spec[prefix.len()..];
-        if let Some(found) = resolve_file_candidates(&target_dir.join(remainder)) {
+    if let Some(mapping) = best_prefix {
+        let remainder = &spec[mapping.key_prefix.len()..];
+        if remainder.contains('\\')
+            || remainder.contains('\0')
+            || remainder.split('/').any(|seg| seg == "..")
+            || (mapping.val_prefix.ends_with('.') && remainder.starts_with('.'))
+        {
+            return None;
+        }
+        let raw_candidate = if Path::new(&mapping.val_prefix).is_absolute() {
+            PathBuf::from(format!("{}{remainder}", mapping.val_prefix))
+        } else {
+            let joined = format!("{}{remainder}", mapping.val_prefix);
+            mapping
+                .base_dir
+                .join(joined.strip_prefix('/').unwrap_or(&joined))
+        };
+        let candidate_base = normalize_lexical(&raw_candidate);
+        if let Some(found) = resolve_file_candidates(&candidate_base) {
             return within_workspace(&found, &config.root).then_some(found);
         }
     }
@@ -492,6 +548,12 @@ enum LogicalOpIr {
 }
 
 #[derive(Debug, Clone)]
+enum ArrayElemIr {
+    Normal(ValueExpr),
+    Spread(ValueExpr),
+}
+
+#[derive(Debug, Clone)]
 enum ValueExpr {
     SymbolRef(usize),
     UnresolvedIdent(String),
@@ -500,13 +562,15 @@ enum ValueExpr {
         widened: String,
     },
     Object(Vec<ObjectPropIr>),
-    Array(Vec<ValueExpr>),
+    Array(Vec<ArrayElemIr>),
     Function {
+        is_async: bool,
         type_params: Vec<String>,
         params: Vec<ParamIr>,
         explicit_return: Option<TypeExpr>,
         return_exprs: Vec<ValueExpr>,
     },
+    OptionalChain(Box<ValueExpr>),
     Call {
         callee: Box<ValueExpr>,
         type_args: Vec<TypeExpr>,
@@ -1297,6 +1361,7 @@ fn lower_function(
         .as_ref()
         .map_or_else(Vec::new, |b| collect_return_exprs(b, text, scoping));
     ValueExpr::Function {
+        is_async: f.r#async,
         type_params,
         params,
         explicit_return,
@@ -1316,6 +1381,7 @@ fn lower_arrow(arrow: &ArrowFunctionExpression<'_>, text: &str, scoping: &Scopin
         _ => vec![lower_expr(arrow.body.to_expression(), text, scoping)],
     };
     ValueExpr::Function {
+        is_async: arrow.r#async,
         type_params,
         params,
         explicit_return,
@@ -1583,10 +1649,14 @@ fn lower_expr(expr: &Expression<'_>, text: &str, scoping: &Scoping) -> ValueExpr
             for el in &arr.elements {
                 match el {
                     ArrayExpressionElement::SpreadElement(s) => {
-                        elems.push(lower_expr(&s.argument, text, scoping));
+                        elems.push(ArrayElemIr::Spread(lower_expr(&s.argument, text, scoping)));
                     }
                     ArrayExpressionElement::Elision(_) => {}
-                    _ => elems.push(lower_expr(el.to_expression(), text, scoping)),
+                    _ => elems.push(ArrayElemIr::Normal(lower_expr(
+                        el.to_expression(),
+                        text,
+                        scoping,
+                    ))),
                 }
             }
             ValueExpr::Array(elems)
@@ -1604,6 +1674,7 @@ fn lower_expr(expr: &Expression<'_>, text: &str, scoping: &Scoping) -> ValueExpr
                 .as_ref()
                 .map_or_else(Vec::new, |b| collect_return_exprs(b, text, scoping));
             ValueExpr::Function {
+                is_async: f.r#async,
                 type_params,
                 params,
                 explicit_return,
@@ -1656,28 +1727,31 @@ fn lower_expr(expr: &Expression<'_>, text: &str, scoping: &Scoping) -> ValueExpr
             object: Box::new(lower_expr(&m.object, text, scoping)),
             key: lower_member_key_expr(&m.expression, text),
         },
-        Expression::ChainExpression(c) => match &c.expression {
-            ChainElement::CallExpression(call) => ValueExpr::Call {
-                callee: Box::new(lower_expr(&call.callee, text, scoping)),
-                type_args: Vec::new(),
-                args: Vec::new(),
-            },
-            ChainElement::TSNonNullExpression(nn) => {
-                ValueExpr::NonNull(Box::new(lower_expr(&nn.expression, text, scoping)))
-            }
-            ChainElement::StaticMemberExpression(m) => ValueExpr::Member {
-                object: Box::new(lower_expr(&m.object, text, scoping)),
-                key: MemberKeyIr::Static(m.property.name.as_str().to_owned()),
-            },
-            ChainElement::PrivateFieldExpression(m) => ValueExpr::Member {
-                object: Box::new(lower_expr(&m.object, text, scoping)),
-                key: MemberKeyIr::Static(format!("#{}", m.field.name.as_str())),
-            },
-            ChainElement::ComputedMemberExpression(m) => ValueExpr::Member {
-                object: Box::new(lower_expr(&m.object, text, scoping)),
-                key: lower_member_key_expr(&m.expression, text),
-            },
-        },
+        Expression::ChainExpression(c) => {
+            let inner = match &c.expression {
+                ChainElement::CallExpression(call) => ValueExpr::Call {
+                    callee: Box::new(lower_expr(&call.callee, text, scoping)),
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                },
+                ChainElement::TSNonNullExpression(nn) => {
+                    ValueExpr::NonNull(Box::new(lower_expr(&nn.expression, text, scoping)))
+                }
+                ChainElement::StaticMemberExpression(m) => ValueExpr::Member {
+                    object: Box::new(lower_expr(&m.object, text, scoping)),
+                    key: MemberKeyIr::Static(m.property.name.as_str().to_owned()),
+                },
+                ChainElement::PrivateFieldExpression(m) => ValueExpr::Member {
+                    object: Box::new(lower_expr(&m.object, text, scoping)),
+                    key: MemberKeyIr::Static(format!("#{}", m.field.name.as_str())),
+                },
+                ChainElement::ComputedMemberExpression(m) => ValueExpr::Member {
+                    object: Box::new(lower_expr(&m.object, text, scoping)),
+                    key: lower_member_key_expr(&m.expression, text),
+                },
+            };
+            ValueExpr::OptionalChain(Box::new(inner))
+        }
         Expression::ParenthesizedExpression(p) => lower_expr(&p.expression, text, scoping),
         Expression::TSInstantiationExpression(p) => lower_expr(&p.expression, text, scoping),
         Expression::TSNonNullExpression(p) => {
@@ -2113,6 +2187,9 @@ impl EvalType {
     }
 
     fn display_string(&self) -> Option<String> {
+        if matches!(self, Self::Function { ret, .. } if ret.is_unknown()) {
+            return None;
+        }
         let raw = self.format_inner();
         useful_type(&raw)
     }
@@ -2230,6 +2307,13 @@ fn useful_type(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_owned())
     }
+}
+
+struct CallEvalSite<'a> {
+    caller_mod: &'a ModuleId,
+    type_args: &'a [TypeExpr],
+    args: &'a [ValueExpr],
+    type_env: &'a HashMap<String, EvalType>,
 }
 
 struct WorkspaceEngine {
@@ -2738,20 +2822,47 @@ impl WorkspaceEngine {
                 EvalType::Object(members)
             }
             ValueExpr::Array(elems) => {
-                let evaluated: Vec<EvalType> = elems
-                    .iter()
-                    .map(|e| {
-                        let t = self.eval_value_expr(
-                            module_id,
-                            e,
-                            const_ctx,
-                            type_env,
-                            active,
-                            depth + 1,
-                        );
-                        if const_ctx { t } else { t.widen() }
-                    })
-                    .collect();
+                let mut evaluated: Vec<EvalType> = Vec::new();
+                for elem in elems {
+                    match elem {
+                        ArrayElemIr::Normal(e) => {
+                            let t = self.eval_value_expr(
+                                module_id,
+                                e,
+                                const_ctx,
+                                type_env,
+                                active,
+                                depth + 1,
+                            );
+                            evaluated.push(if const_ctx { t } else { t.widen() });
+                        }
+                        ArrayElemIr::Spread(e) => {
+                            let t = self.eval_value_expr(
+                                module_id,
+                                e,
+                                const_ctx,
+                                type_env,
+                                active,
+                                depth + 1,
+                            );
+                            match t {
+                                EvalType::Array(inner) => {
+                                    evaluated.push(if const_ctx { *inner } else { inner.widen() });
+                                }
+                                EvalType::Tuple(slots) => {
+                                    for slot in slots {
+                                        evaluated
+                                            .push(if const_ctx { slot } else { slot.widen() });
+                                    }
+                                }
+                                other if !other.is_unknown() => {
+                                    evaluated.push(if const_ctx { other } else { other.widen() });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 if const_ctx {
                     return EvalType::Tuple(evaluated);
                 }
@@ -2762,10 +2873,11 @@ impl WorkspaceEngine {
                 if evaluated.iter().all(|t| t.format_inner() == first_fmt) {
                     EvalType::Array(Box::new(evaluated.into_iter().next().unwrap()))
                 } else {
-                    EvalType::Array(Box::new(EvalType::Union(evaluated)))
+                    EvalType::Array(Box::new(merge_types(evaluated)))
                 }
             }
             ValueExpr::Function {
+                is_async,
                 type_params,
                 params,
                 explicit_return,
@@ -2782,10 +2894,23 @@ impl WorkspaceEngine {
                         )
                     })
                     .collect();
-                let ret = if let Some(ret_ir) = explicit_return {
+                let raw_ret = if let Some(ret_ir) = explicit_return {
                     self.eval_type_expr(module_id, ret_ir, type_env, active, depth + 1)
                 } else {
                     self.infer_return_exprs(module_id, return_exprs, type_env, active, depth + 1)
+                };
+                let ret = if *is_async
+                    && explicit_return.is_none()
+                    && !raw_ret.is_unknown()
+                    && !matches!(&raw_ret, EvalType::NamedRef { display, .. } if display == "Promise")
+                {
+                    EvalType::NamedRef {
+                        display: "Promise".to_owned(),
+                        target: None,
+                        type_args: vec![raw_ret],
+                    }
+                } else {
+                    raw_ret
                 };
                 EvalType::Function {
                     type_params: type_params.clone(),
@@ -2796,6 +2921,15 @@ impl WorkspaceEngine {
                     } else {
                         None
                     },
+                }
+            }
+            ValueExpr::OptionalChain(inner) => {
+                let t =
+                    self.eval_value_expr(module_id, inner, const_ctx, type_env, active, depth + 1);
+                if t.is_unknown() {
+                    EvalType::Unknown
+                } else {
+                    merge_types(vec![t, EvalType::Primitive("undefined".to_owned())])
                 }
             }
             ValueExpr::Call {
@@ -2811,9 +2945,24 @@ impl WorkspaceEngine {
                     active,
                     depth + 1,
                 );
-                self.eval_call_return(
-                    module_id, &callee_ty, type_args, args, type_env, active, depth + 1,
-                )
+                if callee_ty.is_unknown()
+                    && let ValueExpr::UnresolvedIdent(builtin) = callee.as_ref()
+                {
+                    match builtin.as_str() {
+                        "BigInt" => return EvalType::Primitive("bigint".to_owned()),
+                        "String" => return EvalType::Primitive("string".to_owned()),
+                        "Number" => return EvalType::Primitive("number".to_owned()),
+                        "Boolean" => return EvalType::Primitive("boolean".to_owned()),
+                        _ => {}
+                    }
+                }
+                let site = CallEvalSite {
+                    caller_mod: module_id,
+                    type_args,
+                    args,
+                    type_env,
+                };
+                self.eval_call_return(&site, &callee_ty, active, depth + 1)
             }
             ValueExpr::New { callee, type_args } => {
                 let callee_ty = self.eval_value_expr(
@@ -2895,8 +3044,14 @@ impl WorkspaceEngine {
                 UnaryOpIr::Typeof => EvalType::Primitive("string".to_owned()),
                 UnaryOpIr::Void => EvalType::Primitive("undefined".to_owned()),
                 UnaryOpIr::Numeric => {
-                    let _ = arg;
-                    EvalType::Primitive("number".to_owned())
+                    let arg_ty = self
+                        .eval_value_expr(module_id, arg, false, type_env, active, depth + 1)
+                        .widen();
+                    if matches!(&arg_ty, EvalType::Primitive(s) if s == "bigint") {
+                        EvalType::Primitive("bigint".to_owned())
+                    } else {
+                        EvalType::Primitive("number".to_owned())
+                    }
                 }
             },
             ValueExpr::Binary { op, left, right } => match op {
@@ -2982,11 +3137,8 @@ impl WorkspaceEngine {
 
     fn eval_call_return(
         &mut self,
-        caller_mod: &ModuleId,
+        site: &CallEvalSite<'_>,
         callee_ty: &EvalType,
-        type_args: &[TypeExpr],
-        args: &[ValueExpr],
-        type_env: &HashMap<String, EvalType>,
         active: &mut HashSet<(ModuleId, usize)>,
         depth: usize,
     ) -> EvalType {
@@ -3000,11 +3152,16 @@ impl WorkspaceEngine {
                 if type_params.is_empty() {
                     return (**ret).clone();
                 }
-                let mut sub_env = type_env.clone();
+                let mut sub_env = site.type_env.clone();
                 for (i, tp) in type_params.iter().enumerate() {
-                    if let Some(explicit_arg) = type_args.get(i) {
-                        let ev =
-                            self.eval_type_expr(caller_mod, explicit_arg, type_env, active, depth + 1);
+                    if let Some(explicit_arg) = site.type_args.get(i) {
+                        let ev = self.eval_type_expr(
+                            site.caller_mod,
+                            explicit_arg,
+                            site.type_env,
+                            active,
+                            depth + 1,
+                        );
                         sub_env.insert(tp.clone(), ev);
                     }
                 }
@@ -3012,10 +3169,17 @@ impl WorkspaceEngine {
                     if let Some(EvalType::NamedRef { display, .. }) = param_ty
                         && type_params.contains(display)
                         && !sub_env.contains_key(display)
-                        && let Some(arg_expr) = args.get(i)
+                        && let Some(arg_expr) = site.args.get(i)
                     {
                         let arg_ty = self
-                            .eval_value_expr(caller_mod, arg_expr, false, type_env, active, depth + 1)
+                            .eval_value_expr(
+                                site.caller_mod,
+                                arg_expr,
+                                false,
+                                site.type_env,
+                                active,
+                                depth + 1,
+                            )
                             .widen();
                         if !arg_ty.is_unknown() {
                             sub_env.insert(display.clone(), arg_ty);
@@ -3039,9 +3203,7 @@ impl WorkspaceEngine {
                 // Calling an interface/type alias with a call signature or function alias.
                 let expanded = self.expand_named_type(m, *sym, active, depth + 1);
                 if matches!(expanded, EvalType::Function { .. }) {
-                    self.eval_call_return(
-                        caller_mod, &expanded, type_args, args, type_env, active, depth + 1,
-                    )
+                    self.eval_call_return(site, &expanded, active, depth + 1)
                 } else {
                     EvalType::Unknown
                 }
@@ -3457,10 +3619,10 @@ fn read_utf8_file(path: &Path) -> Option<String> {
 enum BackingMode {
     Single {
         virtual_name: String,
-        source_text: String,
+        source_text: Mutex<String>,
     },
     Diff {
-        diff_text: String,
+        diff_text: Mutex<String>,
         maps: Arc<dyn DiffOffsetMap>,
     },
 }
@@ -3470,6 +3632,7 @@ pub struct TypeScriptSemantics {
     backing: BackingMode,
     engine: Mutex<Option<WorkspaceEngine>>,
     lsp_fallback: Option<LspSemantics>,
+    disposed: AtomicBool,
 }
 
 /// Create a lazy TypeScript semantic service for `text`.
@@ -3484,10 +3647,11 @@ pub fn create_semantics(text: &str, options: &SemanticsOptions) -> Option<Box<dy
         options: options.clone(),
         backing: BackingMode::Single {
             virtual_name,
-            source_text: text.to_owned(),
+            source_text: Mutex::new(text.to_owned()),
         },
         engine: Mutex::new(None),
         lsp_fallback,
+        disposed: AtomicBool::new(false),
     }))
 }
 
@@ -3510,11 +3674,12 @@ pub fn create_diff_semantics(
     Some(Box::new(TypeScriptSemantics {
         options: options.clone(),
         backing: BackingMode::Diff {
-            diff_text: diff_text.to_owned(),
+            diff_text: Mutex::new(diff_text.to_owned()),
             maps,
         },
         engine: Mutex::new(None),
         lsp_fallback,
+        disposed: AtomicBool::new(false),
     }))
 }
 
@@ -3527,7 +3692,7 @@ impl TypeScriptSemantics {
                 BackingMode::Single {
                     virtual_name,
                     source_text,
-                } => Some((virtual_name.clone(), source_text.clone())),
+                } => Some((virtual_name.clone(), source_text.lock().unwrap().clone())),
                 BackingMode::Diff { .. } => None,
             };
             WorkspaceEngine::new(config, virtual_file)
@@ -3542,7 +3707,8 @@ impl TypeScriptSemantics {
     ) -> Option<(ModuleId, usize)> {
         match &self.backing {
             BackingMode::Single { source_text, .. } => {
-                (offset < source_text.len()).then_some((ModuleId::Virtual, offset))
+                let len = source_text.lock().unwrap().len();
+                (offset < len).then_some((ModuleId::Virtual, offset))
             }
             BackingMode::Diff { maps, .. } => {
                 let FileLocation {
@@ -3583,7 +3749,8 @@ impl Semantics for TypeScriptSemantics {
             for decl in decls {
                 match (&self.backing, &decl.module_id) {
                     (BackingMode::Single { source_text, .. }, ModuleId::Virtual) => {
-                        let (line, col, preview) = line_and_preview(source_text, decl.offset);
+                        let current = source_text.lock().unwrap();
+                        let (line, col, preview) = line_and_preview(&current, decl.offset);
                         out.push(DefTarget {
                             name: decl.name,
                             blob_offset: Some(decl.offset),
@@ -3636,7 +3803,8 @@ impl Semantics for TypeScriptSemantics {
                         });
 
                         if let Some(blob_offset) = mapped_blob {
-                            let (line, col, preview) = line_and_preview(diff_text, blob_offset);
+                            let current = diff_text.lock().unwrap();
+                            let (line, col, preview) = line_and_preview(&current, blob_offset);
                             out.push(DefTarget {
                                 name: decl.name,
                                 blob_offset: Some(blob_offset),
@@ -3685,21 +3853,58 @@ impl Semantics for TypeScriptSemantics {
                 .get_module(&ModuleId::Real(real))
                 .map(|m| m.text.clone())
         })?;
-        Some(crate::languages::typescript::parse::parse_document(&content, Some(file_path)).lines)
+        let lang = lookup_language_for_file(Some(file_path));
+        Some(lang.parse_document(&content, Some(file_path), false).lines)
     }
 
     fn prewarm(&self) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
         self.with_engine(|engine| {
             if matches!(self.backing, BackingMode::Single { .. }) {
                 let _ = engine.get_module(&ModuleId::Virtual);
             }
         });
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(ref lsp) = self.lsp_fallback {
             lsp.prewarm();
         }
     }
 
+    fn notify_text_changed(&self, new_text: &str) {
+        let changed = match &self.backing {
+            BackingMode::Single { source_text, .. } => {
+                let mut cur = source_text.lock().unwrap();
+                if *cur == new_text {
+                    false
+                } else {
+                    *cur = new_text.to_owned();
+                    true
+                }
+            }
+            BackingMode::Diff { diff_text, .. } => {
+                let mut cur = diff_text.lock().unwrap();
+                if *cur == new_text {
+                    false
+                } else {
+                    *cur = new_text.to_owned();
+                    true
+                }
+            }
+        };
+        if changed {
+            *self.engine.lock().unwrap() = None;
+        }
+        if let Some(ref lsp) = self.lsp_fallback {
+            lsp.notify_text_changed(new_text);
+        }
+    }
+
     fn dispose(&self) {
+        self.disposed.store(true, Ordering::Release);
         if let Some(ref lsp) = self.lsp_fallback {
             lsp.dispose();
         }
@@ -4081,5 +4286,317 @@ mod tests {
             defs[0].blob_offset,
             Some(header.len() + file_content.find("base").unwrap())
         );
+    }
+
+    #[test]
+    fn infers_async_returns_bigint_array_spread_and_optional_chaining() {
+        let tmp = TempDir::new();
+        let src = concat!(
+            "async function f() { return 42; }\n",
+            "function g() { return 42; }\n",
+            "const promised = f();\n",
+            "const direct = g();\n",
+            "const big = BigInt(1);\n",
+            "const num = Number(1);\n",
+            "const nums = [1, 2];\n",
+            "const spreadNums = [...nums];\n",
+            "const mixedSpread = [...nums, \"x\"];\n",
+            "const user: { name: string } = { name: \"Ada\" };\n",
+            "const optName = user?.name;\n",
+            "const reqName = user.name;\n",
+        );
+        let doc = parse_document(src, None);
+        let sem = create_semantics(src, &opts(tmp.cwd())).unwrap();
+
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "f")),
+            Some("() => Promise<number>".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "g")),
+            Some("() => number".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "promised")),
+            Some("Promise<number>".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "direct")),
+            Some("number".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "big")),
+            Some("bigint".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "num")),
+            Some("number".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "spreadNums")),
+            Some("number[]".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "mixedSpread")),
+            Some("(number | string)[]".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "optName")),
+            Some("string | undefined".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "reqName")),
+            Some("string".to_owned())
+        );
+    }
+
+    #[test]
+    fn resolves_bare_at_wildcard_tsconfig_paths_and_invalidates_on_text_change() {
+        let proj = TempDir::new();
+        fs::write(
+            proj.path.join("tsconfig.json"),
+            "{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@*\": [\"src/*\"]\n    }\n  }\n}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.path.join("src")).unwrap();
+        fs::write(
+            proj.path.join("src/metrics.ts"),
+            "export const count: number = 7;\n",
+        )
+        .unwrap();
+
+        let initial = concat!(
+            "import { count } from \"@metrics\";\n",
+            "import { ghost } from \"@missing\";\n",
+            "const found = count;\n",
+            "const missing = ghost;\n",
+            "const constVal = 10;\n",
+            "let localVal = 10;\n",
+            "const current = localVal;\n",
+        );
+        let doc1 = parse_document(initial, None);
+        let sem = create_semantics(initial, &opts(proj.cwd())).unwrap();
+
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc1, "found")),
+            Some("number".to_owned())
+        );
+        assert_eq!(sem.type_at(name_offset_of(&doc1, "missing")), None);
+        assert!(sem.definition_of(initial.rfind("ghost").unwrap()).is_empty());
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc1, "constVal")),
+            Some("10".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc1, "current")),
+            Some("number".to_owned())
+        );
+
+        let updated = concat!(
+            "// updated buffer\n",
+            "let localVal = \"updated\";\n",
+            "const current = localVal;\n",
+        );
+        sem.notify_text_changed(updated);
+        let doc2 = parse_document(updated, None);
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc2, "current")),
+            Some("string".to_owned())
+        );
+        let defs = sem.definition_of(updated.rfind("localVal").unwrap());
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].blob_offset, Some(updated.find("localVal").unwrap()));
+        assert_eq!(defs[0].line, 1);
+        assert_eq!(sem.type_at(updated.len() + 50), None);
+    }
+
+    #[test]
+    fn resolves_tsconfig_wildcard_slash_remainders_stem_prefixes_and_rejects_traversal() {
+        let outer = TempDir::new();
+        let monorepo = outer.path.join("monorepo");
+        let app_pkg = monorepo.join("packages/app");
+        let shared_src = monorepo.join("packages/shared/src");
+        fs::create_dir_all(app_pkg.join("src/icon-")).unwrap();
+        fs::create_dir_all(app_pkg.join("@")).unwrap();
+        fs::create_dir_all(&shared_src).unwrap();
+        fs::write(monorepo.join(".git"), "").unwrap();
+
+        let abs_icon_prefix = format!("{}/src/icon-*", app_pkg.to_string_lossy());
+        fs::write(
+            app_pkg.join("tsconfig.json"),
+            format!(
+                concat!(
+                    "{{\n",
+                    "  \"compilerOptions\": {{\n",
+                    "    \"baseUrl\": \"src\",\n",
+                    "    \"paths\": {{\n",
+                    "      \"@*\": [\"*\"],\n",
+                    "      \"@shared/*\": [\"../../shared/src/*\"],\n",
+                    "      \"@escape/*\": [\"../../../../outside/*\"],\n",
+                    "      \"icon-*\": [{:?}],\n",
+                    "      \"dot-*\": [\"./.*\"]\n",
+                    "    }}\n",
+                    "  }}\n",
+                    "}}\n",
+                ),
+                abs_icon_prefix
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app_pkg.join("src/utils.ts"),
+            "export function formatLabel(n: number): string { return String(n); }\n",
+        )
+        .unwrap();
+        fs::write(
+            app_pkg.join("src/icon-alert.ts"),
+            "export const alertSeverity: number = 3;\n",
+        )
+        .unwrap();
+        fs::write(
+            shared_src.join("math.ts"),
+            "export const sharedAnswer: number = 42;\n",
+        )
+        .unwrap();
+        fs::write(
+            app_pkg.join("outside.ts"),
+            "export const insideRootDecoy: boolean = true;\n",
+        )
+        .unwrap();
+        fs::create_dir_all(outer.path.join("outside")).unwrap();
+        fs::write(
+            outer.path.join("outside/secret.ts"),
+            "export const externalSecret: boolean = true;\n",
+        )
+        .unwrap();
+
+        let blob = concat!(
+            "import { formatLabel } from \"@/utils\";\n",
+            "import { alertSeverity } from \"icon-alert\";\n",
+            "import { sharedAnswer } from \"@shared/math\";\n",
+            "import { insideRootDecoy } from \"@/../outside\";\n",
+            "import { insideRootDecoy as dotDecoy } from \"dot-./outside\";\n",
+            "import { externalSecret } from \"@escape/secret\";\n",
+            "import { formatLabel as badSlash } from \"@\\\\utils\";\n",
+            "const label = formatLabel(7);\n",
+            "const severity = alertSeverity;\n",
+            "const shared = sharedAnswer;\n",
+            "const escaped = insideRootDecoy;\n",
+            "const dotted = dotDecoy;\n",
+            "const external = externalSecret;\n",
+            "const slashed = badSlash(7);\n",
+        );
+        let doc = parse_document(blob, None);
+        let sem = create_semantics(blob, &opts(app_pkg.to_string_lossy().into_owned())).unwrap();
+
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "label")),
+            Some("string".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "severity")),
+            Some("number".to_owned())
+        );
+        assert_eq!(
+            sem.type_at(name_offset_of(&doc, "shared")),
+            Some("number".to_owned())
+        );
+        assert_eq!(sem.type_at(name_offset_of(&doc, "escaped")), None);
+        assert_eq!(sem.type_at(name_offset_of(&doc, "dotted")), None);
+        assert_eq!(sem.type_at(name_offset_of(&doc, "external")), None);
+        assert_eq!(sem.type_at(name_offset_of(&doc, "slashed")), None);
+
+        // Subpackage without `baseUrl` resolves `"@shared/*": ["../shared/src/*"]` across packages.
+        let web_pkg = monorepo.join("packages/web");
+        fs::create_dir_all(&web_pkg).unwrap();
+        fs::write(
+            web_pkg.join("tsconfig.json"),
+            "{\"compilerOptions\":{\"paths\":{\"@shared/*\":[\"../shared/src/*\"]}}}\n",
+        )
+        .unwrap();
+        let web_blob = "import { sharedAnswer } from \"@shared/math\";\nconst v = sharedAnswer;\n";
+        let web_doc = parse_document(web_blob, None);
+        let web_sem = create_semantics(web_blob, &opts(web_pkg.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(
+            web_sem.type_at(name_offset_of(&web_doc, "v")),
+            Some("number".to_owned())
+        );
+
+        let util_defs = sem.definition_of(blob.rfind("formatLabel(7)").unwrap());
+        assert_eq!(util_defs.len(), 1);
+        assert!(util_defs[0].file_path.as_deref().unwrap().ends_with("src/utils.ts"));
+
+        let icon_defs = sem.definition_of(blob.rfind("alertSeverity;").unwrap());
+        assert_eq!(icon_defs.len(), 1);
+        assert!(icon_defs[0].file_path.as_deref().unwrap().ends_with("src/icon-alert.ts"));
+
+        let shared_defs = sem.definition_of(blob.rfind("sharedAnswer;").unwrap());
+        assert_eq!(shared_defs.len(), 1);
+        assert!(shared_defs[0].file_path.as_deref().unwrap().ends_with("shared/src/math.ts"));
+
+        assert!(sem.definition_of(blob.rfind("insideRootDecoy;").unwrap()).is_empty());
+        assert!(sem.definition_of(blob.rfind("dotDecoy;").unwrap()).is_empty());
+        assert!(sem.definition_of(blob.rfind("externalSecret;").unwrap()).is_empty());
+        assert!(sem.definition_of(blob.rfind("badSlash(7)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn discover_config_stops_at_home_and_canonicalized_temp_boundaries_including_step_zero() {
+        let tmp = TempDir::new();
+        let fake_outer = tmp.path.join("outer");
+        let fake_home = fake_outer.join("home");
+        let fake_temp = fake_outer.join("temp");
+        let nested_in_home = fake_home.join("scratch/sub");
+        fs::create_dir_all(&nested_in_home).unwrap();
+        fs::create_dir_all(&fake_temp).unwrap();
+
+        fs::write(fake_outer.join(".git"), "").unwrap();
+        fs::write(
+            fake_home.join(".git"),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join("tsconfig.json"),
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@home/*\":[\"lib/*\"]}}}",
+        )
+        .unwrap();
+        fs::write(
+            fake_temp.join("deno.json"),
+            "{\"imports\":{\"@tmp\":\"./tmp.ts\"}}",
+        )
+        .unwrap();
+
+        let at_home = discover_config_with_boundaries(
+            &fake_home,
+            Some(&fake_home),
+            Some(&fake_temp),
+        );
+        assert_eq!(at_home.root, fake_home);
+        assert!(at_home.import_map.is_empty());
+        assert!(at_home.prefix_maps.is_empty());
+        assert!(at_home.base_urls.is_empty());
+
+        let at_temp = discover_config_with_boundaries(
+            &fake_temp,
+            Some(&fake_home),
+            Some(&fake_temp),
+        );
+        assert_eq!(at_temp.root, fake_temp);
+        assert!(at_temp.import_map.is_empty());
+
+        let under_home = discover_config_with_boundaries(
+            &nested_in_home,
+            Some(&fake_home),
+            Some(&fake_temp),
+        );
+        assert_eq!(under_home.root, nested_in_home);
+        assert!(under_home.prefix_maps.is_empty());
+
+        let canonical_sub = fs::canonicalize(&tmp.path).unwrap().join("canon_sub");
+        fs::create_dir_all(&canonical_sub).unwrap();
+        let canon_cfg = discover_config(canonical_sub.to_str().unwrap());
+        assert_eq!(canon_cfg.root, canonical_sub);
+        assert!(canon_cfg.import_map.is_empty());
     }
 }

@@ -99,6 +99,20 @@ fn index_re() -> &'static Regex {
     })
 }
 
+pub(crate) fn strip_first_char(s: &str) -> &str {
+    let mut chars = s.chars();
+    chars.next();
+    chars.as_str()
+}
+
+pub(crate) fn side_start(start: usize, count: usize) -> usize {
+    if count == 0 {
+        start
+    } else {
+        start.saturating_sub(1)
+    }
+}
+
 fn clean(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
@@ -165,10 +179,6 @@ pub fn detect_diff(text: &str) -> Option<DiffModel> {
     Some(model)
 }
 
-pub fn looks_like_diff(text: &str) -> bool {
-    detect_diff(text).is_some()
-}
-
 pub fn parse_diff(text: &str) -> Option<DiffModel> {
     let raw: Vec<&str> = text.split('\n').collect();
     let mut lines = vec![DiffLine::other(); raw.len()];
@@ -207,7 +217,7 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
     while i < raw.len() {
         let line = clean(raw[i]);
 
-        if line.starts_with("diff --git ") {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
             close_file(&mut file, &mut files);
             let mut open = OpenFile {
                 old_path: None,
@@ -219,7 +229,10 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
                 end_line: i,
                 combined: false,
             };
-            if let Some(caps) = diff_git_re().captures(line) {
+            if let Some((old_p, new_p)) = parse_diff_git_paths(rest) {
+                open.old_path = Some(old_p);
+                open.new_path = Some(new_p);
+            } else if let Some(caps) = diff_git_re().captures(line) {
                 open.old_path = Some(caps[1].to_owned());
                 open.new_path = Some(caps[2].to_owned());
             }
@@ -283,6 +296,16 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
             if let Some(caps) = index_re().captures(line) {
                 open.old_object = Some(caps[1].to_owned());
                 open.new_object = Some(caps[2].to_owned());
+            } else if let Some(from) = line
+                .strip_prefix("rename from ")
+                .or_else(|| line.strip_prefix("copy from "))
+            {
+                open.old_path = Some(decode_meta_path(from));
+            } else if let Some(to) = line
+                .strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                open.new_path = Some(decode_meta_path(to));
             }
             lines[i] = DiffLine::meta();
             open.end_line = i;
@@ -400,14 +423,63 @@ fn strip_side(path: &str) -> Option<String> {
     Some(decoded)
 }
 
+fn decode_meta_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') {
+        decode_c_style(trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn take_c_quoted_token(s: &str) -> Option<(String, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let decoded = decode_c_style(&s[..=i]);
+                return Some((decoded, &s[i + 1..]));
+            }
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_diff_git_paths(rest: &str) -> Option<(String, String)> {
+    let trimmed = rest.trim();
+    if !trimmed.contains('"') {
+        return None;
+    }
+    let (old_raw, after_old) = if trimmed.starts_with('"') {
+        take_c_quoted_token(trimmed)?
+    } else {
+        let sp = trimmed.find(' ')?;
+        (trimmed[..sp].to_owned(), &trimmed[sp..])
+    };
+    let after_old = after_old.trim_start();
+    let (new_raw, tail) = if after_old.starts_with('"') {
+        take_c_quoted_token(after_old)?
+    } else {
+        (after_old.to_owned(), "")
+    };
+    if !tail.trim().is_empty() {
+        return None;
+    }
+    let old_clean = old_raw.strip_prefix("a/").unwrap_or(&old_raw).to_owned();
+    let new_clean = new_raw.strip_prefix("b/").unwrap_or(&new_raw).to_owned();
+    Some((old_clean, new_clean))
+}
+
 pub fn decode_c_style(quoted: &str) -> String {
     let fallback = || {
-        quoted
-            .strip_prefix('"')
-            .unwrap_or(quoted)
-            .strip_suffix('"')
-            .unwrap_or(quoted)
-            .to_owned()
+        let s = quoted.strip_prefix('"').unwrap_or(quoted);
+        s.strip_suffix('"').unwrap_or(s).to_owned()
     };
     let bytes = quoted.as_bytes();
     if bytes.first() != Some(&b'"') {
@@ -495,5 +567,12 @@ mod tests {
     fn decodes_octal_c_style_quoted_paths() {
         // UTF-8 for "café.rs": é = 0xc3 0xa9 = \303\251
         assert_eq!(decode_c_style(r#""a/caf\303\251.rs""#), "a/café.rs");
+        assert_eq!(decode_c_style(r#""unterminated"#), "unterminated");
+
+        let rename_only = "diff --git \"a/caf\\303\\251.rs\" \"b/na\\303\\257ve.rs\"\nsimilarity index 100%\nrename from \"caf\\303\\251.rs\"\nrename to \"na\\303\\257ve.rs\"\n";
+        let model = detect_diff(rename_only).expect("detect c-quoted rename diff");
+        assert_eq!(model.files.len(), 1);
+        assert_eq!(model.files[0].old_path.as_deref(), Some("café.rs"));
+        assert_eq!(model.files[0].new_path.as_deref(), Some("naïve.rs"));
     }
 }

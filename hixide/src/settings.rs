@@ -226,16 +226,17 @@ mod tests {
 
     impl TempRepo {
         fn new() -> Self {
-            let unique = format!(
-                "hixide-settings-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("system time")
-                    .as_nanos()
-            );
-            let raw_root = std::env::temp_dir().join(unique);
-            fs::create_dir_all(&raw_root).expect("create temp root");
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let raw_root = loop {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!(
+                    "hixide-settings-test-{}-{n}",
+                    std::process::id()
+                ));
+                if fs::create_dir(&candidate).is_ok() {
+                    break candidate;
+                }
+            };
             let root = fs::canonicalize(&raw_root).expect("canonicalize temp root");
             let global_config = root.join("gitconfig");
             fs::write(&global_config, "").expect("write empty global config");

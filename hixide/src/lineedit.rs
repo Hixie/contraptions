@@ -201,7 +201,7 @@ mod tests {
             alt: true,
             ..Key::default()
         };
-        assert_eq!(edited("relay.example:8081", &[alt_bs.clone()], 10).value(), "relay.example:");
+        assert_eq!(edited("relay.example:8081", std::slice::from_ref(&alt_bs), 10).value(), "relay.example:");
         assert_eq!(edited("relay.example: ", &[alt_bs], 10).value(), "relay.");
 
         let mut sel = LineEdit::new("old:1");

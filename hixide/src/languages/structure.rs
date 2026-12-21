@@ -81,42 +81,6 @@ pub struct TreeEntry {
     pub children: Vec<TreeEntry>,
 }
 
-impl Clone for TreeEntry {
-    fn clone(&self) -> Self {
-        enum Step<'a> {
-            Enter(&'a TreeEntry),
-            Leave(usize),
-        }
-
-        let mut steps = vec![Step::Enter(self)];
-        let mut built: Vec<TreeEntry> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(item) => {
-                    built.push(TreeEntry {
-                        entry: item.entry.clone(),
-                        children: Vec::with_capacity(item.children.len()),
-                    });
-                    if !item.children.is_empty() {
-                        steps.push(Step::Leave(item.children.len()));
-                        for child in item.children.iter().rev() {
-                            steps.push(Step::Enter(child));
-                        }
-                    }
-                }
-                Step::Leave(count) => {
-                    let split = built.len() - count;
-                    let children = built.split_off(split);
-                    if let Some(parent) = built.last_mut() {
-                        parent.children = children;
-                    }
-                }
-            }
-        }
-        built.pop().expect("cloned root TreeEntry")
-    }
-}
-
 impl Drop for TreeEntry {
     fn drop(&mut self) {
         if self.children.is_empty() {

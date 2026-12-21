@@ -226,3 +226,144 @@ pub fn remap_structure(mut ctx: HunkStructureContext<'_>) -> Vec<StructureNode> 
 
     built
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use crate::lines::{CodePointColumns, compute_line_starts};
+    use crate::model::Document;
+
+    fn node(
+        kind: StructureKind,
+        name: Option<&str>,
+        name_offset: Option<usize>,
+        lines: (usize, usize),
+        offsets: (usize, usize),
+        children: Vec<StructureNode>,
+    ) -> StructureNode {
+        StructureNode {
+            kind,
+            label: name.unwrap_or(kind.as_str()).to_owned(),
+            name: name.map(str::to_owned),
+            name_offset,
+            start_line: lines.0,
+            end_line: lines.1,
+            start_col: 0,
+            end_col: 0,
+            start_offset: offsets.0,
+            end_offset: offsets.1,
+            depth: 0,
+            children,
+            meta: None,
+            ast_kinds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn remaps_visible_nodes_across_diff_markers_and_bom_while_dropping_unmapped_nodes() {
+        let source_text = "fn alpha() {\n    let x = 1;\n}\nfn hidden() {}\n";
+        let source_starts = compute_line_starts(source_text);
+
+        let same_span_alias = node(
+            StructureKind::Function,
+            Some("alpha_inner"),
+            Some(3),
+            (0, 2),
+            (0, 29),
+            vec![node(
+                StructureKind::Variable,
+                Some("x"),
+                Some(source_starts[1] + 8),
+                (1, 1),
+                (source_starts[1] + 4, source_starts[1] + 14),
+                Vec::new(),
+            )],
+        );
+        let alpha = node(
+            StructureKind::Function,
+            Some("alpha"),
+            Some(3),
+            (0, 2),
+            (0, 29),
+            vec![same_span_alias],
+        );
+        let wrapper = node(StructureKind::Node, None, None, (0, 2), (0, 29), vec![alpha]);
+
+        let mut literal_obj = node(
+            StructureKind::Node,
+            Some("cfg"),
+            None,
+            (1, 1),
+            (source_starts[1] + 12, source_starts[1] + 13),
+            Vec::new(),
+        );
+        literal_obj.ast_kinds = vec!["ObjectLiteralExpression".to_owned()];
+
+        let hidden = node(
+            StructureKind::Function,
+            Some("hidden"),
+            Some(source_starts[3] + 3),
+            (3, 3),
+            (source_starts[3], source_starts[3] + 14),
+            Vec::new(),
+        );
+        let partial_header_offscreen = node(
+            StructureKind::Function,
+            Some("partial"),
+            Some(source_starts[3] + 3),
+            (2, 3),
+            (source_starts[2], source_starts[3] + 14),
+            Vec::new(),
+        );
+
+        let mut doc = Document::plain(source_text);
+        doc.structure = vec![wrapper, literal_obj, hidden, partial_header_offscreen];
+
+        let diff_text = "@@ -1,0 +1,3 @@\n+\u{FEFF}fn alpha() {\n+    let x = 1;\n+}\n";
+        let diff_starts = compute_line_starts(diff_text);
+        let diff_cols = CodePointColumns::new(diff_text, diff_starts.clone());
+        let raw_lines: Vec<&str> = diff_text.split('\n').collect();
+
+        let mut line_to_diff = HashMap::new();
+        line_to_diff.insert(0, 1);
+        line_to_diff.insert(1, 2);
+        line_to_diff.insert(2, 3);
+
+        let mut definitions = HashMap::new();
+        let remapped = remap_structure(HunkStructureContext {
+            doc: &doc,
+            line_to_diff: &line_to_diff,
+            source_omits_utf8_bom: true,
+            source_line_starts: &source_starts,
+            hunk_end: 3,
+            diff_line_starts: &diff_starts,
+            diff_columns: &diff_cols,
+            raw_lines: &raw_lines,
+            definitions: &mut definitions,
+        });
+
+        assert_eq!(remapped.len(), 3);
+        let fn_node = &remapped[0];
+        assert_eq!(fn_node.name.as_deref(), Some("alpha"));
+        assert_eq!((fn_node.start_line, fn_node.end_line, fn_node.depth), (1, 3, 2));
+        // Line 1 in diff starts with `+\u{FEFF}` (1 + 3 = 4 bytes, 2 chars), so `fn` starts at col 2 and `alpha` at offset + 7.
+        assert_eq!(fn_node.start_col, 2);
+        assert_eq!(fn_node.name_offset, Some(diff_starts[1] + 4 + 3));
+        assert_eq!(fn_node.children.len(), 1);
+        assert_eq!(fn_node.children[0].name.as_deref(), Some("x"));
+        assert_eq!((fn_node.children[0].start_line, fn_node.children[0].depth), (2, 3));
+
+        // Literal-shape `Node` stays in the remapped tree, and `hidden` is excluded.
+        assert_eq!(remapped[1].name.as_deref(), Some("cfg"));
+        assert_eq!(remapped[2].name.as_deref(), Some("partial"));
+        assert_eq!(remapped[2].start_line, 3);
+        assert_eq!(remapped[2].end_line, 3);
+        assert_eq!(remapped[2].name_offset, None);
+
+        assert!(definitions.contains_key("alpha"));
+        assert!(definitions.contains_key("alpha_inner"));
+        assert!(definitions.contains_key("x"));
+        assert!(!definitions.contains_key("hidden"));
+    }
+}

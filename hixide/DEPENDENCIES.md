@@ -11,7 +11,7 @@ trees, and in-process symbol and type resolution run on the `oxc` crates
 (`oxc_allocator`, `oxc_ast`, `oxc_ast_visit`, `oxc_parser`, `oxc_semantic`,
 `oxc_span`, and `oxc_syntax`, locked at `0.152.0`) in
 `src/languages/typescript/parse.rs` and `src/languages/typescript/semantics.rs`.
-All seven `oxc_*` crates share internal syntax types, so update them to the same
+All seven `oxc_*` crates share internal syntax types. Update them to the same
 release version together. Run `cargo test --lib languages::typescript` after any
 update.
 
@@ -25,7 +25,7 @@ script and exposes a `LanguageFn` function pointer through
 - `tree-sitter-python` (`0.25.0`): parses both Python
   (`src/languages/treesitter/python.rs`) and Starlark
   (`src/languages/treesitter/starlark.rs`). Starlark adds its own highlight
-  patterns onto Python's grammar, so rolling `tree-sitter-python` requires
+  patterns onto Python's grammar. Updating `tree-sitter-python` requires
   running both the Python and Starlark tests.
 - `tree-sitter-rust` (`0.24.2`): Rust (`src/languages/treesitter/rust_lang.rs`).
 - `tree-sitter-go` (`0.25.0`): Go (`src/languages/treesitter/go_lang.rs`).
@@ -61,7 +61,7 @@ grammar.
 GitHub HTTPS requests (`src/github.rs`), TLS 1.3 connections to the webhook
 relay (`src/github_relay.rs`), and certificate-pinned TLS 1.3 connections to
 `touch-gate` (`src/touchgate.rs`) use `rustls` (`0.23`), `ring` (`0.17`), and
-`webpki-roots` (`1.0`). Compiling the TLS implementation into the
-binary keeps TLS behavior consistent across macOS and Linux. Raw terminal
-control, window-size `ioctl` queries, signal delivery, and `poll` multiplexing
-in `src/pager.rs` use `libc` (`0.2`).
+`webpki-roots` (`1.0`). Compiling the TLS implementation into the binary keeps
+TLS behavior consistent across macOS and Linux. Raw terminal control,
+window-size `ioctl` queries, signal delivery, and event multiplexing in
+`src/pager.rs` use `libc` (`0.2`).

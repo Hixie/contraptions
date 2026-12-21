@@ -543,14 +543,80 @@ pub(crate) fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Pure-Rust HTTPS 1.1 transport using the supplied `RootCertStore`.
+fn resolve_redirect_url(
+    base: &ParsedHttpsUrl,
+    location: &str,
+) -> Result<(String, bool), ServiceError> {
+    let loc = location.trim();
+    if loc.starts_with("https://") {
+        let next = parse_https_url(loc)?;
+        let same_origin =
+            next.host.eq_ignore_ascii_case(&base.host) && next.port == base.port;
+        return Ok((loc.to_owned(), same_origin));
+    }
+    if loc.starts_with("http://") {
+        return Err(ServiceError::Other(format!(
+            "Refusing plain-HTTP redirect target: {loc}"
+        )));
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        return Ok((format!("https://{}{loc}", base.host_header), true));
+    }
+    Err(ServiceError::Other(format!(
+        "Unsupported redirect Location header: {loc}"
+    )))
+}
+
+/// Pure-Rust HTTPS 1.1 transport using the supplied `RootCertStore`, following up to five
+/// `301`, `302`, `303`, `307`, and `308` redirects over HTTPS.
 pub fn https_send_with_roots(
     request: &HttpRequest,
     roots: Arc<rustls::RootCertStore>,
     cancel: &CancelToken,
 ) -> Result<HttpResponse, ServiceError> {
+    const MAX_REDIRECTS: usize = 5;
+    let mut current = request.clone();
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let parsed = parse_https_url(&current.url)?;
+        let (response, location) =
+            https_send_once(&current, &parsed, Arc::clone(&roots), cancel)?;
+        if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let Some(ref loc) = location else {
+            return Ok(response);
+        };
+        let (next_url, same_origin) = resolve_redirect_url(&parsed, loc)?;
+        current.url = next_url;
+        if !same_origin {
+            current
+                .headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        }
+        if matches!(response.status, 301..=303)
+            && !matches!(current.method.as_str(), "GET" | "HEAD")
+        {
+            current.method = "GET".to_owned();
+            current.body = None;
+            current
+                .headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        }
+    }
+
+    Err(ServiceError::Other(
+        "Too many HTTP redirects from GitHub.".to_owned(),
+    ))
+}
+
+fn https_send_once(
+    request: &HttpRequest,
+    parsed: &ParsedHttpsUrl,
+    roots: Arc<rustls::RootCertStore>,
+    cancel: &CancelToken,
+) -> Result<(HttpResponse, Option<String>), ServiceError> {
     cancel.check().map_err(ServiceError::Aborted)?;
-    let parsed = parse_https_url(&request.url)?;
 
     let config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
@@ -619,10 +685,11 @@ pub fn https_send_with_roots(
     stream.write_all(&wire).map_err(map_io_err)?;
     stream.flush().map_err(map_io_err)?;
 
-    let response = read_http_response(&mut stream, &request.method).map_err(map_io_err)?;
+    let (response, location) =
+        read_http_response(&mut stream, &request.method).map_err(map_io_err)?;
     let _ = stream.sock.shutdown(Shutdown::Both);
     cancel.check().map_err(ServiceError::Aborted)?;
-    Ok(response)
+    Ok((response, location))
 }
 
 struct HttpBuffer<'a, R> {
@@ -731,7 +798,10 @@ impl<'a, R: Read> HttpBuffer<'a, R> {
     }
 }
 
-fn read_http_response<R: Read>(reader: &mut R, request_method: &str) -> io::Result<HttpResponse> {
+fn read_http_response<R: Read>(
+    reader: &mut R,
+    request_method: &str,
+) -> io::Result<(HttpResponse, Option<String>)> {
     let mut http = HttpBuffer::new(reader);
     let (status, headers) = loop {
         let block = http.read_header_block()?;
@@ -823,10 +893,14 @@ fn read_http_response<R: Read>(reader: &mut R, request_method: &str) -> io::Resu
         http.read_to_eof()?
     };
 
-    Ok(HttpResponse {
-        status,
-        body: String::from_utf8_lossy(&body_bytes).into_owned(),
-    })
+    let location = headers.get("location").cloned();
+    Ok((
+        HttpResponse {
+            status,
+            body: String::from_utf8_lossy(&body_bytes).into_owned(),
+        },
+        location,
+    ))
 }
 
 fn encode_uri_component(input: &str) -> String {
@@ -1063,7 +1137,7 @@ pub fn github_api_with_transport(token: TokenSource, send: HttpTransport) -> Git
 /// Resolve the GitHub bearer token from the process environment (`GH_TOKEN` or `GITHUB_TOKEN`)
 /// or `gh auth token`.
 pub fn github_token() -> io::Result<Option<String>> {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env = crate::gitenv::current_env_map();
     github_token_with(&env, "gh")
 }
 
@@ -1745,25 +1819,272 @@ pub(crate) mod tests {
     #[test]
     fn http11_response_parser_decodes_content_length_chunked_100_continue_and_eof() {
         let raw_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"merged\":true}extra";
-        let resp_cl = read_http_response(&mut &raw_cl[..], "PUT").unwrap();
+        let (resp_cl, loc_cl) = read_http_response(&mut &raw_cl[..], "PUT").unwrap();
         assert_eq!(resp_cl.status, 200);
         assert_eq!(resp_cl.body, r#"{"merged":true}"#);
+        assert_eq!(loc_cl, None);
 
         let raw_chunked = concat!(
             "HTTP/1.1 100 Continue\r\n\r\n",
-            "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 201 Created\r\nLocation: https://api.github.com/repositories/1/pulls/2\r\nTransfer-Encoding: chunked\r\n\r\n",
             "7;ext=1\r\n{\"id\":1\r\n",
             "1\r\n}\r\n",
             "0\r\nX-Trailer: done\r\n\r\n"
         );
-        let resp_ch = read_http_response(&mut raw_chunked.as_bytes(), "POST").unwrap();
+        let (resp_ch, loc_ch) = read_http_response(&mut raw_chunked.as_bytes(), "POST").unwrap();
         assert_eq!(resp_ch.status, 201);
         assert_eq!(resp_ch.body, r#"{"id":1}"#);
+        assert_eq!(
+            loc_ch.as_deref(),
+            Some("https://api.github.com/repositories/1/pulls/2")
+        );
 
         let raw_eof = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nBad gateway\n";
-        let resp_eof = read_http_response(&mut &raw_eof[..], "GET").unwrap();
+        let (resp_eof, _) = read_http_response(&mut &raw_eof[..], "GET").unwrap();
         assert_eq!(resp_eof.status, 502);
         assert_eq!(resp_eof.body, "Bad gateway\n");
+
+        let base = parse_https_url("https://api.github.com/repos/old/name/pulls").unwrap();
+        assert_eq!(
+            resolve_redirect_url(&base, "/repositories/99/pulls").unwrap(),
+            ("https://api.github.com/repositories/99/pulls".to_owned(), true)
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "https://uploads.github.com/items").unwrap(),
+            ("https://uploads.github.com/items".to_owned(), false)
+        );
+        assert!(resolve_redirect_url(&base, "http://api.github.com/insecure").is_err());
+        assert!(resolve_redirect_url(&base, "//other.host/path").is_err());
+        assert!(resolve_redirect_url(&base, "//").is_err());
+    }
+
+    #[test]
+    fn https_send_with_roots_follows_303_and_307_redirects_rejects_protocol_relative_and_caps_hops()
+    {
+        fn read_full_http_request(
+            tls: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+        ) -> String {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = tls.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP request headers");
+                raw.extend_from_slice(&chunk[..n]);
+            };
+            let head_str = String::from_utf8_lossy(&raw[..header_end]);
+            let content_len = head_str
+                .split("\r\n")
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = tls.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP request body");
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            String::from_utf8_lossy(&raw[..header_end + content_len]).into_owned()
+        }
+
+        fn send_http_reply(
+            tls: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+            reply: &str,
+        ) {
+            tls.write_all(reply.as_bytes()).unwrap();
+            tls.flush().unwrap();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+
+        let (cert_der, key_der) = generate_localhost_p256_cert();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(cert_der.clone())).unwrap();
+        let roots = Arc::new(roots);
+
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert_der)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+                )
+                .unwrap(),
+        );
+
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+
+        let cfg_srv1 = Arc::clone(&server_cfg);
+        let srv1 = std::thread::spawn(move || {
+            // A 303 See Other response rewrites POST to GET and drops the body and Content-Type header.
+            let (tcp, _) = listener1.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::clone(&cfg_srv1)).unwrap(),
+                tcp,
+            );
+            let req1 = read_full_http_request(&mut tls);
+            assert!(req1.starts_with("POST /create HTTP/1.1\r\n"));
+            assert!(req1.contains("Authorization: Bearer secret\r\n"));
+            assert!(req1.contains("Content-Type: application/json\r\n"));
+            assert!(req1.ends_with("{\"x\":1}"));
+            send_http_reply(
+                &mut tls,
+                "HTTP/1.1 303 See Other\r\nLocation: /created\r\nContent-Length: 0\r\n\r\n",
+            );
+
+            // The follow-up GET on the same origin keeps Authorization.
+            let (tcp, _) = listener1.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::clone(&cfg_srv1)).unwrap(),
+                tcp,
+            );
+            let req2 = read_full_http_request(&mut tls);
+            assert!(req2.starts_with("GET /created HTTP/1.1\r\n"));
+            assert!(req2.contains("Authorization: Bearer secret\r\n"));
+            assert!(!req2.to_ascii_lowercase().contains("content-type:"));
+            assert!(req2.ends_with("\r\n\r\n"));
+            send_http_reply(
+                &mut tls,
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ndone-303",
+            );
+
+            // A 307 Temporary Redirect to another origin keeps the POST method and body.
+            let (tcp, _) = listener1.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::clone(&cfg_srv1)).unwrap(),
+                tcp,
+            );
+            let req3 = read_full_http_request(&mut tls);
+            assert!(req3.starts_with("POST /preserve HTTP/1.1\r\n"));
+            let redir_307 = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://127.0.0.1:{port2}/target\r\nContent-Length: 0\r\n\r\n"
+            );
+            send_http_reply(&mut tls, &redir_307);
+
+            // A protocol-relative redirect target fails.
+            let (tcp, _) = listener1.accept().unwrap();
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::clone(&cfg_srv1)).unwrap(),
+                tcp,
+            );
+            let _ = read_full_http_request(&mut tls);
+            send_http_reply(
+                &mut tls,
+                "HTTP/1.1 302 Found\r\nLocation: //other.host/path\r\nContent-Length: 0\r\n\r\n",
+            );
+
+            // Six consecutive redirects exceed the five-redirect limit and fail.
+            for hop in 0..=5 {
+                let (tcp, _) = listener1.accept().unwrap();
+                let mut tls = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(Arc::clone(&cfg_srv1)).unwrap(),
+                    tcp,
+                );
+                let _ = read_full_http_request(&mut tls);
+                let loop_reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /loop/{}\r\nContent-Length: 0\r\n\r\n",
+                    hop + 1
+                );
+                send_http_reply(&mut tls, &loop_reply);
+            }
+        });
+
+        let srv2 = std::thread::spawn(move || {
+            let (tcp, _) = listener2.accept().unwrap();
+            let mut tls =
+                rustls::StreamOwned::new(rustls::ServerConnection::new(server_cfg).unwrap(), tcp);
+            let req = read_full_http_request(&mut tls);
+            assert!(req.starts_with("POST /target HTTP/1.1\r\n"));
+            assert!(req.contains("Content-Type: application/json\r\n"));
+            assert!(!req.to_ascii_lowercase().contains("authorization:"));
+            assert!(req.ends_with("{\"keep\":true}"));
+            send_http_reply(
+                &mut tls,
+                "HTTP/1.1 201 Created\r\nContent-Length: 8\r\n\r\ndone-307",
+            );
+        });
+
+        let cancel = CancelToken::new();
+
+        let resp_303 = https_send_with_roots(
+            &HttpRequest {
+                method: "POST".to_owned(),
+                url: format!("https://127.0.0.1:{port1}/create"),
+                headers: vec![
+                    ("Authorization".to_owned(), "Bearer secret".to_owned()),
+                    ("Content-Type".to_owned(), "application/json".to_owned()),
+                ],
+                body: Some("{\"x\":1}".to_owned()),
+            },
+            Arc::clone(&roots),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(resp_303.status, 200);
+        assert_eq!(resp_303.body, "done-303");
+
+        let resp_307 = https_send_with_roots(
+            &HttpRequest {
+                method: "POST".to_owned(),
+                url: format!("https://127.0.0.1:{port1}/preserve"),
+                headers: vec![
+                    ("Authorization".to_owned(), "Bearer secret".to_owned()),
+                    ("Content-Type".to_owned(), "application/json".to_owned()),
+                ],
+                body: Some("{\"keep\":true}".to_owned()),
+            },
+            Arc::clone(&roots),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(resp_307.status, 201);
+        assert_eq!(resp_307.body, "done-307");
+
+        let proto_rel_err = https_send_with_roots(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("https://127.0.0.1:{port1}/proto-rel"),
+                headers: Vec::new(),
+                body: None,
+            },
+            Arc::clone(&roots),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(
+            proto_rel_err
+                .message()
+                .contains("Unsupported redirect Location header: //other.host/path"),
+            "unexpected error: {proto_rel_err}"
+        );
+
+        let max_redir_err = https_send_with_roots(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                url: format!("https://127.0.0.1:{port1}/loop/0"),
+                headers: Vec::new(),
+                body: None,
+            },
+            roots,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            max_redir_err,
+            ServiceError::Other("Too many HTTP redirects from GitHub.".to_owned())
+        );
+
+        srv1.join().unwrap();
+        srv2.join().unwrap();
     }
 
     #[test]
@@ -1829,15 +2150,17 @@ pub(crate) mod tests {
 
     #[test]
     fn read_pull_request_list_waits_for_exclusive_flock_writer() {
-        let root = std::env::temp_dir().join(format!(
-            "hixide-pr-list-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "hixide-pr-list-{}-{n}",
+                std::process::id()
+            ));
+            if fs::create_dir(&candidate).is_ok() {
+                break candidate;
+            }
+        };
 
         let path = root.join("github-prs.tsv");
         assert_eq!(read_pull_request_list(&path).unwrap(), None);

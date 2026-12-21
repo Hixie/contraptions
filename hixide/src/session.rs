@@ -25,8 +25,7 @@ use crate::display::{
 };
 use crate::editbuffer::{CursorPoint, EditBuffer};
 use crate::editsource::{
-    EditRegionKind, EditableSource, ExpandResult, HunkRoom, ParsedHunk, RevertResult, RevertScope,
-    SaveOptions,
+    EditRegionKind, EditableSource, ExpandResult, HunkRoom, ParsedHunk, RevertScope, SaveOptions,
 };
 use crate::filegateway::{DirEntry, FileGateway, OpenedFile};
 use crate::fold::{
@@ -34,9 +33,7 @@ use crate::fold::{
 };
 use crate::github::{MergeMethod, MergeRequest, pull_request_url};
 use crate::keys::{Key, MouseButton};
-use crate::languages::{
-    Highlighter, LanguageInputKind, RenderLineTopology, Semantics,
-};
+use crate::languages::{Highlighter, RenderLineTopology, Semantics};
 use crate::lineedit::LineEdit;
 use crate::model::{
     BlameLine, BlameRequest, BlameTarget, Document, Line, LineEndingProvenance, Span,
@@ -143,7 +140,7 @@ fn delay_text(ms: u64) -> String {
         "none".to_owned()
     } else if ms < 1000 {
         format!("{ms} ms")
-    } else if ms % 1000 == 0 {
+    } else if ms.is_multiple_of(1000) {
         format!("{} s", ms / 1000)
     } else {
         let frac = format!("{:03}", ms % 1000);
@@ -420,106 +417,6 @@ struct PullRequestQuit {
     delay: u64,
 }
 
-struct OpenedFileSource(OpenedFile);
-
-impl EditableSource for OpenedFileSource {
-    fn label(&self) -> Option<&str> {
-        Some(&self.0.label)
-    }
-
-    fn editable(&self) -> bool {
-        self.0.editable
-    }
-
-    fn reason(&self) -> Option<&str> {
-        self.0.reason
-    }
-
-    fn default_view_mode(&self) -> ViewMode {
-        self.0.default_view_mode
-    }
-
-    fn render_line_topology(&self) -> RenderLineTopology {
-        self.0.render_line_topology
-    }
-
-    fn allows_empty_input(&self) -> bool {
-        self.0.allows_empty_input
-    }
-
-    fn has_renderer(&self) -> bool {
-        self.0.language.input_kind() == LanguageInputKind::Bytes || self.0.has_renderer()
-    }
-
-    fn parse(
-        &self,
-        text: &str,
-        _line_endings: Option<&[Option<LineEndingProvenance>]>,
-    ) -> Document {
-        self.0.parse(text)
-    }
-
-    fn render(&self, source: &Document) -> Result<Option<Document>, String> {
-        self.0.render(source)
-    }
-
-    fn highlight(&self, text: &str) -> Option<Vec<Line>> {
-        Some(self.0.highlight(text))
-    }
-
-    fn create_highlighter(
-        &self,
-        text: &str,
-        _seed_lines: Option<&[Line]>,
-        _line_endings: Option<&[Option<LineEndingProvenance>]>,
-    ) -> Option<Box<dyn Highlighter>> {
-        Some(self.0.create_highlighter(text))
-    }
-
-    fn save(
-        &self,
-        text: &str,
-        _line_endings: &[Option<LineEndingProvenance>],
-        _baseline: Option<&str>,
-        _options: Option<SaveOptions>,
-    ) -> Result<String, String> {
-        self.0.save(text)
-    }
-
-    fn dirty_labels(&self, original: &str, current: &str) -> Option<Vec<String>> {
-        Some(self.0.dirty_labels(original, current))
-    }
-
-    fn revert(
-        &self,
-        original: &str,
-        current: &str,
-        cursor_line: usize,
-        _scope: RevertScope,
-        _line_endings: Option<&[Option<LineEndingProvenance>]>,
-    ) -> Option<RevertResult> {
-        self.0
-            .revert(original, current, cursor_line)
-            .map(|(text, cursor_line)| RevertResult {
-                text,
-                cursor_line,
-                line_endings: None,
-            })
-    }
-
-    fn path(&self) -> Option<&str> {
-        Some(&self.0.path)
-    }
-
-    fn blame_targets(&self, text: &str, _baseline: &str) -> Option<Vec<Option<BlameTarget>>> {
-        self.0
-            .blame_targets(text)
-            .ok()
-            .flatten()
-            .map(|v| v.into_iter().map(Some).collect())
-    }
-}
-
 fn same_text(a: &Document, b: &Document) -> bool {
     if a.text != b.text || a.lines.len() != b.lines.len() {
         return false;
@@ -700,8 +597,8 @@ pub fn help_overlay(has_multiple_commits: bool) -> (String, Vec<Line>, String) {
 #[derive(Clone)]
 struct BlameTargetCache {
     source_version: u64,
-    text: String,
-    baseline: String,
+    source_doc_version: u64,
+    baseline_version: u64,
     targets: Option<Arc<Vec<Option<BlameTarget>>>>,
 }
 
@@ -732,6 +629,11 @@ struct DisplayColumnCache {
     columns: HashMap<usize, Vec<usize>>,
 }
 
+type FileLineMap = Arc<Vec<Option<usize>>>;
+type FileLineCache = (u64, Option<FileLineMap>);
+type HunkRoomMap = Arc<HashMap<usize, HunkRoom>>;
+type HunkRoomCache = (u64, Option<HunkRoomMap>);
+
 pub struct Session {
     source_doc: Document,
     current_doc: Document,
@@ -754,6 +656,7 @@ pub struct Session {
     doc_version: u64,
     source_doc_version: u64,
     source_version: u64,
+    baseline_version: u64,
 
     fold_file_cache: Option<(u64, Arc<Vec<DiffFileRange>>)>,
     fold_plan_cache: Option<(u64, u64, Arc<FoldPlan>)>,
@@ -765,9 +668,9 @@ pub struct Session {
     display_column_cache: Option<DisplayColumnCache>,
     max_display_width_cache: Option<(u64, u64, DisplayMode, usize)>,
     non_print_cache: Option<(u64, bool)>,
-    file_line_cache: Option<(u64, Option<Arc<Vec<Option<usize>>>>)>,
+    file_line_cache: Option<FileLineCache>,
     diff_metadata_cache: Option<(u64, Arc<Vec<usize>>)>,
-    room_cache: Option<(u64, Option<Arc<HashMap<usize, HunkRoom>>>)>,
+    room_cache: Option<HunkRoomCache>,
     hunk_cache: Option<(u64, Arc<Vec<StructureNode>>)>,
     commit_header_cache: Option<(u64, Arc<Vec<CommitHeader>>)>,
     jump_count_cache: Option<(u64, DiffCountMode, Arc<DiffCounts>)>,
@@ -782,7 +685,7 @@ pub struct Session {
     matches: Vec<Match>,
     current_match: usize,
     search_anchor: Option<CursorPoint>,
-    message: String,
+    pub(crate) message: String,
     mode: Mode,
     input: String,
     overlay: Option<PeekOverlay>,
@@ -817,7 +720,7 @@ pub struct Session {
     pull_request_quit: Option<PullRequestQuit>,
 
     source: Option<Box<dyn EditableSource>>,
-    buffer: Option<EditBuffer>,
+    pub(crate) buffer: Option<EditBuffer>,
     highlighter: Option<Box<dyn Highlighter>>,
     split_row: Option<usize>,
     cursor_on: bool,
@@ -892,6 +795,7 @@ impl Session {
             doc_version: 0,
             source_doc_version: 0,
             source_version: 0,
+            baseline_version: 0,
             fold_file_cache: None,
             fold_plan_cache: None,
             wrap_plan_cache: None,
@@ -989,6 +893,9 @@ impl Session {
 
     fn set_source_document(&mut self, doc: Document) {
         self.source_doc_version += 1;
+        if let Some(ref sem) = self.semantics {
+            sem.notify_text_changed(&doc.text);
+        }
         self.source_doc = doc.clone();
         if self.view_mode == ViewMode::Rendered
             && let Some(rendered) = self
@@ -1339,16 +1246,16 @@ impl Session {
         Some(PushedFrame { doc, view })
     }
 
-    fn to_folded(&mut self, doc_line: usize) -> usize {
+    fn doc_to_folded(&mut self, doc_line: usize) -> usize {
         self.fold_plan().doc_to_display(doc_line)
     }
 
-    fn to_display(&mut self, doc_line: usize, display_col: usize) -> usize {
+    fn doc_to_display(&mut self, doc_line: usize, display_col: usize) -> usize {
         let plan = self.wrap_lines().then(|| self.wrap_plan());
-        self.to_display_with_plan(doc_line, display_col, plan.as_deref())
+        self.doc_to_display_with_plan(doc_line, display_col, plan.as_deref())
     }
 
-    fn to_display_with_plan(
+    fn doc_to_display_with_plan(
         &mut self,
         doc_line: usize,
         display_col: usize,
@@ -1383,20 +1290,20 @@ impl Session {
             .unwrap_or(0)
     }
 
-    fn to_display_end(&mut self, doc_line: usize) -> usize {
+    fn doc_to_display_end(&mut self, doc_line: usize) -> usize {
         let plan = self.wrap_lines().then(|| self.wrap_plan());
-        self.to_display_end_with_plan(doc_line, plan.as_deref())
+        self.doc_to_display_end_with_plan(doc_line, plan.as_deref())
     }
 
-    fn to_display_end_with_plan(&mut self, doc_line: usize, plan: Option<&WrapPlan>) -> usize {
-        let folded = self.to_folded(doc_line);
+    fn doc_to_display_end_with_plan(&mut self, doc_line: usize, plan: Option<&WrapPlan>) -> usize {
+        let folded = self.doc_to_folded(doc_line);
         match plan {
             Some(p) => p.last_row.get(folded).copied().unwrap_or(0),
             None => folded,
         }
     }
 
-    fn to_doc(&mut self, display_row: usize) -> usize {
+    fn display_row_to_doc(&mut self, display_row: usize) -> usize {
         let folded = if self.wrap_lines() {
             let plan = self.wrap_plan();
             let clamped = clamp(display_row, 0, plan.row_count.saturating_sub(1));
@@ -1493,7 +1400,7 @@ impl Session {
     fn current_file(&mut self) -> Option<String> {
         let line = match (self.cursor_on, self.buffer.as_ref()) {
             (true, Some(b)) => b.row,
-            _ => self.to_doc(self.top),
+            _ => self.display_row_to_doc(self.top),
         };
         let mut section: Option<&StructureNode> = None;
         for n in &self.current_doc.flat_structure {
@@ -1606,7 +1513,7 @@ impl Session {
         }
         let expand_row = offered_expand
             .and_then(|o| o.marker_line)
-            .map(|line| self.to_display(line, 0));
+            .map(|line| self.doc_to_display(line, 0));
 
         let ov = if self.mode == Mode::FilePicker {
             Some(self.picker_overlay())
@@ -1658,7 +1565,7 @@ impl Session {
         let cursor = if self.cursor_on {
             if let Some((row, col)) = self.buffer.as_ref().map(|b| (b.row, b.col)) {
                 Some(CursorPos {
-                    line: self.to_folded(row),
+                    line: self.doc_to_folded(row),
                     col,
                 })
             } else {
@@ -1863,7 +1770,7 @@ impl Session {
     fn task_layout(&self) -> (Vec<TaskRow>, usize, usize) {
         let key = self.security_key().is_some();
         let reserved = 6 + if key { KEY_REACH } else { 2 };
-        let columns = self.width.saturating_sub(reserved).min(PUSH_COLUMNS).max(1);
+        let columns = self.width.saturating_sub(reserved).clamp(1, PUSH_COLUMNS);
         let output = TaskLog::rows(
             &[&self.task_log, &self.watch_log],
             columns,
@@ -1873,7 +1780,7 @@ impl Session {
     }
 
     fn task_rows(&self) -> usize {
-        self.height.saturating_sub(7).min(PUSH_ROWS).max(1)
+        self.height.saturating_sub(7).clamp(1, PUSH_ROWS)
     }
 
     fn security_key(&self) -> Option<SecurityKey> {
@@ -2366,7 +2273,7 @@ impl Session {
             node.start_col
         };
         let disp_col = self.display_col(node.start_line, col);
-        self.to_display_with_plan(node.start_line, disp_col, plan)
+        self.doc_to_display_with_plan(node.start_line, disp_col, plan)
     }
 
     fn node_end_row(&mut self, node: &StructureNode) -> usize {
@@ -2395,7 +2302,7 @@ impl Session {
             node.end_col
         };
         let disp_col = self.display_col(node.end_line, end_col.saturating_sub(1));
-        self.to_display_with_plan(node.end_line, disp_col, plan)
+        self.doc_to_display_with_plan(node.end_line, disp_col, plan)
     }
 
     fn select_node(&mut self, idx: usize) {
@@ -2639,7 +2546,7 @@ impl Session {
             target.dest_col
         };
         let dest_col = self.display_col(target.dest_line, source_col);
-        let dest_row = self.to_display(target.dest_line, dest_col);
+        let dest_row = self.doc_to_display(target.dest_line, dest_col);
         let mut start = dest_row;
         let mut end = dest_row;
         if let Some(ref node) = node {
@@ -2691,7 +2598,7 @@ impl Session {
             };
             return;
         }
-        let top_doc = self.to_doc(self.top);
+        let top_doc = self.display_row_to_doc(self.top);
         self.current_match = if top_doc == 0 {
             if jump_forward {
                 0
@@ -2814,7 +2721,7 @@ impl Session {
             return;
         };
         let col = self.display_col(m.line, m.start);
-        let row = self.to_display(m.line, col);
+        let row = self.doc_to_display(m.line, col);
         let rows = self.content_rows();
         if row < self.top || row >= self.top + rows {
             let last = self.last_top();
@@ -2825,7 +2732,7 @@ impl Session {
     }
 
     fn display_col(&mut self, line: usize, source_col: usize) -> usize {
-        if self.display_mode == DisplayMode::Pictures || line >= self.current_doc.lines.len() {
+        if line >= self.current_doc.lines.len() {
             return source_col;
         }
         let needs_reset = self.display_column_cache.as_ref().is_none_or(|c| {
@@ -2899,6 +2806,19 @@ impl Session {
             if self.mode == Mode::Search {
                 self.query = self.input.clone();
                 self.refresh_search_matches();
+            }
+            return;
+        }
+        if key.name == "paste" {
+            if let Some(ref raw) = key.text {
+                let single: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                if !single.is_empty() {
+                    self.input.push_str(&single);
+                    if self.mode == Mode::Search {
+                        self.query = self.input.clone();
+                        self.refresh_search_matches();
+                    }
+                }
             }
             return;
         }
@@ -3237,7 +3157,7 @@ impl Session {
             Some(col) if still_synthetic => self.folded_position_to_display(folded, col),
             _ => {
                 let disp_col = self.display_col(anchor.doc_line, anchor.source_col);
-                self.to_display(anchor.doc_line, disp_col)
+                self.doc_to_display(anchor.doc_line, disp_col)
             }
         };
         let last = self.last_top();
@@ -3401,7 +3321,7 @@ impl Session {
         let anchor = was_wrapped.then(|| self.viewport_anchor());
         let top_doc = match anchor {
             Some(a) => a.doc_line,
-            None => self.to_doc(self.top),
+            None => self.display_row_to_doc(self.top),
         };
         let cursor_col = match anchor {
             Some(a) if !self.is_doc_line_collapsed(top_doc) => self.anchor_source_col(a),
@@ -3547,14 +3467,13 @@ impl Session {
                         self.after_edit();
                     }
                 }
-                "backspace" => {
-                    if self.guard_backward_edit() {
+                "backspace"
+                    if self.guard_backward_edit() => {
                         if let Some(ref mut b) = self.buffer {
                             b.kill_word_backward();
                         }
                         self.after_edit();
                     }
-                }
                 _ => {}
             }
             return;
@@ -3712,6 +3631,32 @@ impl Session {
                 }
                 return;
             }
+            "paste" => {
+                if let Some(ref raw) = key.text {
+                    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+                    if !normalized.is_empty()
+                        && self.allow_edit(normalized.contains('\n'), true)
+                    {
+                        self.clamp_to_logical_line();
+                        for (idx, seg) in normalized.split('\n').enumerate() {
+                            if idx > 0 {
+                                let end = self.current_logical_line_end();
+                                let suffix = self.plain_newline_suffix();
+                                if let Some(ref mut b) = self.buffer {
+                                    b.insert_newline_at(Some(end), suffix);
+                                }
+                            }
+                            if !seg.is_empty()
+                                && let Some(ref mut b) = self.buffer
+                            {
+                                b.insert(seg);
+                            }
+                        }
+                        self.after_edit();
+                    }
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -3820,7 +3765,7 @@ impl Session {
             let end = self.current_logical_line_end();
             let suffix = self.plain_newline_suffix();
             if let Some(ref mut b) = self.buffer {
-                b.insert_newline_at(Some(end), &suffix);
+                b.insert_newline_at(Some(end), suffix);
             }
             self.after_edit();
         }
@@ -4486,6 +4431,9 @@ impl Session {
                 updated.text = text;
                 updated.lines = lines;
                 self.source_doc_version += 1;
+                if let Some(ref sem) = self.semantics {
+                    sem.notify_text_changed(&updated.text);
+                }
                 self.source_doc = updated.clone();
                 self.show_document(updated);
                 self.needs_reparse = true;
@@ -4762,6 +4710,9 @@ impl Session {
         self.set_source_document(parsed);
         self.reselect(selected.as_ref(), |line| line);
         self.needs_reparse = false;
+        if self.mode == Mode::JumpList {
+            self.rebuild_jump_entries();
+        }
         if self.cursor_on {
             self.seed_highlighter();
         } else {
@@ -4803,7 +4754,7 @@ impl Session {
             max_top(self.current_doc.lines.len(), self.height),
         );
         let cw = self.content_width();
-        let folded = self.to_folded(row);
+        let folded = self.doc_to_folded(row);
         let fold = self.fold_plan();
         let (disp_col, last) = match fold.display_lines.get(folded) {
             Some(line) => {
@@ -4936,14 +4887,14 @@ impl Session {
         for annotation in &annotations {
             width = width.min(self.line_content_width(annotation.line, &annotations, cw));
         }
-        width.min(HORIZONTAL_STEP).max(1)
+        width.clamp(1, HORIZONTAL_STEP)
     }
 
     fn reveal_column(&mut self, doc_line: usize, col: usize) {
         if self.wrap_lines() {
             return;
         }
-        let folded = self.to_folded(doc_line);
+        let folded = self.doc_to_folded(doc_line);
         let annotations = self.active_diff_annotations();
         let cw = self.content_width();
         let width = self.line_content_width(folded, &annotations, cw);
@@ -5104,23 +5055,23 @@ impl Session {
 
     fn blame_targets_cached(&mut self) -> Option<Arc<Vec<Option<BlameTarget>>>> {
         let source = self.source.as_ref()?;
-        let text = self.source_doc.text.clone();
-        let baseline = self
-            .buffer
-            .as_ref()
-            .map_or_else(|| text.clone(), |b| b.baseline().to_owned());
         if let Some(ref cache) = self.blame_target_cache
             && cache.source_version == self.source_version
-            && cache.text == text
-            && cache.baseline == baseline
+            && cache.source_doc_version == self.source_doc_version
+            && cache.baseline_version == self.baseline_version
         {
             return cache.targets.clone();
         }
-        let targets = source.blame_targets(&text, &baseline).map(Arc::new);
+        let text = self.source_doc.text.as_str();
+        let baseline = self
+            .buffer
+            .as_ref()
+            .map_or(text, |b| b.baseline());
+        let targets = source.blame_targets(text, baseline).map(Arc::new);
         self.blame_target_cache = Some(BlameTargetCache {
             source_version: self.source_version,
-            text,
-            baseline,
+            source_doc_version: self.source_doc_version,
+            baseline_version: self.baseline_version,
             targets: targets.clone(),
         });
         targets
@@ -5145,10 +5096,10 @@ impl Session {
         let Some(targets) = self.blame_targets_cached() else {
             return Vec::new();
         };
-        let top_doc = self.to_doc(self.top);
-        let first = self.to_folded(top_doc);
-        let bot_doc = self.to_doc(self.top + self.content_rows() - 1);
-        let last = self.to_folded(bot_doc);
+        let top_doc = self.display_row_to_doc(self.top);
+        let first = self.doc_to_folded(top_doc);
+        let bot_doc = self.display_row_to_doc(self.top + self.content_rows() - 1);
+        let last = self.doc_to_folded(bot_doc);
         let plan = self.fold_plan();
         (0..plan.display_lines.len())
             .map(|row| {
@@ -5288,7 +5239,10 @@ impl Session {
                 self.message = msg;
                 let saved_baseline = source.baseline_after_save(&baseline, &current, options);
                 buffer.set_baseline(saved_baseline);
+                self.baseline_version += 1;
                 self.blames.clear();
+                self.blame_failures.clear();
+                self.blame_target_cache = None;
                 self.room_cache = None;
                 if let Some(refreshed) = source.line_ending_provenance(&current) {
                     let retained = buffer.line_ending_provenance().to_vec();
@@ -5613,19 +5567,19 @@ impl Session {
                     _ => {}
                 }
             }
-        } else if Some(index) != self.index_of_held(&dialog, held.as_ref()) {
-            return;
-        } else if self.mode == Mode::SettingsPrompt && index == 2 {
-            self.press_field(index);
-        } else if self.mode == Mode::SettingsPrompt && index == 0 {
-            if let Some(btn) = radio_button_at(self.width, self.height, &dialog, index, mx, my)
-                && let Some(ref mut draft) = self.settings_draft
-                && btn < draft.pull_request_tool.buttons.len()
-            {
-                draft.pull_request_tool.selected = btn;
+        } else if Some(index) == self.index_of_held(&dialog, held.as_ref()) {
+            if self.mode == Mode::SettingsPrompt && index == 2 {
+                self.press_field(index);
+            } else if self.mode == Mode::SettingsPrompt && index == 0 {
+                if let Some(btn) = radio_button_at(self.width, self.height, &dialog, index, mx, my)
+                    && let Some(ref mut draft) = self.settings_draft
+                    && btn < draft.pull_request_tool.buttons.len()
+                {
+                    draft.pull_request_tool.selected = btn;
+                }
+            } else if index >= fields_len {
+                self.activate_button(&dialog, index - fields_len, before_button_action);
             }
-        } else if index >= fields_len {
-            self.activate_button(&dialog, index - fields_len, before_button_action);
         }
     }
 
@@ -6004,7 +5958,7 @@ impl Session {
                 }
             }
         };
-        let pin_row = (self.to_display(pin_doc, 0) as isize) - (self.top as isize);
+        let pin_row = (self.doc_to_display(pin_doc, 0) as isize) - (self.top as isize);
         let col = if self.cursor_on {
             self.buffer.as_ref().map_or(0, |b| b.col)
         } else {
@@ -6012,6 +5966,7 @@ impl Session {
         };
         if let Some(ref mut b) = self.buffer {
             b.set_baseline(r.baseline.clone());
+            self.baseline_version += 1;
             b.set_text(&r.text, r.cursor_line, col, &line_endings);
         }
         self.split_row = None;
@@ -6037,7 +5992,7 @@ impl Session {
         let moved_pin = moved(pin_doc);
         if self.wrap_lines() {
             let base_plan = self.base_wrap_plan();
-            let base_pin = self.to_display_with_plan(moved_pin, 0, Some(&base_plan));
+            let base_pin = self.doc_to_display_with_plan(moved_pin, 0, Some(&base_plan));
             let max_base_top = self.pager_last_top(base_plan.row_count);
             let base_top = signed_clamp((base_pin as isize) - pin_row, max_base_top);
             self.top = base_top;
@@ -6052,7 +6007,7 @@ impl Session {
             self.wrap_plan_cache = None;
             let mut decorated_plan = self.wrap_plan();
             let mut decorated_top = signed_clamp(
-                (self.to_display_with_plan(moved_pin, 0, Some(&decorated_plan)) as isize)
+                (self.doc_to_display_with_plan(moved_pin, 0, Some(&decorated_plan)) as isize)
                     - pin_row,
                 self.pager_last_top(decorated_plan.row_count),
             );
@@ -6069,7 +6024,7 @@ impl Session {
                 self.wrap_plan_cache = None;
                 decorated_plan = self.wrap_plan();
                 decorated_top = signed_clamp(
-                    (self.to_display_with_plan(moved_pin, 0, Some(&decorated_plan)) as isize)
+                    (self.doc_to_display_with_plan(moved_pin, 0, Some(&decorated_plan)) as isize)
                         - pin_row,
                     self.pager_last_top(decorated_plan.row_count),
                 );
@@ -6082,7 +6037,7 @@ impl Session {
                 base_top,
             });
         } else {
-            let disp = self.to_display(moved_pin, 0);
+            let disp = self.doc_to_display(moved_pin, 0);
             let max_t = self.last_top();
             self.top = signed_clamp((disp as isize) - pin_row, max_t);
         }
@@ -6091,7 +6046,7 @@ impl Session {
             None
         } else {
             Some(PendingReveal {
-                row: self.to_display(r.inserted_at, 0),
+                row: self.doc_to_display(r.inserted_at, 0),
                 count: r.inserted,
                 up: r.up,
             })
@@ -6227,8 +6182,8 @@ impl Session {
         if self.is_doc_line_collapsed(line) {
             return Vec::new();
         }
-        let first = self.to_display(line, 0);
-        let last = self.to_display_end(line);
+        let first = self.doc_to_display(line, 0);
+        let last = self.doc_to_display_end(line);
         (first..=last).collect()
     }
 
@@ -6447,8 +6402,8 @@ impl Session {
                 (h.end_line, has_body.then_some(h.end_line), false),
             ];
             for (line, marker_line, up) in pairs {
-                let aim_row = self.to_display_end_with_plan(line, plan);
-                let row = marker_line.map(|ml| self.to_display_with_plan(ml, 0, plan));
+                let aim_row = self.doc_to_display_end_with_plan(line, plan);
+                let row = marker_line.map(|ml| self.doc_to_display_with_plan(ml, 0, plan));
                 if on_screen(aim_row) {
                     out.push(ExpandEdge {
                         row,
@@ -6648,6 +6603,17 @@ impl Session {
                 self.activate_picked();
                 return;
             }
+            "paste" => {
+                if let Some(ref raw) = key.text {
+                    let single: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                    if !single.is_empty() {
+                        self.picker_filter.push_str(&single);
+                        self.picker_sel = 0;
+                        self.refresh_picker();
+                    }
+                }
+                return;
+            }
             _ => {}
         }
         if let Some(ref ch) = key.ch
@@ -6714,8 +6680,11 @@ impl Session {
             self.message = format!("Cannot open {abs_path}");
             return;
         };
-        let text = opened.text.clone();
-        let new_source: Box<dyn EditableSource> = Box::new(OpenedFileSource(opened));
+        let OpenedFile {
+            text,
+            edit_source: new_source,
+            ..
+        } = opened;
         let label = new_source.label().unwrap_or(abs_path).to_owned();
         if new_source.default_view_mode() == ViewMode::Rendered {
             self.view_mode = ViewMode::Rendered;
@@ -6726,11 +6695,15 @@ impl Session {
 
         self.source = Some(new_source);
         self.source_version += 1;
+        self.baseline_version += 1;
         self.text_version += 1;
         self.highlight_progress = None;
         self.buffer = Some(buffer);
         self.split_row = None;
         self.highlighter = None;
+        self.blames.clear();
+        self.blame_failures.clear();
+        self.blame_target_cache = None;
         self.clear_folds();
         self.set_source_document(parsed);
         if let Some(ref sem) = self.semantics {
@@ -6937,7 +6910,7 @@ impl Session {
     }
 
     fn jump_entry_at_viewport(&mut self) -> usize {
-        let line = self.to_doc(self.top);
+        let line = self.display_row_to_doc(self.top);
         let mut best: Option<usize> = None;
         for (i, entry) in self.jump_entries.iter().enumerate() {
             if entry.line <= line
@@ -6980,6 +6953,17 @@ impl Session {
             _ => {}
         }
         if self.jump_searching {
+            if key.name == "paste" {
+                if let Some(ref raw) = key.text {
+                    let single: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                    if !single.is_empty() {
+                        self.jump_filter.push_str(&single);
+                        self.jump_sel = 0;
+                        self.refresh_jump();
+                    }
+                }
+                return;
+            }
             if let Some(ref ch) = key.ch
                 && !key.ctrl
                 && ch.chars().next().is_some_and(|c| c >= ' ')
@@ -7070,7 +7054,7 @@ impl Session {
             };
             doc_lines
                 .into_iter()
-                .map(|line| self.to_display(line, 0))
+                .map(|line| self.doc_to_display(line, 0))
                 .collect()
         };
         let current = if in_list { self.jump_sel } else { self.top };
@@ -7086,7 +7070,7 @@ impl Session {
             self.jump_sel = target;
             self.scroll_jump_to_selection(target);
         } else {
-            let doc_line = self.to_doc(target);
+            let doc_line = self.display_row_to_doc(target);
             self.jump_to_header(doc_line);
         }
     }
@@ -7161,7 +7145,7 @@ impl Session {
     fn jump_to_header(&mut self, doc_line: usize) {
         self.selected_index = None;
         self.may_pass_end = true;
-        self.top = self.to_display(doc_line, 0);
+        self.top = self.doc_to_display(doc_line, 0);
         self.left = 0;
     }
 
@@ -7301,7 +7285,7 @@ impl Session {
         if let Some((idx, _)) = enclosing {
             return idx;
         }
-        let top_doc = self.to_doc(self.top);
+        let top_doc = self.display_row_to_doc(self.top);
         node_at_line(nodes, top_doc).unwrap_or(0)
     }
 }
@@ -9198,6 +9182,216 @@ diff --git a/second.rs b/second.rs
             git_cmd(&root.0, &["log", "-1", "--format=%s"]).trim(),
             "Subject",
             "git HEAD was not amended with an empty message"
+        );
+    }
+
+    #[test]
+    fn paste_key_inserts_text_in_search_inline_editor_picker_and_jump_list() {
+        let paste = |text: &str| Key {
+            name: "paste".to_owned(),
+            text: Some(text.to_owned()),
+            ..Key::default()
+        };
+
+        // 1. `/` search input strips CR/LF, stays in search mode, and matches concatenated text.
+        let mut search_sess = Session::new(
+            parse_plain("alphabeta\nunrelated\n"),
+            SessionOptions::default(),
+            60,
+            12,
+            None,
+            None,
+            None,
+        );
+        press(&mut search_sess, &["/"]);
+        search_sess.handle_key(&paste("alpha\r\nbeta\n"), None);
+        assert_eq!(search_sess.mode, Mode::Search);
+        assert_eq!(search_sess.input, "alphabeta");
+        assert_eq!(search_sess.view().matches.as_ref().map(Vec::len), Some(1));
+        search_sess.handle_key(&paste("\r\n"), None);
+        assert_eq!(search_sess.mode, Mode::Search);
+        assert_eq!(search_sess.input, "alphabeta");
+
+        // 2. `e` inline editor preserves multi-line paste with normalized line breaks.
+        let dir = TempGuard(temp_dir("paste-modes"));
+        let target_path = dir.0.join("target_file.rs");
+        fs::write(&target_path, "start").expect("write target_file.rs");
+        fs::write(dir.0.join("other_file.rs"), "other").expect("write other_file.rs");
+        let src = file_source(
+            target_path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut edit_sess = Session::new(
+            parse_plain("start"),
+            SessionOptions::default(),
+            60,
+            14,
+            None,
+            Some(src),
+            None,
+        );
+        press(&mut edit_sess, &["e", "ctrl-e"]);
+        edit_sess.handle_key(&paste(" one\r\ntwo\rthree"), None);
+        assert_eq!(
+            edit_sess.buffer.as_ref().expect("edit buffer").lines,
+            vec!["start one", "two", "three"]
+        );
+
+        // 3. File picker filter strips CR/LF and narrows entries without premature activation.
+        let picker_src = file_source(
+            target_path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut picker_sess = Session::new(
+            parse_plain("start"),
+            SessionOptions::default(),
+            60,
+            14,
+            None,
+            Some(picker_src),
+            Some(real_file_gateway()),
+        );
+        press(&mut picker_sess, &["ctrl-x", "ctrl-f"]);
+        assert_eq!(picker_sess.mode, Mode::FilePicker);
+        picker_sess.handle_key(&paste("target_\r\nfile\n"), None);
+        assert_eq!(picker_sess.mode, Mode::FilePicker);
+        assert_eq!(picker_sess.picker_filter, "target_file");
+        assert_eq!(
+            picker_sess
+                .picker_entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["target_file.rs"]
+        );
+        picker_sess.handle_key(&paste("\r\n"), None);
+        assert_eq!(picker_sess.picker_filter, "target_file");
+
+        // 4. Jump list filter (`i` then `/`) strips CR/LF and filters matching files.
+        let diff = "\
+diff --git a/first_mod.rs b/first_mod.rs
+--- a/first_mod.rs
++++ b/first_mod.rs
+@@ -1 +1 @@
+-a
++b
+diff --git a/second_mod.rs b/second_mod.rs
+--- a/second_mod.rs
++++ b/second_mod.rs
+@@ -1 +1 @@
+-c
++d
+";
+        let ws = real_workspace(Path::new("/nonexistent"));
+        let model = parse_diff(diff).expect("parse diff");
+        let built = build_diff_document(diff, &model, &ws);
+        let diff_src = diff_source(ws, built.edit, None, None, None);
+        let mut jump_sess = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            80,
+            20,
+            None,
+            Some(diff_src),
+            None,
+        );
+        press(&mut jump_sess, &["i", "/"]);
+        assert_eq!(jump_sess.mode, Mode::JumpList);
+        assert!(jump_sess.jump_searching);
+        let unfiltered_len = jump_sess.jump_entries.len();
+        assert!(unfiltered_len >= 2);
+        jump_sess.handle_key(&paste("second_\r\nmod\n"), None);
+        assert_eq!(jump_sess.mode, Mode::JumpList);
+        assert_eq!(jump_sess.jump_filter, "second_mod");
+        assert_eq!(jump_sess.jump_entries.len(), 1);
+        assert_ne!(jump_sess.jump_entries.len(), unfiltered_len);
+    }
+
+    #[test]
+    fn display_col_in_pictures_mode_aligns_wide_cjk_versus_ascii_columns() {
+        let mut s = Session::new(
+            parse_plain("a中b\nabcd"),
+            SessionOptions::default(),
+            60,
+            10,
+            None,
+            None,
+            None,
+        );
+        press(&mut s, &["c", "c"]);
+        assert_eq!(s.view().display_mode, DisplayMode::Pictures);
+
+        assert_eq!(s.display_col(0, 0), 0);
+        assert_eq!(s.display_col(0, 1), 1);
+        assert_eq!(s.display_col(0, 2), 3);
+        assert_eq!(s.display_col(0, 3), 4);
+
+        assert_eq!(s.display_col(1, 0), 0);
+        assert_eq!(s.display_col(1, 1), 1);
+        assert_eq!(s.display_col(1, 2), 2);
+        assert_eq!(s.display_col(1, 3), 3);
+        assert_ne!(s.display_col(0, 2), s.display_col(1, 2));
+    }
+
+    #[test]
+    fn multiline_paste_in_crlf_file_buffer_preserves_crlf_on_save_while_lf_saves_lf() {
+        let dir = TempGuard(temp_dir("paste-crlf"));
+        let paste = |text: &str| Key {
+            name: "paste".to_owned(),
+            text: Some(text.to_owned()),
+            ..Key::default()
+        };
+
+        let crlf_path = dir.0.join("win.txt");
+        fs::write(&crlf_path, b"alpha\r\nomega\r\n").expect("write win.txt");
+        let crlf_src = file_source(
+            crlf_path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut crlf_sess = Session::new(
+            parse_plain("alpha\r\nomega\r\n"),
+            SessionOptions::default(),
+            60,
+            14,
+            None,
+            Some(crlf_src),
+            None,
+        );
+        press(&mut crlf_sess, &["e", "ctrl-e"]);
+        crlf_sess.handle_key(&paste(" beta\ngamma\r\ndelta"), None);
+        press(&mut crlf_sess, &["f3"]);
+        assert_eq!(crlf_sess.message, "Saved 1 file");
+        assert_eq!(
+            fs::read(&crlf_path).expect("read saved win.txt"),
+            b"alpha beta\r\ngamma\r\ndelta\r\nomega\r\n"
+        );
+
+        let lf_path = dir.0.join("unix.txt");
+        fs::write(&lf_path, b"alpha\nomega\n").expect("write unix.txt");
+        let lf_src = file_source(
+            lf_path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut lf_sess = Session::new(
+            parse_plain("alpha\nomega\n"),
+            SessionOptions::default(),
+            60,
+            14,
+            None,
+            Some(lf_src),
+            None,
+        );
+        press(&mut lf_sess, &["e", "ctrl-e"]);
+        lf_sess.handle_key(&paste(" beta\r\ngamma\rdelta"), None);
+        press(&mut lf_sess, &["f3"]);
+        assert_eq!(lf_sess.message, "Saved 1 file");
+        assert_eq!(
+            fs::read(&lf_path).expect("read saved unix.txt"),
+            b"alpha beta\ngamma\ndelta\nomega\n"
         );
     }
 }

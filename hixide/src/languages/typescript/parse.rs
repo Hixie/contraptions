@@ -3994,13 +3994,9 @@ fn insert_comments(
 
         let mut list: &mut Vec<StructureNode> = roots;
         let mut depth = 0usize;
-        loop {
-            if let Some(host_idx) = containing_child_index(list, start) {
-                depth = list[host_idx].depth + 1;
-                list = &mut list[host_idx].children;
-            } else {
-                break;
-            }
+        while let Some(host_idx) = containing_child_index(list, start) {
+            depth = list[host_idx].depth + 1;
+            list = &mut list[host_idx].children;
         }
 
         let insert_pos = list.partition_point(|n| n.start_offset <= start);
@@ -4453,8 +4449,8 @@ export default pattern((_) => {
 
         let jsdoc = "/**\n * Builds a pager {@link Document} from a diff.\n */\nconst x = 1;\n";
         let jsdoc_lines = highlight_document(jsdoc, Some("m.ts"));
-        for i in 0..=2 {
-            for s in &jsdoc_lines[i].spans {
+        for line in &jsdoc_lines[..=2] {
+            for s in &line.spans {
                 assert_eq!(s.cls, TokenClass::DocComment);
             }
         }

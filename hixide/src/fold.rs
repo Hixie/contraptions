@@ -5,7 +5,7 @@ use regex::Regex;
 
 use crate::ansi::cp_len;
 use crate::diff::{DiffLineKind, parse_diff};
-use crate::languages::{basename_of, lookup_language_by_name, lookup_language_for_file};
+use crate::languages::lookup_language_for_file;
 use crate::model::{Line, Span, TokenClass};
 
 pub use crate::diff::DeclaredTests;
@@ -27,10 +27,13 @@ pub struct DiffFileRange {
     pub summary: Line,
 }
 
+/// Lookup function returning `.gitattributes` `test` or `-test` markings for repository paths.
+pub type DeclaredTestsLookup<'a> = dyn Fn(&[String]) -> HashMap<String, bool> + 'a;
+
 /// Inspect `text` as a diff and build the per-file ranges and collapsed summary lines.
 pub fn diff_files(
     text: &str,
-    declared_tests: Option<&dyn Fn(&[String]) -> HashMap<String, bool>>,
+    declared_tests: Option<&DeclaredTestsLookup<'_>>,
 ) -> Vec<DiffFileRange> {
     let Some(model) = parse_diff(text) else {
         return Vec::new();
@@ -263,13 +266,7 @@ pub fn build_fold_plan(
 
 /// Whether `path` selects the Markdown language.
 pub fn is_markdown_path(path: &str) -> bool {
-    if lookup_language_by_name("markdown").is_some() {
-        return lookup_language_for_file(Some(path)).id() == "markdown";
-    }
-    let lower = basename_of(path).to_ascii_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd", ".mdx"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    lookup_language_for_file(Some(path)).id() == "markdown"
 }
 
 const TEST_SEGMENTS: &[&str] = &[
@@ -347,6 +344,8 @@ pub fn is_test_path(path: &str) -> bool {
     }
     base_marker_re().is_match(&base)
         || camel_file_re().is_match(name)
+        || base == "tests.rs"
+        || base.ends_with("_tests.rs")
         || (base.starts_with("test_") && base.ends_with(".py"))
         || base.ends_with("_spec.rb")
         || base_helper_re().is_match(&base)

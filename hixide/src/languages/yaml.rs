@@ -150,13 +150,15 @@ fn is_cloud_init_template(line: &str) -> bool {
         return false;
     };
     let rest = after_hashes.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    rest.len() >= "template:".len() && rest[.."template:".len()].eq_ignore_ascii_case("template:")
+    rest.get(.."template:".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("template:"))
 }
 
 fn is_cloud_init_kind(line: &str) -> bool {
     let trimmed = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    trimmed.len() >= "#cloud-config".len()
-        && trimmed[.."#cloud-config".len()].eq_ignore_ascii_case("#cloud-config")
+    trimmed
+        .get(.."#cloud-config".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("#cloud-config"))
 }
 
 fn find_template_tag(text: &str) -> Option<usize> {
@@ -850,14 +852,13 @@ fn highlight_plain_scalar_continuation_line(
         return None;
     }
 
-    let bytes = line.as_bytes();
-    let mut comment = line.len();
-    for i in first_content..line.len() {
-        if bytes[i] == b'#' && is_comment_start(line, i) {
-            comment = i;
-            break;
-        }
-    }
+    let comment = line
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .skip(first_content)
+        .find_map(|(i, &b)| (b == b'#' && is_comment_start(line, i)).then_some(i))
+        .unwrap_or(line.len());
     let scalar_end = trim_trailing_whitespace(line, first_content, comment);
     let mut spans = Vec::new();
     let mut col = 0usize;
@@ -1634,5 +1635,36 @@ mod tests {
             Some("a.conf"),
             "#!/bin/sh\n---\na: 1\n"
         ));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_opening_comments_vs_cloud_init_headers() {
+        let double_hash_utf8 = "## ééééé\na: 1\n";
+        let dlines = yaml_highlight_lines(double_hash_utf8);
+        assert_eq!(verbatim(&dlines), double_hash_utf8);
+        assert_eq!(dlines[0].spans[0].cls, TokenClass::Comment);
+        assert_eq!(
+            classes_of(&dlines, "a"),
+            HashSet::from([TokenClass::PropertyName])
+        );
+
+        let single_hash_utf8 = "# éééééé\na: 1\n";
+        let slines = yaml_highlight_lines(single_hash_utf8);
+        assert_eq!(verbatim(&slines), single_hash_utf8);
+        assert_eq!(slines[0].spans[0].cls, TokenClass::Comment);
+        assert_eq!(
+            classes_of(&slines, "1"),
+            HashSet::from([TokenClass::Number])
+        );
+
+        let cloud_init = "## template: jinja\n#cloud-config\na: 1\n";
+        let clines = yaml_highlight_lines(cloud_init);
+        assert_eq!(verbatim(&clines), cloud_init);
+        assert_eq!(clines[0].spans[0].cls, TokenClass::Keyword);
+        assert_eq!(clines[1].spans[0].cls, TokenClass::Keyword);
+        assert_eq!(
+            classes_of(&clines, "a"),
+            HashSet::from([TokenClass::PropertyName])
+        );
     }
 }

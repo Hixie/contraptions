@@ -1,18 +1,19 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use ring::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use ring::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::decoder::DecodedLanguageSource;
+use crate::gitenv::clear_local_git_env;
 use crate::languages::{
     LanguageInputKind, decode_with_decoder, lookup_language_for_file, probe_is_binary,
 };
@@ -344,15 +345,6 @@ pub fn git_blob_sha1(bytes: &[u8]) -> String {
     hex_encode(ctx.finish().as_ref())
 }
 
-/// Compute Git's SHA-256 blob object name (`blob <len>\0<bytes>`) using `ring`.
-pub fn git_blob_sha256(bytes: &[u8]) -> String {
-    let header = format!("blob {}\0", bytes.len());
-    let mut ctx = DigestContext::new(&SHA256);
-    ctx.update(header.as_bytes());
-    ctx.update(bytes);
-    hex_encode(ctx.finish().as_ref())
-}
-
 /// Outcome of a successful `HEAD` commit amend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmendResult {
@@ -411,7 +403,7 @@ pub trait GitRunner: Send + Sync {
         files: &HashMap<String, String>,
         expected_head: &str,
         expected_ref: Option<&str>,
-        expected_workspace: Option<&HashMap<String, String>>,
+        expected_workspace: Option<&HashMap<String, Vec<u8>>>,
     ) -> Result<AmendResult, String>;
 }
 
@@ -480,7 +472,7 @@ fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let base = std::env::temp_dir();
     for _ in 0..64 {
         let candidate = base.join(format!("{prefix}{}", random_uuid()));
-        match fs::create_dir(&candidate) {
+        match DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
@@ -580,7 +572,6 @@ struct CmdResult {
 struct RealGit {
     cwd: PathBuf,
     fs: Arc<dyn GitFileSystem>,
-    cached_root: Mutex<Option<PathBuf>>,
 }
 
 impl RealGit {
@@ -591,6 +582,7 @@ impl RealGit {
         command_cwd: &Path,
     ) -> Result<CmdResult, String> {
         let mut cmd = Command::new("git");
+        clear_local_git_env(&mut cmd);
         cmd.args(args)
             .current_dir(command_cwd)
             .stdin(Stdio::null())
@@ -638,18 +630,13 @@ impl RealGit {
     }
 
     fn get_repo_root(&self) -> Result<PathBuf, String> {
-        if let Some(ref root) = *self.cached_root.lock().expect("cached_root mutex") {
-            return Ok(root.clone());
-        }
         let raw = self.run_text(&["rev-parse", "--show-toplevel"], None, &self.cwd)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("git repository root is unavailable".to_owned());
         }
         let root_path = PathBuf::from(trimmed);
-        let resolved = fs::canonicalize(&root_path).unwrap_or(root_path);
-        *self.cached_root.lock().expect("cached_root mutex") = Some(resolved.clone());
-        Ok(resolved)
+        Ok(fs::canonicalize(&root_path).unwrap_or(root_path))
     }
 
     fn repo_path(&self, path: &str) -> Result<String, String> {
@@ -688,6 +675,9 @@ impl RealGit {
         let canonical_path = match fs::canonicalize(p) {
             Ok(c) => c,
             Err(_) => {
+                if fs::symlink_metadata(p).is_ok() {
+                    return Err(format!("git amend path is outside the repository: {path}"));
+                }
                 let parent = p
                     .parent()
                     .ok_or_else(|| format!("git amend path is outside the repository: {path}"))?;
@@ -1316,7 +1306,7 @@ impl GitRunner for RealGit {
         files: &HashMap<String, String>,
         expected_head: &str,
         expected_ref: Option<&str>,
-        expected_workspace: Option<&HashMap<String, String>>,
+        expected_workspace: Option<&HashMap<String, Vec<u8>>>,
     ) -> Result<AmendResult, String> {
         let root = self.get_repo_root()?;
         let reference_storage = self
@@ -1561,7 +1551,7 @@ impl GitRunner for RealGit {
         };
 
         let mut sorted_files: Vec<(&String, &String)> = files.iter().collect();
-        sorted_files.sort_by(|(a, _), (b, _)| a.cmp(b));
+        sorted_files.sort_by_key(|(a, _)| *a);
 
         let attempt = (|| -> Result<AmendResult, String> {
             let mut prepared = Vec::with_capacity(sorted_files.len());
@@ -1815,9 +1805,10 @@ impl GitRunner for RealGit {
                 ) else {
                     return Vec::new();
                 };
-                let Ok(content) = fs::read_to_string(log_path_raw.trim()) else {
+                let Ok(raw_bytes) = fs::read(log_path_raw.trim()) else {
                     return Vec::new();
                 };
+                let content = String::from_utf8_lossy(&raw_bytes);
                 let mut out = Vec::new();
                 for (sequence, line) in content.split('\n').enumerate() {
                     let Some((meta, msg)) = line.split_once('\t') else {
@@ -1900,8 +1891,8 @@ impl GitRunner for RealGit {
             };
 
             let transaction_transitions: Vec<ReflogTransition> =
-                match fs::read_to_string(&reference_journal) {
-                    Ok(journal) => journal
+                match fs::read(&reference_journal) {
+                    Ok(raw_bytes) => String::from_utf8_lossy(&raw_bytes)
                         .split('\n')
                         .enumerate()
                         .filter_map(|(sequence, line)| {
@@ -2176,15 +2167,15 @@ impl GitRunner for RealGit {
             }
 
             if let Some(exp_ws) = expected_workspace {
-                let mut ws_entries: Vec<(&String, &String)> = exp_ws.iter().collect();
-                ws_entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-                for (ws_path, expected) in ws_entries {
-                    let actual = fs::read_to_string(ws_path).map_err(|_| {
+                let mut ws_entries: Vec<(&String, &Vec<u8>)> = exp_ws.iter().collect();
+                ws_entries.sort_by_key(|(a, _)| *a);
+                for (ws_path, expected_bytes) in ws_entries {
+                    let raw = fs::read(ws_path).map_err(|_| {
                         format!(
                             "{ws_path} could not be read after commit hooks ran; no commit was amended."
                         )
                     })?;
-                    if &actual != expected {
+                    if &raw != expected_bytes {
                         return Err(format!(
                             "{ws_path} changed while commit hooks ran; no commit was amended."
                         ));
@@ -2318,7 +2309,6 @@ pub fn real_git_with_fs(cwd: impl AsRef<Path>, fs: Arc<dyn GitFileSystem>) -> Ar
     Arc::new(RealGit {
         cwd: cwd.as_ref().to_path_buf(),
         fs,
-        cached_root: Mutex::new(None),
     })
 }
 
@@ -2488,7 +2478,7 @@ mod tests {
         let mut expected_ws = HashMap::new();
         expected_ws.insert(
             file_path.to_string_lossy().into_owned(),
-            "ONE\ntwo\nTHREE\n".to_owned(),
+            b"ONE\ntwo\nTHREE\n".to_vec(),
         );
 
         let res = runner
@@ -2549,5 +2539,118 @@ mod tests {
             "unexpected: {err2}"
         );
         assert_eq!(runner.head_sha().as_deref(), Some(head.as_str()));
+    }
+
+    #[test]
+    fn real_git_amends_utf8_bom_tracked_file_and_rejects_post_hook_workspace_divergence() {
+        let repo = TempGuard(temp_repo_dir("bom"));
+        init_repo(&repo.0);
+
+        let bom_rel = repo.0.join("bom.txt");
+        fs::write(&bom_rel, b"\xef\xbb\xbfalpha\nbeta\n").expect("write bom.txt");
+        git_run(&repo.0, &["add", "bom.txt"]);
+        git_run(&repo.0, &["commit", "-q", "-m", "track utf8 bom file"]);
+
+        let runner = real_git(&repo.0);
+        let head = runner.head_sha().expect("head sha");
+        let head_ref = runner.head_ref().expect("head ref");
+        let bom_path = fs::canonicalize(&bom_rel).expect("canonical bom.txt");
+        let bom_key = bom_path.to_string_lossy().into_owned();
+
+        assert_eq!(
+            runner
+                .file_at_commit(&head, &bom_key)
+                .expect("read committed bom.txt")
+                .as_deref(),
+            Some("alpha\nbeta\n")
+        );
+
+        // Update working tree with leading UTF-8 BOM preserved and verify clean workspace match.
+        fs::write(&bom_path, b"\xef\xbb\xbfalpha\nBETA\n").expect("write updated bom.txt");
+        let mut amend_files = HashMap::new();
+        amend_files.insert(bom_key.clone(), "alpha\nBETA\n".to_owned());
+        let mut expected_ws = HashMap::new();
+        expected_ws.insert(bom_key.clone(), b"\xef\xbb\xbfalpha\nBETA\n".to_vec());
+
+        let amended = runner
+            .amend_commit(
+                Some("track utf8 bom file\n\nupdated body"),
+                &amend_files,
+                &head,
+                Some(&head_ref),
+                Some(&expected_ws),
+            )
+            .expect("clean utf8 bom workspace must amend");
+        assert_ne!(amended.head, head);
+        assert_eq!(
+            fs::read(&bom_path).expect("read working bom.txt"),
+            b"\xef\xbb\xbfalpha\nBETA\n"
+        );
+        assert_eq!(
+            git_run(&repo.0, &["status", "--porcelain"]),
+            "",
+            "amended BOM blob must match working tree identically"
+        );
+
+        // A file with a leading UTF-8 byte order mark whose body also begins with U+FEFF amends cleanly.
+        let double_rel = repo.0.join("double_bom.txt");
+        fs::write(&double_rel, b"\xef\xbb\xbf\xef\xbb\xbfalpha\nbeta\n")
+            .expect("write double_bom.txt");
+        git_run(&repo.0, &["add", "double_bom.txt"]);
+        git_run(&repo.0, &["commit", "-q", "-m", "track double bom file"]);
+        let double_head = runner.head_sha().expect("double head sha");
+        let double_path = fs::canonicalize(&double_rel).expect("canonical double_bom.txt");
+        let double_key = double_path.to_string_lossy().into_owned();
+        fs::write(&double_path, b"\xef\xbb\xbf\xef\xbb\xbfalpha\nBETA\n")
+            .expect("write updated double_bom.txt");
+        let mut double_files = HashMap::new();
+        double_files.insert(double_key.clone(), "\u{FEFF}alpha\nBETA\n".to_owned());
+        let mut double_expected_ws = HashMap::new();
+        double_expected_ws.insert(
+            double_key,
+            b"\xef\xbb\xbf\xef\xbb\xbfalpha\nBETA\n".to_vec(),
+        );
+        let double_amended = runner
+            .amend_commit(
+                Some("track double bom file\n\nupdated"),
+                &double_files,
+                &double_head,
+                Some(&head_ref),
+                Some(&double_expected_ws),
+            )
+            .expect("BOM file whose body starts with U+FEFF must amend cleanly");
+        assert_ne!(double_amended.head, double_head);
+        assert_eq!(git_run(&repo.0, &["status", "--porcelain"]), "");
+
+        // When a post-commit hook strips the UTF-8 byte order mark from bom.txt, amend_commit rolls HEAD back.
+        let hooks_dir = repo.0.join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).expect("mkdir hooks");
+        let post_commit = hooks_dir.join("post-commit");
+        let strip_bom_hook = format!(
+            "#!/bin/sh\nprintf 'alpha\\nBETA\\n' > '{}'\n",
+            bom_path.to_string_lossy()
+        );
+        fs::write(&post_commit, strip_bom_hook).expect("write bom-stripping post-commit hook");
+        fs::set_permissions(&post_commit, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+        let mut expected_bom_bytes = HashMap::new();
+        expected_bom_bytes.insert(bom_key, b"\xef\xbb\xbfalpha\nBETA\n".to_vec());
+        let diverge_err = runner
+            .amend_commit(
+                Some("should not stick"),
+                &HashMap::new(),
+                &double_amended.head,
+                Some(&head_ref),
+                Some(&expected_bom_bytes),
+            )
+            .expect_err("post-hook BOM stripping must fail");
+        assert!(
+            diverge_err.contains("changed while commit hooks ran; no commit was amended."),
+            "unexpected error: {diverge_err}"
+        );
+        assert_eq!(
+            runner.head_sha().as_deref(),
+            Some(double_amended.head.as_str())
+        );
     }
 }

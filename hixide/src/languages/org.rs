@@ -113,14 +113,19 @@ fn headline_level(line: &str) -> Option<usize> {
 fn parse_block_line(line: &str) -> Option<ParsedBlock<'_>> {
     let ws = skip_space(line, 0);
     let after_ws = &line[ws..];
-    let (prefix_len, is_begin) =
-        if after_ws.len() >= 8 && after_ws[..8].eq_ignore_ascii_case("#+begin_") {
-            (8, true)
-        } else if after_ws.len() >= 6 && after_ws[..6].eq_ignore_ascii_case("#+end_") {
-            (6, false)
-        } else {
-            return None;
-        };
+    let (prefix_len, is_begin) = if after_ws
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("#+begin_"))
+    {
+        (8, true)
+    } else if after_ws
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("#+end_"))
+    {
+        (6, false)
+    } else {
+        return None;
+    };
     let delim_end = ws + prefix_len;
     let after_delim = &line[delim_end..];
     let name_len = after_delim
@@ -141,7 +146,10 @@ fn parse_todo_declaration(line: &str) -> Option<&str> {
     let ws = skip_space(line, 0);
     let after = &line[ws..];
     for prefix in ["#+todo:", "#+seq_todo:", "#+typ_todo:"] {
-        if after.len() >= prefix.len() && after[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if after
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
             return Some(&after[prefix.len()..]);
         }
     }
@@ -169,15 +177,13 @@ fn parse_keyword_line(line: &str) -> Option<usize> {
         return None;
     }
     let key_body = &after[2..];
-    let mut len = 0usize;
-    for (idx, ch) in key_body.char_indices() {
+    for (len, (idx, ch)) in key_body.char_indices().enumerate() {
         if ch == ':' {
             return (len > 0).then_some(ws + 2 + idx + 1);
         }
         if ch.is_whitespace() {
             return None;
         }
-        len += 1;
     }
     None
 }
@@ -201,8 +207,9 @@ fn is_drawer_end(line: &str) -> bool {
 
 fn is_properties_drawer_start(line: &str) -> bool {
     let after = &line[skip_space(line, 0)..];
-    after.len() >= ":properties:".len()
-        && after[..":properties:".len()].eq_ignore_ascii_case(":properties:")
+    after
+        .get(..":properties:".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(":properties:"))
 }
 
 fn parse_property_name_end(line: &str) -> Option<usize> {
@@ -678,7 +685,8 @@ impl<'a> Scanner<'a> {
         let mut starts = Vec::with_capacity(end - first);
         let mut view_lines = Vec::with_capacity(end - first);
         for sl in &self.lines[first..end] {
-            let dedented = &sl.text[indent.min(sl.text.len())..];
+            let cut = skip_space(sl.text, 0).min(indent);
+            let dedented = &sl.text[cut..];
             let unescaped = unescape_org_block_line(dedented);
             starts.push(sl.start + sl.text.len() - unescaped.len());
             view_lines.push(unescaped);
@@ -801,14 +809,13 @@ impl<'a> Scanner<'a> {
                 }
             }
 
-            if b == b'<' || b == b'[' {
-                if let Some(m) = timestamp_regex().find(&line[i..to]) {
+            if (b == b'<' || b == b'[')
+                && let Some(m) = timestamp_regex().find(&line[i..to]) {
                     let end = i + m.end();
                     self.mark(TokenClass::Number, at, i, end);
                     i = end;
                     continue;
                 }
-            }
 
             if (b == b'~' || b == b'=') && i + 1 < to {
                 let next_non_ws = line[i + 1..to]
@@ -1079,5 +1086,79 @@ mod tests {
         let lines = org_lines(crlf);
         assert_eq!(verbatim(&lines), crlf);
         assert_eq!(spans_of(crlf, 2), vec![("- literal".into(), TokenClass::String)]);
+    }
+
+    #[test]
+    fn handles_long_multibyte_utf8_property_drawer_keys_on_char_boundaries() {
+        let long_key = format!(":প্রপার্টি_ключ_{}:", "é".repeat(40));
+        let src = format!(
+            "* Heading\n:PROPERTIES:\n{long_key} café-value\n:ключ с пробелом: plain\n:: empty\n:END:\n:outside_ключ: plain"
+        );
+        let doc = org_document(&src);
+        assert_eq!(verbatim(&doc.lines), src);
+        for (line_idx, line) in doc.lines.iter().enumerate() {
+            let mut col = 0usize;
+            for span in &line.spans {
+                assert_eq!(span.col, col, "line {line_idx} column boundary mismatch");
+                col += span.text.chars().count();
+            }
+        }
+        assert_eq!(
+            spans_of(&src, 2),
+            vec![
+                (long_key, TokenClass::PropertyName),
+                ("café-value".into(), TokenClass::String),
+            ]
+        );
+        assert!(
+            spans_of(&src, 3)
+                .iter()
+                .all(|(_, cls)| *cls == TokenClass::Plain)
+        );
+        assert!(
+            spans_of(&src, 4)
+                .iter()
+                .all(|(_, cls)| *cls == TokenClass::Plain)
+        );
+        assert!(
+            spans_of(&src, 6)
+                .iter()
+                .all(|(_, cls)| *cls == TokenClass::Plain)
+        );
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_drawer_headers_and_embedded_indents() {
+        let custom_drawer = ":ключ12з:\n:ID: 1\n:end:\n   #+begin_src json\n   {\"a\": 1}\n\u{00a0}\u{00a0}\n   #+end_src";
+        let custom_lines = org_lines(custom_drawer);
+        assert_eq!(verbatim(&custom_lines), custom_drawer);
+        assert_eq!(
+            spans_of(custom_drawer, 0),
+            vec![(":ключ12з:".into(), TokenClass::Keyword)]
+        );
+        assert!(
+            spans_of(custom_drawer, 1)
+                .iter()
+                .all(|(_, cls)| *cls == TokenClass::Plain)
+        );
+        assert_eq!(
+            spans_of(custom_drawer, 2),
+            vec![(":end:".into(), TokenClass::Keyword)]
+        );
+
+        let props_drawer = ":PROPERTIES:\n:ID: 1\n:END:";
+        let props_lines = org_lines(props_drawer);
+        assert_eq!(verbatim(&props_lines), props_drawer);
+        assert_eq!(
+            spans_of(props_drawer, 0),
+            vec![(":PROPERTIES:".into(), TokenClass::Keyword)]
+        );
+        assert_eq!(
+            spans_of(props_drawer, 1),
+            vec![
+                (":ID:".into(), TokenClass::PropertyName),
+                ("1".into(), TokenClass::String),
+            ]
+        );
     }
 }

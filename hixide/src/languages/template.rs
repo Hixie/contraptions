@@ -79,7 +79,7 @@ impl TemplateSyntax {
 
 /// Strip a matching template suffix from `file_name` (case-insensitively), returning
 /// the underlying host filename when present.
-pub fn template_host_name<'a>(syntax: TemplateSyntax, file_name: &'a str) -> Option<&'a str> {
+pub fn template_host_name(syntax: TemplateSyntax, file_name: &str) -> Option<&str> {
     for &suffix in syntax.suffixes {
         if file_name.len() >= suffix.len() {
             let cut = file_name.len() - suffix.len();
@@ -409,7 +409,6 @@ fn reveal(
     Vec<StructureNode>,
     HashMap<String, Vec<Definition>>,
 ) {
-    let mut renamed: HashMap<(usize, String), StructureNode> = HashMap::new();
     let source = StructureSource::new(text);
 
     let first_region = |offset: usize| -> usize {
@@ -538,141 +537,157 @@ fn reveal(
             .into_owned()
     };
 
-    fn reveal_node_rec(
-        node: &StructureNode,
-        hidden: &str,
-        source: &StructureSource,
-        region_around: &dyn Fn(usize) -> Option<TemplateRegion>,
-        spell_range: &dyn Fn(usize, usize) -> String,
-        spell_cuts: &dyn Fn(&str, &StructureNode) -> String,
-        spell_marks: &dyn Fn(&str) -> String,
-        renamed: &mut HashMap<(usize, String), StructureNode>,
-    ) -> StructureNode {
-        let mut label = spell_cuts(&node.label, node);
-        let revealed_name = node.name.as_ref().map(|raw_name| {
-            let mut earlier = 0usize;
-            let found_at = node
-                .name_offset
-                .and_then(|noff| {
-                    hidden
-                        .get(noff..node.end_offset)
-                        .and_then(|s| s.find(raw_name.as_str()).map(|rel| (noff, rel)))
-                })
-                .filter(|&(noff, rel)| !has_word_char(&hidden[noff..noff + rel]));
-
-            let spelled = if let Some((noff, rel)) = found_at {
-                let start = noff + rel;
-                let sp = spell_range(start, start + raw_name.len());
-                if !raw_name.is_empty() && node.start_offset < start {
-                    let mut search_from = node.start_offset;
-                    while search_from < start
-                        && let Some(rel_hit) = hidden[search_from..].find(raw_name.as_str())
-                    {
-                        let hit = search_from + rel_hit;
-                        if hit >= start {
-                            break;
-                        }
-                        earlier += 1;
-                        let step = hidden[hit..].chars().next().map_or(1, char::len_utf8);
-                        search_from = hit + step;
-                    }
-                }
-                sp
-            } else {
-                spell_marks(&spell_cuts(raw_name, node))
-            };
-
-            if !raw_name.is_empty() {
-                let mut search_pos = 0usize;
-                let mut target_index = None;
-                let mut remaining = earlier;
-                while search_pos <= label.len()
-                    && let Some(rel_idx) = label[search_pos..].find(raw_name.as_str())
-                {
-                    let idx = search_pos + rel_idx;
-                    if remaining == 0 {
-                        target_index = Some(idx);
-                        break;
-                    }
-                    remaining -= 1;
-                    let step = label[idx..].chars().next().map_or(1, char::len_utf8);
-                    search_pos = idx + step;
-                }
-                if let Some(idx) = target_index {
-                    let mut next_label =
-                        String::with_capacity(label.len() - raw_name.len() + spelled.len());
-                    next_label.push_str(&label[..idx]);
-                    next_label.push_str(&spelled);
-                    next_label.push_str(&label[idx + raw_name.len()..]);
-                    label = next_label;
-                }
-            }
-            spelled
-        });
-
-        label = spell_marks(&label);
-        let start_offset = region_around(node.start_offset)
-            .map_or(node.start_offset, |r| r.start);
-        let end_offset = region_around(node.end_offset)
-            .map_or(node.end_offset, |r| r.end);
-        let start_line = line_index_of(&source.line_starts, start_offset);
-        let end_probe = end_offset.saturating_sub(1).max(start_offset);
-        let end_line = line_index_of(&source.line_starts, end_probe);
-        let children = node
-            .children
-            .iter()
-            .map(|c| {
-                reveal_node_rec(
-                    c,
-                    hidden,
-                    source,
-                    region_around,
-                    spell_range,
-                    spell_cuts,
-                    spell_marks,
-                    renamed,
-                )
-            })
-            .collect();
-
-        let revealed = StructureNode {
-            kind: node.kind,
-            label,
-            name: revealed_name,
-            name_offset: node.name_offset,
-            start_line,
-            end_line,
-            start_col: source.columns.column_of(start_line, start_offset),
-            end_col: source.columns.column_of(end_line, end_offset),
-            start_offset,
-            end_offset,
-            depth: node.depth,
-            children,
-            meta: node.meta.clone(),
-            ast_kinds: node.ast_kinds.clone(),
-        };
-        if let Some(ref orig_name) = node.name {
-            renamed.insert((node.start_offset, orig_name.clone()), revealed.clone());
-        }
-        revealed
+    struct RevealNodeCtx<'a> {
+        hidden: &'a str,
+        source: &'a StructureSource,
+        region_around: &'a dyn Fn(usize) -> Option<TemplateRegion>,
+        spell_range: &'a dyn Fn(usize, usize) -> String,
+        spell_cuts: &'a dyn Fn(&str, &StructureNode) -> String,
+        spell_marks: &'a dyn Fn(&str) -> String,
+        renamed: HashMap<(usize, String), StructureNode>,
     }
 
-    let structure: Vec<StructureNode> = document
+    impl RevealNodeCtx<'_> {
+        fn reveal_single_node(
+            &mut self,
+            node: &StructureNode,
+            children: Vec<StructureNode>,
+        ) -> StructureNode {
+            let mut label = (self.spell_cuts)(&node.label, node);
+            let revealed_name = node.name.as_ref().map(|raw_name| {
+                let mut earlier = 0usize;
+                let found_at = node
+                    .name_offset
+                    .and_then(|noff| {
+                        self.hidden
+                            .get(noff..node.end_offset)
+                            .and_then(|s| s.find(raw_name.as_str()).map(|rel| (noff, rel)))
+                    })
+                    .filter(|&(noff, rel)| !has_word_char(&self.hidden[noff..noff + rel]));
+
+                let spelled = if let Some((noff, rel)) = found_at {
+                    let start = noff + rel;
+                    let sp = (self.spell_range)(start, start + raw_name.len());
+                    if !raw_name.is_empty() && node.start_offset < start {
+                        let mut search_from = node.start_offset;
+                        while search_from < start
+                            && let Some(rel_hit) = self.hidden[search_from..].find(raw_name.as_str())
+                        {
+                            let hit = search_from + rel_hit;
+                            if hit >= start {
+                                break;
+                            }
+                            earlier += 1;
+                            let step = self.hidden[hit..].chars().next().map_or(1, char::len_utf8);
+                            search_from = hit + step;
+                        }
+                    }
+                    sp
+                } else {
+                    (self.spell_marks)(&(self.spell_cuts)(raw_name, node))
+                };
+
+                if !raw_name.is_empty() {
+                    let mut search_pos = 0usize;
+                    let mut target_index = None;
+                    let mut remaining = earlier;
+                    while search_pos <= label.len()
+                        && let Some(rel_idx) = label[search_pos..].find(raw_name.as_str())
+                    {
+                        let idx = search_pos + rel_idx;
+                        if remaining == 0 {
+                            target_index = Some(idx);
+                            break;
+                        }
+                        remaining -= 1;
+                        let step = label[idx..].chars().next().map_or(1, char::len_utf8);
+                        search_pos = idx + step;
+                    }
+                    if let Some(idx) = target_index {
+                        let mut next_label =
+                            String::with_capacity(label.len() - raw_name.len() + spelled.len());
+                        next_label.push_str(&label[..idx]);
+                        next_label.push_str(&spelled);
+                        next_label.push_str(&label[idx + raw_name.len()..]);
+                        label = next_label;
+                    }
+                }
+                spelled
+            });
+
+            label = (self.spell_marks)(&label);
+            let start_offset = (self.region_around)(node.start_offset)
+                .map_or(node.start_offset, |r| r.start);
+            let end_offset = (self.region_around)(node.end_offset)
+                .map_or(node.end_offset, |r| r.end);
+            let start_line = line_index_of(&self.source.line_starts, start_offset);
+            let end_probe = end_offset.saturating_sub(1).max(start_offset);
+            let end_line = line_index_of(&self.source.line_starts, end_probe);
+
+            let revealed = StructureNode {
+                kind: node.kind,
+                label,
+                name: revealed_name,
+                name_offset: node.name_offset,
+                start_line,
+                end_line,
+                start_col: self.source.columns.column_of(start_line, start_offset),
+                end_col: self.source.columns.column_of(end_line, end_offset),
+                start_offset,
+                end_offset,
+                depth: node.depth,
+                children,
+                meta: node.meta.clone(),
+                ast_kinds: node.ast_kinds.clone(),
+            };
+            if let Some(ref orig_name) = node.name {
+                self.renamed.insert(
+                    (node.start_offset, orig_name.clone()),
+                    revealed.clone_without_children(),
+                );
+            }
+            revealed
+        }
+    }
+
+    enum RevealStep<'a> {
+        Enter(&'a StructureNode),
+        Build(&'a StructureNode, usize),
+    }
+
+    let mut reveal_ctx = RevealNodeCtx {
+        hidden,
+        source: &source,
+        region_around: &region_around,
+        spell_range: &spell_range,
+        spell_cuts: &spell_cuts,
+        spell_marks: &spell_marks,
+        renamed: HashMap::new(),
+    };
+    let mut work: Vec<RevealStep<'_>> = document
         .structure
         .iter()
-        .map(|n| {
-            reveal_node_rec(
-                n,
-                hidden,
-                &source,
-                &region_around,
-                &spell_range,
-                &spell_cuts,
-                &spell_marks,
-                &mut renamed,
-            )
-        })
+        .rev()
+        .map(RevealStep::Enter)
         .collect();
+    let mut built_nodes: Vec<StructureNode> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            RevealStep::Enter(node) => {
+                work.push(RevealStep::Build(node, node.children.len()));
+                for child in node.children.iter().rev() {
+                    work.push(RevealStep::Enter(child));
+                }
+            }
+            RevealStep::Build(node, child_count) => {
+                let split_at = built_nodes.len() - child_count;
+                let children = built_nodes.split_off(split_at);
+                built_nodes.push(reveal_ctx.reveal_single_node(node, children));
+            }
+        }
+    }
+    let renamed = reveal_ctx.renamed;
+    let structure = built_nodes;
     let flat_structure = flatten_structure(&structure);
 
     let mut definitions: HashMap<String, Vec<Definition>> = HashMap::new();
@@ -709,4 +724,60 @@ fn reveal(
     }
 
     (structure, flat_structure, definitions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::languages::jinja::JINJA_SYNTAX;
+    use crate::languages::registry::{
+        MAX_TEMPLATE_LAYERS, filename_settles_language, language_for_file, language_for_name,
+    };
+    use crate::languages::scanned::lean_language;
+
+    #[test]
+    fn template_layer_detection_stops_at_max_template_layers() {
+        assert_eq!(language_for_file(Some("page.html.j2")).id(), "jinja-html");
+        assert!(filename_settles_language(Some("page.html.j2")));
+        let at_limit = format!("page.html{}", ".j2".repeat(MAX_TEMPLATE_LAYERS));
+        let expected_at_limit = format!("{}html", "jinja-".repeat(MAX_TEMPLATE_LAYERS));
+        assert_eq!(language_for_file(Some(&at_limit)).id(), expected_at_limit);
+        assert_eq!(
+            language_for_name(&expected_at_limit).unwrap().id(),
+            expected_at_limit
+        );
+
+        let capped_id = ["jinja"; MAX_TEMPLATE_LAYERS].join("-");
+        assert_eq!(
+            language_for_file(Some("x.j2.j2.j2.j2.j2.j2")).id(),
+            capped_id
+        );
+        assert_eq!(
+            language_for_file(Some("page.html.j2.j2.j2.j2.j2.j2")).id(),
+            capped_id
+        );
+        assert!(!filename_settles_language(Some("x.j2.j2.j2.j2.j2.j2")));
+        let over_limit_name = format!("{}html", "jinja-".repeat(MAX_TEMPLATE_LAYERS + 1));
+        assert!(language_for_name(&over_limit_name).is_none());
+    }
+
+    #[test]
+    fn iterative_reveal_restores_deep_structure_trees_and_definitions() {
+        let depth = 300usize;
+        let lean_tmpl = template_language(JINJA_SYNTAX, lean_language());
+        let src = format!(
+            "{}def {{{{ fn_name }}}} := 1\n{}",
+            "namespace N\n".repeat(depth),
+            "end N\n".repeat(depth)
+        );
+        let doc = lean_tmpl.parse_document(&src, Some("Deep.lean.j2"), false);
+        assert_eq!(doc.flat_structure.len(), depth + 1);
+        assert_eq!(doc.flat_structure[0].label, "namespace N");
+        let leaf = doc.flat_structure.last().unwrap();
+        assert_eq!(leaf.depth, depth);
+        assert_eq!(leaf.label, "def {{ fn_name }}");
+        assert_eq!(leaf.name.as_deref(), Some("{{ fn_name }}"));
+        assert!(doc.definitions.contains_key("{{ fn_name }}"));
+        assert!(!doc.definitions.keys().any(|k| k.starts_with('_')));
+    }
 }

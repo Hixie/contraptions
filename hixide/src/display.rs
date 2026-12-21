@@ -118,15 +118,13 @@ fn source_points(line: &Line, styler: impl Fn(&Span) -> Style) -> Vec<SourcePoin
     let mut index = 0usize;
     for span in &line.spans {
         let syntax = styler(span);
-        let mut col = span.col;
-        for cp in span.text.chars() {
+        for (offset, cp) in span.text.chars().enumerate() {
             out.push(SourcePoint {
                 cp,
-                col,
+                col: span.col + offset,
                 index,
                 syntax,
             });
-            col += 1;
             index += cp.len_utf8();
         }
     }
@@ -869,7 +867,7 @@ pub fn truncate(text: &str, max: usize, drop_tail: bool) -> String {
     }
     let mut kept = 0usize;
     let mut used = 0usize;
-    while kept < chars.len() && used + widths[kept] <= max - 1 {
+    while kept < chars.len() && used + widths[kept] < max {
         used += widths[kept];
         kept += 1;
     }
@@ -890,22 +888,10 @@ pub fn truncate(text: &str, max: usize, drop_tail: bool) -> String {
 /// Reader-visible characters of `text` after control-picture substitution, each holding
 /// the verbatim slice of `text` that produced it.
 pub fn drawn_characters(text: &str) -> Vec<String> {
-    let shown = show_controls(text);
-    let mut chars = text.char_indices();
-    let mut out = Vec::new();
-    let mut start_byte = 0usize;
-    for g in graphemes(&shown) {
-        let count = g.chars().count();
-        let mut end_byte = start_byte;
-        for _ in 0..count {
-            if let Some((idx, ch)) = chars.next() {
-                end_byte = idx + ch.len_utf8();
-            }
-        }
-        out.push(text[start_byte..end_byte].to_owned());
-        start_byte = end_byte;
-    }
-    out
+    crate::tasklog::drawn_characters(text)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 struct CsiMatch {

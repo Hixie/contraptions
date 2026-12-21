@@ -18,7 +18,6 @@ pub mod typescript;
 pub mod yaml;
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
@@ -36,8 +35,6 @@ fn cached_regex(pat: &'static str) -> Option<Regex> {
 use crate::decoder::{
     DecodedLanguageSource, DecoderId, Utf8BinaryProbe, decode_raw_bytes, decode_utf8,
 };
-use crate::diffremap::remap_structure;
-use crate::languages::classes::RecoloringHighlighter;
 use crate::lines::CodePointColumns;
 use crate::model::{Definition, Document, Line, StructureNode, ViewMode};
 
@@ -65,6 +62,10 @@ pub trait Semantics: Send + Sync {
     fn definition_of(&self, offset: usize) -> Vec<DefTarget>;
     fn file_lines(&self, file_path: &str) -> Option<Vec<Line>>;
     fn prewarm(&self) {}
+    fn notify_text_changed(&self, _text: &str) {}
+    fn is_external_rpc(&self) -> bool {
+        false
+    }
     fn dispose(&self) {}
 }
 
@@ -84,6 +85,7 @@ pub struct FileLocation {
 pub trait DiffOffsetMap: Send + Sync {
     fn root_files(&self) -> Vec<String>;
     fn to_file(&self, diff_offset: usize) -> Option<FileLocation>;
+    #[allow(clippy::wrong_self_convention)]
     fn from_file(&self, file_path: &str, file_offset: usize) -> Option<usize>;
 }
 
@@ -140,6 +142,7 @@ pub struct SharedExtension {
     pub content: fn(&str) -> bool,
 }
 
+#[derive(Default)]
 pub struct LanguageMetadata {
     pub extensions: &'static [&'static str],
     pub filenames: &'static [&'static str],
@@ -150,19 +153,6 @@ pub struct LanguageMetadata {
     pub shared_extensions: &'static [SharedExtension],
 }
 
-impl Default for LanguageMetadata {
-    fn default() -> Self {
-        Self {
-            extensions: &[],
-            filenames: &[],
-            filename_patterns: &[],
-            aliases: &[],
-            interpreters: &[],
-            signatures: &[],
-            shared_extensions: &[],
-        }
-    }
-}
 
 pub trait Language: Send + Sync {
     fn id(&self) -> &str;
@@ -280,9 +270,9 @@ pub trait Language: Send + Sync {
 }
 
 pub fn basename_of(file_name: &str) -> &str {
-    Path::new(file_name)
-        .file_name()
-        .and_then(|s| s.to_str())
+    file_name
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
         .unwrap_or(file_name)
 }
 
@@ -322,40 +312,6 @@ pub fn metadata_matches_shared_extension(
     })
 }
 
-/// Extract command words from a `#!...` shebang line, stripping `/usr/bin/env` and flags.
-pub fn shebang_words(text: &str) -> Option<Vec<String>> {
-    let first_line = text.split('\n').next()?.trim_end_matches('\r');
-    let rest = first_line.strip_prefix("#!")?.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    let mut parts: Vec<&str> = rest.split_whitespace().collect();
-    if parts.is_empty() {
-        return None;
-    }
-    let first_base = basename_of(parts[0]);
-    if first_base == "env" {
-        parts.remove(0);
-        while let Some(&p) = parts.first() {
-            if p == "-S" || p == "--split-string" {
-                parts.remove(0);
-            } else if p.starts_with('-') || p.contains('=') {
-                parts.remove(0);
-            } else {
-                break;
-            }
-        }
-    }
-    let exec = basename_of(*parts.first()?);
-    let mut out = vec![exec.to_owned()];
-    for &arg in &parts[1..] {
-        if !arg.starts_with('-') {
-            out.push(arg.to_owned());
-        }
-    }
-    Some(out)
-}
-
 pub fn decode_with_decoder(decoder: DecoderId, bytes: &[u8]) -> Result<DecodedLanguageSource, String> {
     match decoder {
         DecoderId::Utf8 => decode_utf8(bytes),
@@ -368,101 +324,17 @@ pub fn probe_is_binary(bytes: &[u8]) -> bool {
     probe.write(bytes) || probe.finish()
 }
 
-pub struct PlainTextFallback;
-
-static PLAIN_META: LanguageMetadata = LanguageMetadata {
-    extensions: &[
-        ".txt", ".text", ".log", ".err", ".out", ".pid", ".lock", ".sha256", ".sha512", ".md5",
-        ".pub", ".pem", ".crt", ".cer", ".csr", ".asc", ".patch",
-    ],
-    filenames: &[
-        "LICENSE",
-        "LICENCE",
-        "COPYING",
-        "NOTICE",
-        "AUTHORS",
-        "PATENTS",
-        "VERSION",
-        ".bazelversion",
-        ".nvmrc",
-        ".node-version",
-        ".python-version",
-        ".ruby-version",
-        ".rust-toolchain",
-        "CODEOWNERS",
-    ],
-    filename_patterns: &[],
-    aliases: &["text", "plain", "none"],
-    interpreters: &[],
-    signatures: &[],
-    shared_extensions: &[],
-};
-
-impl Language for PlainTextFallback {
-    fn id(&self) -> &str {
-        "plain-text"
-    }
-
-    fn metadata(&self) -> &LanguageMetadata {
-        &PLAIN_META
-    }
-
-    fn parse_document(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Document {
-        Document::plain(text)
-    }
-
-    fn highlight_lines(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Vec<Line> {
-        text.split('\n').map(Line::plain).collect()
-    }
-
-    fn create_highlighter(&self, text: &str, _file_name: Option<&str>) -> Box<dyn Highlighter> {
-        Box::new(RecoloringHighlighter::new(text, |s| {
-            s.split('\n').map(Line::plain).collect()
-        }))
-    }
-
-    fn hunk_structure(&self, ctx: HunkStructureContext<'_>) -> Vec<StructureNode> {
-        remap_structure(ctx)
-    }
-}
-
-pub static PLAIN_TEXT_FALLBACK: PlainTextFallback = PlainTextFallback;
-
-pub fn plain_text_language() -> Arc<dyn Language> {
-    static ARC: OnceLock<Arc<dyn Language>> = OnceLock::new();
-    ARC.get_or_init(|| Arc::new(PlainTextFallback)).clone()
-}
-
-pub trait LanguageResolver: Send + Sync {
-    fn for_name(&self, name: &str) -> Option<Arc<dyn Language>>;
-    fn for_file(&self, file_name: Option<&str>) -> Arc<dyn Language>;
-    fn for_source(&self, file_name: Option<&str>, text: &str) -> Arc<dyn Language>;
-}
-
-static RESOLVER: OnceLock<Box<dyn LanguageResolver>> = OnceLock::new();
-
-pub fn set_language_resolver(resolver: Box<dyn LanguageResolver>) {
-    let _ = RESOLVER.set(resolver);
-}
+pub use crate::languages::plain_text::plain_text_language;
 
 pub fn lookup_language_by_name(name: &str) -> Option<Arc<dyn Language>> {
-    if let Some(r) = RESOLVER.get() {
-        return r.for_name(name);
-    }
     crate::languages::registry::language_for_name(name)
 }
 
 pub fn lookup_language_for_file(file_name: Option<&str>) -> Arc<dyn Language> {
-    if let Some(r) = RESOLVER.get() {
-        return r.for_file(file_name);
-    }
     crate::languages::registry::language_for_file(file_name)
 }
 
 pub fn lookup_language_for_source(file_name: Option<&str>, text: &str) -> Arc<dyn Language> {
-    if let Some(r) = RESOLVER.get() {
-        return r.for_source(file_name, text);
-    }
     crate::languages::registry::language_for_source(file_name, text)
 }
 

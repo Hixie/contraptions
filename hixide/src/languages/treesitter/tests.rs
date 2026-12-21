@@ -14,9 +14,10 @@ use crate::languages::treesitter::{
     kotlin_language, pascal_language, python, python_language, rust_language, shell_language,
     starlark_language, swift_language, toml_language,
 };
+use crate::languages::registry::shebang_command;
 use crate::languages::{
     Highlighter, HunkStructureContext, Language, LanguageMetadata, metadata_names_filename,
-    metadata_pattern_matches_filename, shebang_words,
+    metadata_pattern_matches_filename,
 };
 use crate::model::{Document, Line, Span, StructureKind, TokenClass};
 
@@ -53,7 +54,7 @@ fn outline(doc: &Document) -> Vec<(StructureKind, String, usize, usize)> {
 }
 
 fn matches_shebang(lang: &dyn Language, shebang: &str) -> bool {
-    let Some(words) = shebang_words(shebang) else {
+    let Some(words) = shebang_command(shebang) else {
         return false;
     };
     lang.metadata().interpreters.iter().any(|rule| {

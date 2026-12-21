@@ -10,7 +10,9 @@ use crate::commitmsg::{
     find_commit_header_candidates, find_commit_headers, find_commit_messages, message_at,
     same_commit, without_transport_cr,
 };
-use crate::diff::{DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel, parse_diff};
+use crate::diff::{
+    DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel, parse_diff, side_start, strip_first_char,
+};
 use crate::diffcounts::DiffCountFileContext;
 use crate::diffdoc::{
     DiffEdit, DiffFileLanguages, DiffWorkspace, PendingParses, WorkspaceCache,
@@ -29,22 +31,8 @@ use crate::model::{
 const DEFAULT_EXPAND_AMOUNT: usize = 10;
 const MAX_COMPARED_LINE_PAIRS: usize = 1 << 22;
 
-fn strip_first_char(s: &str) -> &str {
-    let mut chars = s.chars();
-    chars.next();
-    chars.as_str()
-}
-
 fn first_char(s: &str) -> Option<char> {
     s.chars().next()
-}
-
-fn side_start(start: usize, count: usize) -> usize {
-    if count == 0 {
-        start
-    } else {
-        start.saturating_sub(1)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -530,7 +518,7 @@ fn collect_file_outputs(
             });
         }
         let base_line_count = file_lines.len();
-        splices.sort_by(|a, b| b.start_index.cmp(&a.start_index));
+        splices.sort_by_key(|b| std::cmp::Reverse(b.start_index));
 
         for h in splices {
             let ending =
@@ -1247,16 +1235,27 @@ fn join_adjacent(
     Some((joined_text, joined_base))
 }
 
+struct ExpandRequest<'a> {
+    current: &'a str,
+    baseline: &'a str,
+    cursor_line: usize,
+    up_in: Option<bool>,
+    amount: usize,
+}
+
 fn expand_context_inner(
     ws: &dyn DiffWorkspace,
     cache: Option<&WorkspaceCache>,
     hunks: &mut Vec<MutableHunk>,
-    current: &str,
-    baseline: &str,
-    cursor_line: usize,
-    up_in: Option<bool>,
-    amount: usize,
+    req: ExpandRequest<'_>,
 ) -> Option<ExpandResult> {
+    let ExpandRequest {
+        current,
+        baseline,
+        cursor_line,
+        up_in,
+        amount,
+    } = req;
     let model = parse_diff(current)?;
     let at = locate_hunk_at(&model, cursor_line)?;
     let content = new_side_text(ws, cache, at.file)?;
@@ -1616,16 +1615,27 @@ struct CompleteHighlightSnapshot {
     hunks: Vec<MutableHunk>,
 }
 
+struct CompleteHunkSide<'a> {
+    hunk: &'a DiffHunk,
+    is_old: bool,
+    complete: &'a [Line],
+    file_side: &'a DiffSide,
+    line_offset: isize,
+}
+
 fn apply_complete_hunk_side(
     raw_lines: &[&str],
     model: &DiffModel,
     lines: &mut [Line],
-    hunk: &DiffHunk,
-    is_old: bool,
-    complete: &[Line],
-    file_side: &DiffSide,
-    line_offset: isize,
+    side: CompleteHunkSide<'_>,
 ) {
+    let CompleteHunkSide {
+        hunk,
+        is_old,
+        complete,
+        file_side,
+        line_offset,
+    } = side;
     for line in (hunk.header_line + 1)..=hunk.end_line {
         let Some(entry) = model.lines.get(line) else {
             continue;
@@ -1661,7 +1671,12 @@ fn rehighlight_hunk_side(
     file_side: &DiffSide,
 ) {
     let mut fragment: Vec<(usize, &str)> = Vec::new();
-    for line in (hunk.header_line + 1)..=hunk.end_line {
+    for (line, &raw) in raw_lines
+        .iter()
+        .enumerate()
+        .take(hunk.end_line + 1)
+        .skip(hunk.header_line + 1)
+    {
         let kind = model.lines.get(line).map(|l| l.kind);
         let included = if is_old {
             matches!(kind, Some(DiffLineKind::Ctx | DiffLineKind::Del))
@@ -1669,7 +1684,7 @@ fn rehighlight_hunk_side(
             matches!(kind, Some(DiffLineKind::Ctx | DiffLineKind::Add))
         };
         if included {
-            fragment.push((line, strip_first_char(raw_lines[line])));
+            fragment.push((line, strip_first_char(raw)));
         }
     }
     let joined = fragment
@@ -1770,11 +1785,13 @@ fn rehighlight_touched_hunks(
                         raw_lines,
                         model,
                         lines,
-                        hunk,
-                        true,
-                        co,
-                        &tf.old_side,
-                        0,
+                        CompleteHunkSide {
+                            hunk,
+                            is_old: true,
+                            complete: co,
+                            file_side: &tf.old_side,
+                            line_offset: 0,
+                        },
                     );
                 } else {
                     rehighlight_hunk_side(raw_lines, model, lines, hunk, true, &tf.old_side);
@@ -1892,11 +1909,13 @@ fn rehighlight_touched_hunks(
                                 raw_lines,
                                 model,
                                 lines,
-                                entry.hunk,
-                                false,
-                                &complete_new,
-                                &entry.side,
-                                start + delta - h_start,
+                                CompleteHunkSide {
+                                    hunk: entry.hunk,
+                                    is_old: false,
+                                    complete: &complete_new,
+                                    file_side: &entry.side,
+                                    line_offset: start + delta - h_start,
+                                },
                             );
                         }
                         delta += entry.hunk.new_count as isize - entry.info.new_count as isize;
@@ -1911,12 +1930,15 @@ fn rehighlight_touched_hunks(
     }
 }
 
+type OldFileLinesFn = Arc<dyn Fn(usize) -> Option<Vec<Line>> + Send + Sync>;
+type DiffLanguagesFn = Arc<dyn Fn(&str, &DiffModel) -> Vec<DiffFileLanguages> + Send + Sync>;
+
 /// Incremental syntax highlighter for unified diffs.
 pub struct DiffHighlighter {
     text: String,
     lines: Vec<Line>,
-    old_file_lines: Option<Arc<dyn Fn(usize) -> Option<Vec<Line>> + Send + Sync>>,
-    languages_for: Arc<dyn Fn(&str, &DiffModel) -> Vec<DiffFileLanguages> + Send + Sync>,
+    old_file_lines: Option<OldFileLinesFn>,
+    languages_for: DiffLanguagesFn,
     complete_files: Option<CompleteHighlightSnapshot>,
     complete_highlighters: HashMap<String, Box<dyn Highlighter>>,
 }
@@ -2007,30 +2029,11 @@ impl DiffWorkspace for NoHighlightWorkspace {
     }
 }
 
-/// Build an incremental [`DiffHighlighter`] seeded with `initial_text` and optional pre-rendered
-/// `seed` lines.
-pub fn create_diff_highlighter(
+fn create_diff_highlighter(
     initial_text: &str,
     seed: Option<&[Line]>,
-    old_file_lines: Option<Arc<dyn Fn(usize) -> Option<Vec<Line>> + Send + Sync>>,
-    languages_for: Option<Arc<dyn Fn(&str, &DiffModel) -> Vec<DiffFileLanguages> + Send + Sync>>,
-    line_endings: Option<&[Option<LineEndingProvenance>]>,
-) -> DiffHighlighter {
-    create_diff_highlighter_internal(
-        initial_text,
-        seed,
-        old_file_lines,
-        languages_for,
-        None,
-        line_endings,
-    )
-}
-
-fn create_diff_highlighter_internal(
-    initial_text: &str,
-    seed: Option<&[Line]>,
-    old_file_lines: Option<Arc<dyn Fn(usize) -> Option<Vec<Line>> + Send + Sync>>,
-    languages_for: Option<Arc<dyn Fn(&str, &DiffModel) -> Vec<DiffFileLanguages> + Send + Sync>>,
+    old_file_lines: Option<OldFileLinesFn>,
+    languages_for: Option<DiffLanguagesFn>,
     complete_files: Option<CompleteHighlightSnapshot>,
     initial_line_endings: Option<&[Option<LineEndingProvenance>]>,
 ) -> DiffHighlighter {
@@ -2504,6 +2507,20 @@ impl DiffWorkspace for EditedWorkspace<'_> {
         self.base.has_utf8_bom(abs_path)
     }
 
+    fn read_current(&self, abs_path: &str) -> Option<(String, bool)> {
+        if let Some(edited) = self.edits.get(abs_path) {
+            return Some((
+                edited.clone(),
+                self.base.has_utf8_bom(abs_path).unwrap_or(false),
+            ));
+        }
+        self.base.read_current(abs_path)
+    }
+
+    fn encode_file(&self, abs_path: &str, text: &str) -> Result<Vec<u8>, String> {
+        self.base.encode_file(abs_path, text)
+    }
+
     fn read_blob(&self, object: &str) -> Option<String> {
         self.base.read_blob(object)
     }
@@ -2528,6 +2545,8 @@ struct ClassifyMemo {
 
 struct DiffEditState {
     expected_files: HashMap<String, String>,
+    expected_boms: HashMap<String, bool>,
+    unrestored_writes: HashMap<String, String>,
     save_hunks: Vec<MutableHunk>,
     expected_head: Option<String>,
     unedited_text: Option<String>,
@@ -3075,9 +3094,9 @@ impl EditableSource for WritableDiffSource {
             }
         };
         let core_ref = Arc::clone(&self.core);
-        let langs_for: Arc<dyn Fn(&str, &DiffModel) -> Vec<DiffFileLanguages> + Send + Sync> =
+        let langs_for: DiffLanguagesFn =
             Arc::new(move |t: &str, m: &DiffModel| core_ref.edited_languages(t, m));
-        Some(Box::new(create_diff_highlighter_internal(
+        Some(Box::new(create_diff_highlighter(
             text,
             seed_lines,
             Some(self.core.edit.old_file_lines_fn()),
@@ -3163,11 +3182,13 @@ impl EditableSource for WritableDiffSource {
             self.core.ws.as_ref(),
             self.core.cache.as_ref(),
             &mut state.save_hunks,
-            current,
-            baseline,
-            cursor_line,
-            up,
-            DEFAULT_EXPAND_AMOUNT,
+            ExpandRequest {
+                current,
+                baseline,
+                cursor_line,
+                up_in: up,
+                amount: DEFAULT_EXPAND_AMOUNT,
+            },
         )
     }
 
@@ -3252,10 +3273,12 @@ impl EditableSource for WritableDiffSource {
             return Err("Edited diff row provenance is incomplete.".to_owned());
         }
 
-        let (expected_files, save_hunks, expected_head) = {
+        let (expected_files, expected_boms, unrestored_writes, save_hunks, expected_head) = {
             let state = self.core.state.lock().expect("diff edit state mutex");
             (
                 state.expected_files.clone(),
+                state.expected_boms.clone(),
+                state.unrestored_writes.clone(),
                 state.save_hunks.clone(),
                 state.expected_head.clone(),
             )
@@ -3393,25 +3416,33 @@ impl EditableSource for WritableDiffSource {
         struct PlannedWrite {
             path: String,
             before: String,
+            before_bom: bool,
+            written_bom: bool,
             contents: String,
         }
 
         let mut writes = Vec::new();
         for path in &ordered_changed_paths {
             let contents = &changes[path];
-            let Some(before) = self.core.ws.read(path) else {
+            let Some((before, before_bom)) = self.core.ws.read_current(path) else {
                 return Err(format!("Could not read {path}; no files were saved."));
             };
             let expected = expected_files.get(path);
-            if Some(&before) != expected && &before != contents {
+            let expected_bom = expected_boms.get(path).copied().unwrap_or(false);
+            let matches_expected = Some(&before) == expected && before_bom == expected_bom;
+            let matches_target = &before == contents && before_bom == expected_bom;
+            let matches_unrestored = unrestored_writes.get(path) == Some(&before);
+            if !matches_expected && !matches_target && !matches_unrestored {
                 return Err(format!(
                     "{path} changed after this view opened; no files were saved."
                 ));
             }
-            if &before != contents {
+            if !matches_target {
                 writes.push(PlannedWrite {
                     path: path.clone(),
                     before,
+                    before_bom,
+                    written_bom: expected_bom,
                     contents: contents.clone(),
                 });
             }
@@ -3427,12 +3458,19 @@ impl EditableSource for WritableDiffSource {
                 && let (Some(git), Some(exp_head)) =
                     (self.core.git.as_ref(), expected_head.as_deref())
             {
+                let mut expected_workspace = HashMap::with_capacity(changes.len());
+                for (path, contents) in &changes {
+                    expected_workspace.insert(
+                        path.clone(),
+                        self.core.ws.encode_file(path, contents)?,
+                    );
+                }
                 let res = git.amend_commit(
                     replacement_message.as_deref(),
                     &commit_files,
                     exp_head,
                     self.core.shown_ref.as_deref(),
-                    Some(&changes),
+                    Some(&expected_workspace),
                 )?;
                 return Ok((Some(res.status), Some(res.head)));
             }
@@ -3449,6 +3487,7 @@ impl EditableSource for WritableDiffSource {
                     if let Some(ref cache) = self.core.cache {
                         cache.forget(&path);
                     }
+                    state.unrestored_writes.remove(&path);
                     state.expected_files.insert(path, contents);
                 }
                 for (hunk_idx, new_start, new_count) in advanced_hunks {
@@ -3459,18 +3498,35 @@ impl EditableSource for WritableDiffSource {
             }
             Err(detail) => {
                 let mut rollback_errors = Vec::new();
+                let mut left_unrestored = Vec::new();
                 for w in attempted.into_iter().rev() {
-                    let live = self.core.ws.read(&w.path);
-                    if live.as_deref() == Some(w.before.as_str()) {
+                    let (live, live_bom) = match self.core.ws.read_current(&w.path) {
+                        Some((t, b)) => (Some(t), Some(b)),
+                        None => (None, None),
+                    };
+                    if live.as_deref() == Some(w.before.as_str())
+                        && live_bom == Some(w.before_bom)
+                    {
                         continue;
                     }
-                    if live.as_deref() != Some(w.contents.as_str()) {
+                    if live.as_deref() != Some(w.contents.as_str())
+                        || live_bom != Some(w.written_bom)
+                    {
+                        if live.as_deref() == Some(w.contents.as_str()) {
+                            left_unrestored.push((w.path.clone(), w.contents.clone()));
+                        }
                         rollback_errors
                             .push(format!("{} changed again and was not restored", w.path));
                         continue;
                     }
                     if let Err(rb_err) = self.core.ws.write(&w.path, &w.before) {
                         rollback_errors.push(rb_err);
+                    }
+                }
+                if !left_unrestored.is_empty() {
+                    let mut state = self.core.state.lock().expect("diff edit state mutex");
+                    for (path, contents) in left_unrestored {
+                        state.unrestored_writes.insert(path, contents);
                     }
                 }
                 if rollback_errors.is_empty() {
@@ -3522,6 +3578,16 @@ pub fn diff_source(
     let save_hunks = mutable_hunks(&edit, &commit_owners);
     let has_resurrectable = save_hunks.iter().any(can_resurrect);
     let expected_files = edit.file_text.clone();
+    let mut expected_boms = HashMap::with_capacity(expected_files.len());
+    for path in expected_files.keys() {
+        let has_bom = edit
+            .file_boms
+            .get(path)
+            .copied()
+            .or_else(|| ws_arc.has_utf8_bom(path))
+            .unwrap_or(false);
+        expected_boms.insert(path.clone(), has_bom);
+    }
     let unedited_text = edit.source_text.clone();
 
     let core = Arc::new(DiffSourceCore {
@@ -3535,6 +3601,8 @@ pub fn diff_source(
         has_rendered_view,
         state: Mutex::new(DiffEditState {
             expected_files,
+            expected_boms,
+            unrestored_writes: HashMap::new(),
             save_hunks,
             expected_head: shown_head,
             unedited_text,
@@ -3626,676 +3694,51 @@ pub fn adjust_hunk_counts(
     true
 }
 
-/// Interactive in-place diff and commit-message buffer editor backed by an [`EditableSource`].
-pub struct DiffEditor<'a> {
-    source: &'a dyn EditableSource,
-    pub lines: Vec<String>,
-    pub line_endings: Vec<Option<LineEndingProvenance>>,
-    pub baseline: String,
-    pub row: usize,
-    pub col: usize,
-    split_row: Option<usize>,
-    pub status_message: String,
-}
-
-impl<'a> DiffEditor<'a> {
-    pub fn new(source: &'a dyn EditableSource, initial_text: &str) -> Self {
-        let lines: Vec<String> = initial_text.split('\n').map(str::to_owned).collect();
-        let line_endings = source
-            .line_ending_provenance(initial_text)
-            .unwrap_or_else(|| vec![None; lines.len()]);
-        Self {
-            source,
-            lines,
-            line_endings,
-            baseline: initial_text.to_owned(),
-            row: 0,
-            col: 0,
-            split_row: None,
-            status_message: String::new(),
-        }
-    }
-
-    pub fn text(&self) -> String {
-        self.lines.join("\n")
-    }
-
-    pub fn dirty(&self) -> bool {
-        self.text() != self.baseline
-    }
-
-    pub fn logical_line_end(&self, row: usize) -> usize {
-        let line = self.lines.get(row).map_or("", String::as_str);
-        let phys = cp_len(line);
-        let ordinary = if line.ends_with('\r') && row + 1 < self.lines.len() {
-            phys.saturating_sub(1)
-        } else {
-            phys
-        };
-        self.source
-            .logical_end(&self.lines, row)
-            .unwrap_or(ordinary)
-            .min(phys)
-    }
-
-    pub fn move_to(&mut self, row: usize, col: usize) {
-        self.row = row.min(self.lines.len().saturating_sub(1));
-        self.col = col.min(self.logical_line_end(self.row));
-    }
-
-    fn splice_lines(
-        &mut self,
-        row: usize,
-        count: usize,
-        replacement: Vec<String>,
-        cursor_row_offset: usize,
-        cursor_col: usize,
-    ) {
-        let end = (row + count).min(self.lines.len());
-        let removed_endings = self.line_endings[row..end].to_vec();
-        let repl_endings: Vec<Option<LineEndingProvenance>> = if count == replacement.len() {
-            removed_endings
-        } else if count == 0 {
-            vec![None; replacement.len()]
-        } else {
-            let inherited = removed_endings.into_iter().rev().flatten().next();
-            vec![inherited; replacement.len()]
-        };
-        self.lines.splice(row..end, replacement);
-        self.line_endings.splice(row..end, repl_endings);
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-            self.line_endings.push(None);
-        }
-        self.row = (row + cursor_row_offset).min(self.lines.len() - 1);
-        self.col = cursor_col.min(cp_len(&self.lines[self.row]));
-    }
-
-    pub fn can_resurrect_removed_line(&self) -> bool {
-        let Some(pol) = self.source.policy() else {
-            return false;
-        };
-        self.lines
-            .get(self.row)
-            .is_some_and(|l| first_char(l) == Some('-'))
-            && pol.region_kind(&self.lines, self.row) == Some(EditRegionKind::Removed)
-    }
-
-    fn not_editable_reason(&self) -> String {
-        if self.can_resurrect_removed_line() {
-            return "This removed line isn't editable; press R to resurrect it.".to_owned();
-        }
-        self.source
-            .policy()
-            .and_then(|p| p.not_editable_message(&self.lines, self.row))
-            .unwrap_or_else(|| "This line isn't editable.".to_owned())
-    }
-
-    fn in_message_row(&self) -> bool {
-        self.source
-            .policy()
-            .is_some_and(|p| p.region_kind(&self.lines, self.row) == Some(EditRegionKind::Message))
-    }
-
-    fn prepare_context_edit(&mut self) {
-        if self.source.policy().is_none() || self.in_message_row() {
-            return;
-        }
-        let Some(line) = self.lines.get(self.row) else {
-            return;
-        };
-        if first_char(line) != Some(' ') {
-            return;
-        }
-        let content = strip_first_char(line).to_owned();
-        let col = self.col;
-        let row = self.row;
-        self.splice_lines(
-            row,
-            1,
-            vec![format!("-{content}"), format!("+{content}")],
-            1,
-            col,
-        );
-        self.split_row = Some(self.row);
-    }
-
-    fn collapse_unchanged_pair(&mut self) {
-        if self.source.policy().is_none() || Some(self.row) != self.split_row || self.row == 0 {
-            return;
-        }
-        let cur = &self.lines[self.row];
-        let above = &self.lines[self.row - 1];
-        if first_char(cur) == Some('+')
-            && first_char(above) == Some('-')
-            && strip_first_char(cur) == strip_first_char(above)
-        {
-            let body = strip_first_char(cur).to_owned();
-            let col = self.col;
-            let start_row = self.row - 1;
-            self.splice_lines(start_row, 2, vec![format!(" {body}")], 0, col);
-            self.split_row = None;
-        }
-    }
-
-    fn parsed_hunk_at(&self, row: usize) -> Option<ParsedHunk> {
-        if let Some(pol) = self.source.policy()
-            && let Some(ph) = pol.hunk_at(&self.lines, row)
-        {
-            return Some(ph);
-        }
-        let model = parse_diff(&self.text())?;
-        for f in &model.files {
-            for h in &f.hunks {
-                if row > h.header_line && row <= h.end_line {
-                    return Some(ParsedHunk {
-                        model: model.clone(),
-                        hunk: h.clone(),
-                    });
-                }
-            }
-        }
-        None
-    }
-
-    /// Insert characters on the current row past the protected diff marker,
-    /// splitting a context line into a `-`/`+` pair and collapsing if equal.
-    pub fn insert_text(&mut self, text: &str) -> Result<(), String> {
-        if !self.source.editable() {
-            let msg = self
-                .source
-                .reason()
-                .unwrap_or("This view is read-only.")
-                .to_owned();
-            self.status_message = msg.clone();
-            return Err(msg);
-        }
-        if let Some(pol) = self.source.policy() {
-            if text.contains('\n') {
-                let msg = "Multi-line paste is not supported in diff lines.".to_owned();
-                self.status_message = msg.clone();
-                return Err(msg);
-            }
-            let Some(start) = pol.edit_start(&self.lines, self.row) else {
-                let msg = self.not_editable_reason();
-                self.status_message = msg.clone();
-                return Err(msg);
-            };
-            let end = self.logical_line_end(self.row);
-            if self.col > end {
-                self.col = end;
-            }
-            if self.col < start {
-                self.col = start;
-            }
-            self.prepare_context_edit();
-        }
-
-        let mut chars: Vec<char> = self.lines[self.row].chars().collect();
-        let insert_chars: Vec<char> = text.chars().collect();
-        let pos = self.col.min(chars.len());
-        chars.splice(pos..pos, insert_chars.iter().copied());
-        self.lines[self.row] = chars.into_iter().collect();
-        self.col = pos + insert_chars.len();
-        self.collapse_unchanged_pair();
-        let clamp_end = self.logical_line_end(self.row);
-        if self.col > clamp_end {
-            self.col = clamp_end;
-        }
-        Ok(())
-    }
-
-    /// Delete one character backward, collapse an undone context edit back to a context line,
-    /// remove an empty diff line, or refuse deleting the protected diff marker.
-    pub fn backspace(&mut self) -> Result<(), String> {
-        if !self.source.editable() {
-            let msg = self
-                .source
-                .reason()
-                .unwrap_or("This view is read-only.")
-                .to_owned();
-            self.status_message = msg.clone();
-            return Err(msg);
-        }
-        let Some(pol) = self.source.policy() else {
-            if self.col > 0 {
-                let mut chars: Vec<char> = self.lines[self.row].chars().collect();
-                chars.remove(self.col - 1);
-                self.lines[self.row] = chars.into_iter().collect();
-                self.col -= 1;
-            } else if self.row > 0 {
-                let prev_end = self.logical_line_end(self.row - 1);
-                let prev_chars: String = self.lines[self.row - 1].chars().take(prev_end).collect();
-                let cur = self.lines.remove(self.row);
-                let cur_end = self.line_endings.remove(self.row);
-                self.lines[self.row - 1] = format!("{prev_chars}{cur}");
-                self.line_endings[self.row - 1] = cur_end;
-                self.row -= 1;
-                self.col = prev_end;
-            }
-            return Ok(());
-        };
-
-        let Some(start) = pol.edit_start(&self.lines, self.row) else {
-            let msg = self.not_editable_reason();
-            self.status_message = msg.clone();
-            return Err(msg);
-        };
-        let end = self.logical_line_end(self.row);
-        if self.col > end {
-            self.col = end;
-        }
-        if self.col > start {
-            self.prepare_context_edit();
-            let mut chars: Vec<char> = self.lines[self.row].chars().collect();
-            chars.remove(self.col - 1);
-            self.lines[self.row] = chars.into_iter().collect();
-            self.col -= 1;
-            self.collapse_unchanged_pair();
-            return Ok(());
-        }
-        if self.logical_line_end(self.row) <= start && self.row > 0 {
-            self.remove_diff_line(start);
-            self.collapse_unchanged_pair();
-            return Ok(());
-        }
-        let msg = "The diff marker column cannot be deleted.".to_owned();
-        self.status_message = msg.clone();
-        Err(msg)
-    }
-
-    fn remove_diff_line(&mut self, marker_len: usize) {
-        let marker = first_char(&self.lines[self.row]);
-        let is_context = marker == Some(' ')
-            && self
-                .source
-                .policy()
-                .is_some_and(|p| p.region_kind(&self.lines, self.row) == Some(EditRegionKind::Hunk));
-        let parsed = self.parsed_hunk_at(self.row);
-        let hunk_header = parsed.as_ref().map(|p| p.hunk.header_line);
-        self.transfer_protected_prefix(marker_len, parsed.as_ref());
-
-        if is_context {
-            let rest = strip_first_char(&self.lines[self.row]).to_owned();
-            self.lines[self.row] = format!("-{rest}");
-            self.col = 1.min(cp_len(&self.lines[self.row]));
-            if let Some(hdr) = hunk_header {
-                adjust_hunk_counts(&mut self.lines, hdr, 0, -1);
-            }
-            return;
-        }
-
-        let prev_ending = self.line_endings[self.row - 1];
-        self.lines.remove(self.row);
-        self.line_endings.remove(self.row);
-        self.row -= 1;
-        self.line_endings[self.row] = prev_ending;
-        self.col = self.logical_line_end(self.row);
-        if let Some(hdr) = hunk_header {
-            let old_delta = if matches!(marker, Some(' ' | '-')) {
-                -1
-            } else {
-                0
-            };
-            let new_delta = if matches!(marker, Some(' ' | '+')) {
-                -1
-            } else {
-                0
-            };
-            adjust_hunk_counts(&mut self.lines, hdr, old_delta, new_delta);
-        }
-    }
-
-    fn transfer_protected_prefix(&mut self, marker_len: usize, parsed: Option<&ParsedHunk>) {
-        let Some(parsed) = parsed else {
-            return;
-        };
-        let prefix: String = self.lines[self.row]
-            .chars()
-            .skip(1)
-            .take(marker_len.saturating_sub(1))
-            .collect();
-        if prefix.is_empty() {
-            return;
-        }
-        for row in (self.row + 1)..=parsed.hunk.end_line {
-            let kind = parsed.model.lines.get(row).map(|l| l.kind);
-            if !matches!(kind, Some(DiffLineKind::Ctx | DiffLineKind::Add)) {
-                continue;
-            }
-            let body = if kind == Some(DiffLineKind::Add) || first_char(&self.lines[row]) == Some(' ')
-            {
-                strip_first_char(&self.lines[row]).to_owned()
-            } else {
-                self.lines[row].clone()
-            };
-            if kind == Some(DiffLineKind::Add) {
-                self.lines[row] = format!("+{prefix}{body}");
-            } else {
-                let saved_row = self.row;
-                let saved_col = self.col;
-                self.splice_lines(
-                    row,
-                    1,
-                    vec![format!("-{body}"), format!("+{prefix}{body}")],
-                    0,
-                    1,
-                );
-                self.row = saved_row;
-                self.col = saved_col;
-            }
-            return;
-        }
-    }
-
-    /// Split the current line on `Enter`, inserting `+`-prefixed diff lines or indented
-    /// commit-message lines and updating `@@` hunk counts.
-    pub fn insert_newline(&mut self) -> Result<(), String> {
-        if !self.source.editable() {
-            let msg = self
-                .source
-                .reason()
-                .unwrap_or("This view is read-only.")
-                .to_owned();
-            self.status_message = msg.clone();
-            return Err(msg);
-        }
-        let Some(pol) = self.source.policy() else {
-            let chars: Vec<char> = self.lines[self.row].chars().collect();
-            let end = self.logical_line_end(self.row);
-            let split = self.col.min(end);
-            let suffix: String = chars[end..].iter().collect();
-            let before: String = chars[..split].iter().collect::<String>() + &suffix;
-            let after: String = chars[split..end].iter().collect::<String>() + &suffix;
-            let row = self.row;
-            self.splice_lines(row, 1, vec![before, after], 1, 0);
-            return Ok(());
-        };
-
-        let Some(start) = pol.edit_start(&self.lines, self.row) else {
-            let msg = self.not_editable_reason();
-            self.status_message = msg.clone();
-            return Err(msg);
-        };
-        let end = self.logical_line_end(self.row);
-        if self.col > end {
-            self.col = end;
-        }
-        if self.col < start {
-            self.col = start;
-        }
-
-        if self.in_message_row() {
-            let indent = pol.message_indent().to_owned();
-            let chars: Vec<char> = self.lines[self.row].chars().collect();
-            let split = self.col.min(end);
-            let suffix: String = chars[end..].iter().collect();
-            let before: String = chars[..split].iter().collect::<String>() + &suffix;
-            let after: String =
-                indent.clone() + &chars[split..end].iter().collect::<String>() + &suffix;
-            let row = self.row;
-            self.splice_lines(row, 1, vec![before, after], 1, cp_len(&indent));
-            return Ok(());
-        }
-
-        let prefix = pol.insert_prefix().to_owned();
-        let hunk_header = self.parsed_hunk_at(self.row).map(|p| p.hunk.header_line);
-        let chars: Vec<char> = self.lines[self.row].chars().collect();
-        let on_context = chars.first() == Some(&' ');
-        let transport = if end < chars.len() { "\r" } else { "" };
-
-        if on_context && self.col <= start {
-            let protected_prefix: String = chars[1..start].iter().collect();
-            let row = self.row;
-            if !protected_prefix.is_empty() {
-                let content: String = chars[start..end].iter().collect();
-                self.splice_lines(
-                    row,
-                    1,
-                    vec![
-                        format!("-{protected_prefix}{content}{transport}"),
-                        format!("{prefix}{protected_prefix}{transport}"),
-                        format!("{prefix}{content}{transport}"),
-                    ],
-                    2,
-                    1,
-                );
-            } else {
-                self.splice_lines(row, 0, vec![format!("{prefix}{transport}")], 1, start);
-            }
-            self.split_row = None;
-        } else if on_context && self.col < end {
-            self.prepare_context_edit();
-            self.split_diff_line(&prefix);
-        } else if on_context {
-            let next_row = self.row + 1;
-            self.splice_lines(
-                next_row,
-                0,
-                vec![format!("{prefix}{transport}")],
-                0,
-                cp_len(&prefix),
-            );
-        } else {
-            self.split_diff_line(&prefix);
-        }
-
-        if let Some(hdr) = hunk_header {
-            adjust_hunk_counts(&mut self.lines, hdr, 0, 1);
-        }
-        Ok(())
-    }
-
-    fn split_diff_line(&mut self, prefix: &str) {
-        let chars: Vec<char> = self.lines[self.row].chars().collect();
-        let logical_end = self.logical_line_end(self.row);
-        let transport = if logical_end < chars.len() { "\r" } else { "" };
-        let split = self.col.min(logical_end);
-        let before: String = chars[..split].iter().collect();
-        let after: String = chars[split..logical_end].iter().collect();
-        let row = self.row;
-        self.splice_lines(
-            row,
-            1,
-            vec![
-                format!("{before}{transport}"),
-                format!("{prefix}{after}{transport}"),
-            ],
-            1,
-            cp_len(prefix),
-        );
-    }
-
-    /// Resurrect a removed (`-`) diff line back onto the new side (`R` key).
-    pub fn resurrect_removed_line(&mut self) -> Result<bool, String> {
-        if !self.can_resurrect_removed_line() {
-            return Ok(false);
-        }
-        let target_row = self.row;
-        let parsed = self.parsed_hunk_at(target_row);
-        let hunk_header = parsed.as_ref().map(|p| p.hunk.header_line);
-        let line = self.lines[target_row].clone();
-        let old_has_utf8_bom = parsed
-            .as_ref()
-            .and_then(|p| p.model.lines.get(target_row))
-            .and_then(|l| l.old_line)
-            == Some(0)
-            && line.chars().nth(1) == Some('\u{FEFF}');
-        let new_has_utf8_bom = self
-            .source
-            .policy()
-            .and_then(|p| p.has_utf8_bom(&self.lines, target_row))
-            == Some(true);
-
-        let carries_new_utf8_bom = new_has_utf8_bom
-            && parsed.as_ref().is_some_and(|p| {
-                let mut ins_line = if p.hunk.new_count == 0 {
-                    p.hunk.new_start
-                } else {
-                    p.hunk.new_start - 1
-                };
-                for cand in (p.hunk.header_line + 1)..target_row {
-                    if matches!(
-                        p.model.lines.get(cand).map(|l| l.kind),
-                        Some(DiffLineKind::Ctx | DiffLineKind::Add)
-                    ) {
-                        ins_line += 1;
-                    }
-                }
-                ins_line == 0
-            });
-
-        let new_side_bom_carrier = if carries_new_utf8_bom {
-            parsed.as_ref().and_then(|p| {
-                ((p.hunk.header_line + 1)..=p.hunk.end_line).find(|&r| {
-                    let dl = p.model.lines.get(r);
-                    matches!(dl.map(|l| l.kind), Some(DiffLineKind::Ctx | DiffLineKind::Add))
-                        && dl.and_then(|l| l.new_line) == Some(0)
-                        && self.lines.get(r).and_then(|s| s.chars().nth(1)) == Some('\u{FEFF}')
-                })
-            })
-        } else {
-            None
-        };
-
-        let Some(hdr) = hunk_header else {
-            return Err("the hunk header of a resurrectable line did not parse".to_owned());
-        };
-        if !adjust_hunk_counts(&mut self.lines, hdr, 0, 1) {
-            return Err("the hunk header of a resurrectable line did not parse".to_owned());
-        }
-
-        let skip_chars = if old_has_utf8_bom { 2 } else { 1 };
-        let decoded_content: String = line.chars().skip(skip_chars).collect();
-        let new_content = format!(
-            "{}{decoded_content}",
-            if carries_new_utf8_bom { "\u{FEFF}" } else { "" }
-        );
-        let as_context = old_has_utf8_bom == carries_new_utf8_bom;
-        self.splice_lines(
-            target_row,
-            1,
-            if as_context {
-                vec![format!(" {new_content}")]
-            } else {
-                vec![line, format!("+{new_content}")]
-            },
-            usize::from(!as_context),
-            1 + usize::from(carries_new_utf8_bom),
-        );
-
-        if let Some(carrier_orig) = new_side_bom_carrier {
-            let carrier_row =
-                carrier_orig + usize::from(!as_context && carrier_orig >= target_row);
-            let carrier = self.lines[carrier_row].clone();
-            match first_char(&carrier) {
-                Some('+') => {
-                    let stripped: String = carrier.chars().skip(2).collect();
-                    self.lines[carrier_row] = format!("+{stripped}");
-                }
-                Some(' ') => {
-                    let cur_row = self.row;
-                    let cur_col = self.col;
-                    let stripped: String = carrier.chars().skip(2).collect();
-                    self.splice_lines(
-                        carrier_row,
-                        1,
-                        vec![format!("-\u{FEFF}{stripped}"), format!("+{stripped}")],
-                        0,
-                        1,
-                    );
-                    self.move_to(cur_row + usize::from(carrier_row < cur_row), cur_col);
-                }
-                _ => {}
-            }
-        }
-
-        self.collapse_unchanged_pair();
-        self.status_message = "Resurrected the removed line.".to_owned();
-        Ok(true)
-    }
-
-    /// Revert edits at `scope` (`Ctrl-R`).
-    pub fn revert(&mut self, scope: RevertScope) -> bool {
-        let current = self.text();
-        let Some(res) = self.source.revert(
-            &self.baseline,
-            &current,
-            self.row,
-            scope,
-            Some(&self.line_endings),
-        ) else {
-            return false;
-        };
-        self.lines = res.text.split('\n').map(str::to_owned).collect();
-        self.line_endings = res
-            .line_endings
-            .unwrap_or_else(|| vec![None; self.lines.len()]);
-        self.split_row = None;
-        self.move_to(res.cursor_line, 0);
-        true
-    }
-
-    /// Reveal surrounding context around the cursor's hunk (`Ctrl-L`).
-    pub fn expand_context(&mut self, up: Option<bool>) -> Option<ExpandResult> {
-        let current = self.text();
-        let res = self
-            .source
-            .expand_context(&current, &self.baseline, self.row, up)?;
-        let mut next_endings = self.line_endings.clone();
-        let ins_at = res.inserted_at.min(next_endings.len());
-        next_endings.splice(ins_at..ins_at, res.inserted_line_endings.clone());
-        if let Some(rem) = res.removed_at {
-            let adjusted = if rem >= res.inserted_at {
-                rem + res.inserted
-            } else {
-                rem
-            };
-            if adjusted < next_endings.len() {
-                next_endings.remove(adjusted);
-            }
-        }
-        self.lines = res.text.split('\n').map(str::to_owned).collect();
-        self.baseline = res.baseline.clone();
-        next_endings.resize(self.lines.len(), None);
-        self.line_endings = next_endings;
-        self.split_row = None;
-        self.move_to(res.cursor_line, self.col);
-        Some(res)
-    }
-
-    /// Persist edits to disk and/or amend `HEAD`, updating the clean baseline and row provenance.
-    pub fn save(&mut self, options: Option<SaveOptions>) -> Result<String, String> {
-        let current = self.text();
-        let status = self.source.save(
-            &current,
-            &self.line_endings,
-            Some(&self.baseline),
-            options,
-        )?;
-        self.baseline = self
-            .source
-            .baseline_after_save(&self.baseline, &current, options);
-        self.line_endings = self
-            .source
-            .line_ending_provenance(&current)
-            .unwrap_or_else(|| vec![None; self.lines.len()]);
-        self.split_row = None;
-        self.status_message = status.clone();
-        Ok(status)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commitmsg::real_git;
     use crate::diffdoc::{build_diff_document, real_workspace};
     use crate::editsource::{FileSourceOptions, file_source, readonly_source};
+    use crate::keys::Key;
+    use crate::session::{Session, SessionOptions};
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn move_cursor(session: &mut Session, row: usize, col: usize) {
+        session.handle_key(
+            &Key {
+                name: "<".to_owned(),
+                alt: true,
+                ..Key::default()
+            },
+            None,
+        );
+        for _ in 0..row {
+            session.handle_key(&Key::named("down"), None);
+        }
+        session.handle_key(&Key::named("home"), None);
+        for _ in 0..col {
+            session.handle_key(&Key::named("right"), None);
+        }
+    }
+
+    fn type_str(session: &mut Session, s: &str) {
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            session.handle_key(&Key::typed(ch.encode_utf8(&mut buf)), None);
+        }
+    }
+
+    fn ctrl_key(name: &str) -> Key {
+        Key {
+            name: format!("ctrl-{name}"),
+            ctrl: true,
+            ..Key::default()
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -4362,42 +3805,49 @@ diff --git a/m.txt b/m.txt
         assert!(source.editable());
         assert_eq!(source.label(), Some("m.txt"));
 
-        let mut editor = DiffEditor::new(source.as_ref(), diff);
+        let mut session = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            100,
+            30,
+            None,
+            Some(source),
+            None,
+        );
+        session.handle_key(&Key::typed("e"), None);
 
-        // 1. Edit context line (" line 3\r" at row 7): splits into -/+ pair, then collapses when undone!
-        editor.move_to(7, 7);
-        editor.insert_text("!").expect("edit context");
-        assert_eq!(editor.lines[7], "-line 3\r");
-        assert_eq!(editor.lines[8], "+line 3!\r");
-        assert_eq!(editor.row, 8);
+        move_cursor(&mut session, 7, 7);
+        type_str(&mut session, "!");
+        let buf = session.buffer.as_ref().unwrap();
+        assert_eq!(buf.lines[7], "-line 3\r");
+        assert_eq!(buf.lines[8], "+line 3!\r");
+        assert_eq!(buf.row, 8);
+
+        session.handle_key(&Key::named("backspace"), None);
         assert_eq!(
-            source.dirty_labels(&editor.baseline, &editor.text()),
-            Some(vec!["m.txt".to_owned()])
+            session.buffer.as_ref().unwrap().text(),
+            diff,
+            "pair collapsed back to original context line"
+        );
+        assert!(!session.buffer.as_ref().unwrap().dirty());
+
+        move_cursor(&mut session, 5, 1);
+        type_str(&mut session, "X");
+        assert!(session.message.contains("press R to resurrect"));
+        session.handle_key(&Key::typed("R"), None);
+        assert_eq!(session.buffer.as_ref().unwrap().lines[5], " old 2\r");
+        assert!(
+            session.buffer.as_ref().unwrap().lines[3].starts_with("@@ -1,3 +1,4 @@")
         );
 
-        editor.backspace().expect("undo char");
-        assert_eq!(editor.text(), diff, "pair collapsed back to original context line");
-        assert_eq!(
-            source.dirty_labels(&editor.baseline, &editor.text()),
-            Some(Vec::new())
-        );
+        session.handle_key(&ctrl_key("r"), None);
+        session.handle_key(&Key::typed("h"), None);
+        assert_eq!(session.buffer.as_ref().unwrap().text(), diff);
 
-        // 2. Removed line refuses text editing, then resurrects on `R`!
-        editor.move_to(5, 1);
-        let err = editor.insert_text("X").expect_err("removed line is protected");
-        assert!(err.contains("press R to resurrect"));
-        assert!(editor.resurrect_removed_line().expect("resurrect"));
-        assert_eq!(editor.lines[5], " old 2\r");
-        assert!(editor.lines[3].starts_with("@@ -1,3 +1,4 @@"));
-
-        // 3. Revert chunk (`Ctrl-R`) restores baseline, then edit added line and save preserving BOM + CRLF!
-        assert!(editor.revert(RevertScope::Chunk));
-        assert_eq!(editor.text(), diff);
-
-        editor.move_to(6, 7);
-        editor.insert_text(" updated").expect("edit added line");
-        let status = editor.save(None).expect("save");
-        assert_eq!(status, "Saved 1 file");
+        move_cursor(&mut session, 6, 7);
+        type_str(&mut session, " updated");
+        session.handle_key(&Key::named("f3"), None);
+        assert_eq!(session.message, "Saved 1 file");
 
         let saved_bytes = fs::read(&file_path).expect("read saved bytes");
         assert!(saved_bytes.starts_with(&crate::decoder::UTF8_BOM));
@@ -4440,15 +3890,33 @@ diff --git a/f.txt b/f.txt
             })
         );
 
-        // Expand hunk 0 downward across the 2-line gap (lines 3 and 4): the two hunks touch and join!
-        let mut editor = DiffEditor::new(source.as_ref(), diff);
-        editor.move_to(5, 1);
-        let expanded = editor.expand_context(Some(false)).expect("expand down");
+        let expanded = source
+            .expand_context(diff, diff, 5, Some(false))
+            .expect("expand down");
         assert_eq!(expanded.revealed, RevealedRange { from: 3, to: 4 });
         assert!(expanded.removed_at.is_some(), "adjacent hunk header removed");
-        assert!(!editor.dirty(), "expanding context updates baseline simultaneously");
 
-        let parsed = parse_diff(&editor.text()).expect("valid joined diff");
+        let ws2 = real_workspace(&root.0);
+        let built2 = build_diff_document(diff, &model, &ws2);
+        let source2 = diff_source(ws2, built2.edit, None, None, None);
+        let mut session = Session::new(
+            built2.doc,
+            SessionOptions::default(),
+            100,
+            30,
+            None,
+            Some(source2),
+            None,
+        );
+        session.handle_key(&Key::typed("e"), None);
+        move_cursor(&mut session, 5, 1);
+        session.handle_key(&ctrl_key("l"), None);
+        assert!(
+            !session.buffer.as_ref().unwrap().dirty(),
+            "expanding context updates baseline simultaneously"
+        );
+
+        let parsed = parse_diff(&session.buffer.as_ref().unwrap().text()).expect("valid joined diff");
         assert_eq!(parsed.files[0].hunks.len(), 1);
         assert_eq!(parsed.files[0].hunks[0].new_start, 2);
         assert_eq!(parsed.files[0].hunks[0].new_count, 4);
@@ -4478,7 +3946,6 @@ diff --git a/f.txt b/f.txt
         let built = build_diff_document(&show, &model, &ws);
         let source = diff_source(ws, built.edit, None, Some(Arc::clone(&git)), None);
 
-        // Verify blame targets attribute commit header/message lines to HEAD and added line to app.txt@HEAD.
         let targets = source.blame_targets(&show, &show).expect("blame targets");
         assert!(matches!(
             targets[0].as_ref().map(|t| &t.request),
@@ -4494,50 +3961,56 @@ diff --git a/f.txt b/f.txt
                 if path == "app.txt" && r == &head_before
         ));
 
-        // Edit both the commit message subject and the `+BETA` hunk line, then save!
-        let mut editor = DiffEditor::new(source.as_ref(), &show);
-        let subj_row = editor
+        let mut session = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            100,
+            30,
+            None,
+            Some(source),
+            None,
+        );
+        session.handle_key(&Key::typed("e"), None);
+
+        let subj_row = session
+            .buffer
+            .as_ref()
+            .unwrap()
             .lines
             .iter()
             .position(|l| l == "    Original subject")
             .expect("subject row");
-        editor.move_to(subj_row, editor.lines[subj_row].len());
-        editor.insert_text(" v2").expect("edit commit subject");
+        let subj_len = session.buffer.as_ref().unwrap().lines[subj_row].len();
+        move_cursor(&mut session, subj_row, subj_len);
+        type_str(&mut session, " v2");
 
-        let beta_row = editor
+        let beta_row = session
+            .buffer
+            .as_ref()
+            .unwrap()
             .lines
             .iter()
             .position(|l| l == "+BETA")
             .expect("+BETA row");
-        editor.move_to(beta_row, 5);
-        editor.insert_text("_2").expect("edit hunk line");
+        move_cursor(&mut session, beta_row, 5);
+        type_str(&mut session, "_2");
 
-        let pending = source
-            .pending_amend(&editor.baseline, &editor.text())
-            .expect("pending amend");
-        assert_eq!(pending.sha, head_before);
-        assert_eq!(pending.subject, "Original subject v2");
-
-        // File-only save keeps the commit message dirty without rewriting history yet.
-        let file_only_status = editor
-            .save(Some(SaveOptions {
-                amend_commit: Some(false),
-            }))
-            .expect("file-only save");
-        assert_eq!(file_only_status, "Saved 1 file");
+        session.handle_key(&Key::named("f3"), None);
+        session.handle_key(&Key::typed("s"), None);
+        assert!(session.message.starts_with("Saved 1 file"));
         assert_eq!(git.head_sha().as_deref(), Some(head_before.as_str()));
         assert_eq!(
             fs::read_to_string(root.0.join("app.txt")).expect("disk after file-only"),
             "alpha\nBETA_2\ngamma\n"
         );
         assert!(
-            editor.dirty(),
+            session.buffer.as_ref().unwrap().dirty(),
             "commit message edit remains unsaved after file-only save"
         );
 
-        // Full save amends HEAD!
-        let amend_status = editor.save(None).expect("amend save");
-        assert_eq!(amend_status, "Saved 0 files; Amended the commit");
+        session.handle_key(&Key::named("f3"), None);
+        session.handle_key(&Key::typed("a"), None);
+        assert_eq!(session.message, "Saved 0 files; Amended the commit");
         let head_after = git.head_sha().expect("head after");
         assert_ne!(head_after, head_before);
         assert_eq!(
@@ -4583,6 +4056,199 @@ diff --git a/f.txt b/f.txt
         assert_eq!(
             ro.save("x", &[], None, None).expect("ro save returns reason"),
             "Piped input is read-only."
+        );
+    }
+
+    #[test]
+    fn amend_via_diff_source_handles_double_bom_body_and_rolls_back_bom_stripping_hook() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempGuard(temp_dir("doublebom"));
+        git_cmd(&root.0, &["init", "-q", "-b", "main"]);
+        git_cmd(&root.0, &["config", "user.email", "a@b.test"]);
+        git_cmd(&root.0, &["config", "user.name", "Author"]);
+
+        let file_path = root.0.join("bom_lead.txt");
+        fs::write(&file_path, b"\xef\xbb\xbf\xef\xbb\xbfline 1\nline 2\n").expect("write v1");
+        git_cmd(&root.0, &["add", "bom_lead.txt"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(&file_path, b"\xef\xbb\xbf\xef\xbb\xbfline 1\nLINE 2\n").expect("write v2");
+        git_cmd(&root.0, &["add", "bom_lead.txt"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "Update line 2"]);
+
+        let show = git_cmd(&root.0, &["show", "HEAD"]);
+        let ws = real_workspace(&root.0);
+        let git = real_git(&root.0);
+        let head_v2 = git.head_sha().expect("head v2");
+
+        let model = parse_diff(&show).expect("parse show");
+        let built = build_diff_document(&show, &model, &ws);
+        let source = diff_source(ws, built.edit, None, Some(Arc::clone(&git)), None);
+        let mut session = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            100,
+            30,
+            None,
+            Some(source),
+            None,
+        );
+        session.handle_key(&Key::typed("e"), None);
+
+        let add_row = session
+            .buffer
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .position(|l| l == "+LINE 2")
+            .expect("+LINE 2 row");
+        move_cursor(&mut session, add_row, 7);
+        type_str(&mut session, "B");
+        session.handle_key(&Key::named("f3"), None);
+        session.handle_key(&Key::typed("a"), None);
+        assert_eq!(session.message, "Saved 1 file; Amended the commit");
+        let head_v2b = git.head_sha().expect("head v2b");
+        assert_ne!(head_v2b, head_v2);
+        assert_eq!(
+            fs::read(&file_path).expect("read disk after amend"),
+            b"\xef\xbb\xbf\xef\xbb\xbfline 1\nLINE 2B\n"
+        );
+        assert_eq!(git_cmd(&root.0, &["status", "--porcelain"]), "");
+
+        // Install a post-commit hook that strips the single UTF-8 byte order mark on disk.
+        let single_path = root.0.join("single_bom.txt");
+        fs::write(&single_path, b"\xef\xbb\xbfalpha\nbeta\n").expect("write single v1");
+        git_cmd(&root.0, &["add", "single_bom.txt"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "add single bom"]);
+        fs::write(&single_path, b"\xef\xbb\xbfalpha\nBETA\n").expect("write single v2");
+        git_cmd(&root.0, &["add", "single_bom.txt"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "update single bom"]);
+
+        let single_show = git_cmd(&root.0, &["show", "HEAD"]);
+        let single_ws = real_workspace(&root.0);
+        let single_head = git.head_sha().expect("single head");
+        let single_model = parse_diff(&single_show).expect("parse single show");
+        let single_built = build_diff_document(&single_show, &single_model, &single_ws);
+        let single_source = diff_source(
+            single_ws,
+            single_built.edit,
+            None,
+            Some(Arc::clone(&git)),
+            None,
+        );
+        let mut single_session = Session::new(
+            single_built.doc,
+            SessionOptions::default(),
+            100,
+            30,
+            None,
+            Some(single_source),
+            None,
+        );
+        single_session.handle_key(&Key::typed("e"), None);
+
+        let hooks_dir = root.0.join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).expect("mkdir hooks");
+        let post_commit = hooks_dir.join("post-commit");
+        let canon_single = fs::canonicalize(&single_path).expect("canonical single_bom.txt");
+        fs::write(
+            &post_commit,
+            format!(
+                "#!/bin/sh\nprintf 'alpha\\nBETAC\\n' > '{}'\n",
+                canon_single.to_string_lossy()
+            ),
+        )
+        .expect("write bom-stripping hook");
+        fs::set_permissions(&post_commit, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+        let single_add_row = single_session
+            .buffer
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .position(|l| l == "+BETA")
+            .expect("+BETA row");
+        move_cursor(&mut single_session, single_add_row, 5);
+        type_str(&mut single_session, "C");
+        single_session.handle_key(&Key::named("f3"), None);
+        single_session.handle_key(&Key::typed("a"), None);
+        assert!(
+            single_session
+                .message
+                .contains("changed while commit hooks ran; no commit was amended."),
+            "unexpected message: {}",
+            single_session.message
+        );
+        assert!(
+            single_session
+                .message
+                .contains("changed again and was not restored"),
+            "unexpected message: {}",
+            single_session.message
+        );
+        assert_eq!(git.head_sha().as_deref(), Some(single_head.as_str()));
+        assert_eq!(
+            fs::read(&single_path).expect("hook bytes left untouched"),
+            b"alpha\nBETAC\n"
+        );
+
+        // Removing the BOM-stripping post-commit hook and retrying amend restores the baseline BOM
+        // on disk and leaves a clean working tree.
+        fs::remove_file(&post_commit).expect("remove bom-stripping hook");
+        single_session.handle_key(&Key::named("f3"), None);
+        single_session.handle_key(&Key::typed("a"), None);
+        assert_eq!(single_session.message, "Saved 1 file; Amended the commit");
+        let single_head_amended = git.head_sha().expect("amended single head");
+        assert_ne!(single_head_amended, single_head);
+        assert_eq!(
+            fs::read(&single_path).expect("bom restored on disk"),
+            b"\xef\xbb\xbfalpha\nBETAC\n"
+        );
+        assert_eq!(git_cmd(&root.0, &["status", "--porcelain"]), "");
+
+        // External BOM-only modification on disk before save is rejected without overwriting the file.
+        let ext_show = git_cmd(&root.0, &["show", "HEAD"]);
+        let ext_ws = real_workspace(&root.0);
+        let ext_model = parse_diff(&ext_show).expect("parse ext show");
+        let ext_built = build_diff_document(&ext_show, &ext_model, &ext_ws);
+        let ext_source = diff_source(ext_ws, ext_built.edit, None, None, None);
+        let mut ext_session = Session::new(
+            ext_built.doc,
+            SessionOptions::default(),
+            100,
+            30,
+            None,
+            Some(ext_source),
+            None,
+        );
+        ext_session.handle_key(&Key::typed("e"), None);
+
+        // Strip only the UTF-8 BOM on disk while leaving the decoded text identical to baseline.
+        fs::write(&single_path, b"alpha\nBETAC\n").expect("strip bom externally");
+        let ext_add_row = ext_session
+            .buffer
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .position(|l| l == "+BETAC")
+            .expect("+BETAC row");
+        move_cursor(&mut ext_session, ext_add_row, 6);
+        type_str(&mut ext_session, "D");
+        ext_session.handle_key(&Key::named("f3"), None);
+        assert!(
+            ext_session
+                .message
+                .contains("changed after this view opened; no files were saved."),
+            "unexpected message: {}",
+            ext_session.message
+        );
+        assert_eq!(
+            fs::read(&single_path).expect("external bom-stripped bytes untouched"),
+            b"alpha\nBETAC\n"
         );
     }
 }

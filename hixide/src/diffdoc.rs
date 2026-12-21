@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -13,16 +14,17 @@ use regex::Regex;
 
 use crate::ansi::cp_len;
 use crate::commitmsg::lexical_normalize;
-use crate::decoder::{DecodedLanguageSource, decode_raw_bytes};
-use crate::diff::{DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel};
-use crate::diffremap::remap_structure;
-use crate::languages::classes::RecoloringHighlighter;
+use crate::decoder::{DecoderId, encode_raw_bytes, encode_utf8, encode_utf8_with_bom};
+use crate::diff::{DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel, strip_first_char};
+use crate::editsource::atomic_write_regular_file;
+use crate::gitenv::clear_local_git_env;
+use crate::languages::registry::{
+    DecodeLanguageInputOptions, decode_language_input, filename_settles_language,
+    language_matching_sources,
+};
 use crate::languages::{
-    DiffOffsetMap, FileLocation, Highlighter, HunkStructureContext, Language, LanguageInputKind,
-    LanguageMetadata, RenderLineTopology, can_render_diff_lines, decode_with_decoder,
-    lookup_language_by_name, lookup_language_for_file, lookup_language_for_source,
-    metadata_matches_shared_extension, metadata_names_filename,
-    metadata_pattern_matches_filename, plain_text_language, probe_is_binary, rendered_lines_for,
+    DiffOffsetMap, FileLocation, HunkStructureContext, Language, RenderLineTopology,
+    can_render_diff_lines, lookup_language_for_file, plain_text_language, rendered_lines_for,
 };
 use crate::lines::{CodePointColumns, compute_line_starts, line_index_of};
 use crate::model::{
@@ -332,6 +334,7 @@ impl PendingParses {
 }
 
 fn execute_parse_job(index: usize, job: &ParseJob) -> ParseOutcome {
+    let _guard = crate::pager::suppress_terminal_panic_hook();
     match catch_unwind(AssertUnwindSafe(|| job.compute())) {
         Ok(result) => ParseOutcome::Parsed { index, result },
         Err(payload) => {
@@ -422,8 +425,16 @@ pub fn start_background_parse(
     jobs: Vec<ParseJob>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> BackgroundParser {
+    start_background_parse_with_cancel(jobs, notify, Arc::new(AtomicBool::new(false)))
+}
+
+/// Start parsing `jobs` across native worker threads sharing `cancelled`.
+pub fn start_background_parse_with_cancel(
+    jobs: Vec<ParseJob>,
+    notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancelled: Arc<AtomicBool>,
+) -> BackgroundParser {
     let (tx, rx) = mpsc::channel();
-    let cancelled = Arc::new(AtomicBool::new(false));
     let jobs_arc = Arc::new(jobs);
     if jobs_arc.is_empty() {
         return BackgroundParser {
@@ -439,13 +450,13 @@ pub fn start_background_parse(
     let next_index = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::with_capacity(worker_count);
 
-    for _ in 0..worker_count {
+    for worker_idx in 0..worker_count {
         let tx = tx.clone();
         let jobs_ref = Arc::clone(&jobs_arc);
         let next_ref = Arc::clone(&next_index);
         let cancel_ref = Arc::clone(&cancelled);
         let notify_ref = notify.clone();
-        workers.push(thread::spawn(move || {
+        let run_loop = move || {
             loop {
                 if cancel_ref.load(Ordering::Relaxed) {
                     break;
@@ -462,7 +473,14 @@ pub fn start_background_parse(
                     wake();
                 }
             }
-        }));
+        };
+        if let Ok(handle) = thread::Builder::new()
+            .name(format!("hixide-parse-{worker_idx}"))
+            .stack_size(16 * 1024 * 1024)
+            .spawn(run_loop)
+        {
+            workers.push(handle);
+        }
     }
 
     BackgroundParser {
@@ -514,7 +532,7 @@ pub fn spawn_background_parser(
     }
     let cancel_ref = Arc::clone(&cancelled);
     let join_handle = thread::spawn(move || {
-        let parser = start_background_parse(jobs, None);
+        let parser = start_background_parse_with_cancel(jobs, None, Arc::clone(&cancel_ref));
         while let Some(outcome) = parser.recv() {
             if cancel_ref.load(Ordering::Relaxed) {
                 parser.cancel();
@@ -529,134 +547,6 @@ pub fn spawn_background_parser(
     }
 }
 
-struct ReadOnlyBinaryFallback;
-
-static BINARY_FALLBACK_META: LanguageMetadata = LanguageMetadata {
-    extensions: &[],
-    filenames: &[],
-    filename_patterns: &[],
-    aliases: &[],
-    interpreters: &[],
-    signatures: &[],
-    shared_extensions: &[],
-};
-
-impl Language for ReadOnlyBinaryFallback {
-    fn id(&self) -> &str {
-        "binary"
-    }
-
-    fn metadata(&self) -> &LanguageMetadata {
-        &BINARY_FALLBACK_META
-    }
-
-    fn input_kind(&self) -> LanguageInputKind {
-        LanguageInputKind::Bytes
-    }
-
-    fn read_only_reason(&self) -> Option<&'static str> {
-        Some("Binary files are read-only.")
-    }
-
-    fn parse_document(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Document {
-        Document::plain(text)
-    }
-
-    fn create_highlighter(&self, text: &str, _file_name: Option<&str>) -> Box<dyn Highlighter> {
-        Box::new(RecoloringHighlighter::new(text, |s| {
-            s.split('\n').map(Line::plain).collect()
-        }))
-    }
-
-    fn hunk_structure(&self, ctx: HunkStructureContext<'_>) -> Vec<StructureNode> {
-        remap_structure(ctx)
-    }
-}
-
-fn binary_language_or_fallback() -> Arc<dyn Language> {
-    if let Some(lang) = lookup_language_by_name("binary") {
-        return lang;
-    }
-    static ARC: OnceLock<Arc<dyn Language>> = OnceLock::new();
-    ARC.get_or_init(|| Arc::new(ReadOnlyBinaryFallback)).clone()
-}
-
-pub(crate) fn decode_language_input(
-    file_name: Option<&str>,
-    bytes: &[u8],
-) -> (Arc<dyn Language>, DecodedLanguageSource) {
-    let by_filename = lookup_language_for_file(file_name);
-    if by_filename.input_kind() == LanguageInputKind::Bytes {
-        let source = decode_with_decoder(by_filename.decoder_id(), bytes)
-            .unwrap_or_else(|_| decode_raw_bytes(bytes));
-        return (by_filename, source);
-    }
-    if probe_is_binary(bytes) {
-        let bin = binary_language_or_fallback();
-        let source =
-            decode_with_decoder(bin.decoder_id(), bytes).unwrap_or_else(|_| decode_raw_bytes(bytes));
-        return (bin, source);
-    }
-    match decode_with_decoder(by_filename.decoder_id(), bytes) {
-        Ok(source) => {
-            let lang = lookup_language_for_source(file_name, &source.text);
-            (lang, source)
-        }
-        Err(_) => {
-            let bin = binary_language_or_fallback();
-            (bin, decode_raw_bytes(bytes))
-        }
-    }
-}
-
-fn filename_settles_language(file_name: Option<&str>) -> bool {
-    let Some(name) = file_name else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    for suffix in [".j2", ".jinja", ".jinja2", ".tftpl"] {
-        if lower.ends_with(suffix) && name.len() > suffix.len() {
-            let host = &name[..name.len() - suffix.len()];
-            return filename_settles_language(Some(host));
-        }
-    }
-    let lang = lookup_language_for_file(Some(name));
-    if lang.id() != "plain-text" {
-        return true;
-    }
-    let meta = lang.metadata();
-    metadata_names_filename(meta, Some(name)) || metadata_pattern_matches_filename(meta, Some(name))
-}
-
-fn language_matching_sources<'a>(
-    file_name: Option<&str>,
-    sources: impl IntoIterator<Item = &'a str>,
-) -> Option<Arc<dyn Language>> {
-    if filename_settles_language(file_name) {
-        return Some(lookup_language_for_file(file_name));
-    }
-    let is_template = file_name.is_some_and(|n| {
-        let l = n.to_ascii_lowercase();
-        l.ends_with(".j2") || l.ends_with(".jinja") || l.ends_with(".jinja2") || l.ends_with(".tftpl")
-    });
-    for source in sources {
-        let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
-        let selected = lookup_language_for_source(file_name, clean);
-        if is_template {
-            return Some(selected);
-        }
-        if selected.id() != "plain-text"
-            || metadata_matches_shared_extension(selected.metadata(), file_name, clean)
-        {
-            return Some(selected);
-        }
-    }
-    if is_template {
-        return Some(lookup_language_for_file(file_name));
-    }
-    None
-}
-
 /// Workspace file and Git object access for building and editing diff views.
 pub trait DiffWorkspace: Send + Sync {
     fn resolve(&self, path: &str) -> Option<String>;
@@ -664,6 +554,20 @@ pub trait DiffWorkspace: Send + Sync {
 
     fn has_utf8_bom(&self, _abs_path: &str) -> Option<bool> {
         None
+    }
+
+    fn read_current(&self, abs_path: &str) -> Option<(String, bool)> {
+        let text = self.read(abs_path)?;
+        let has_bom = self.has_utf8_bom(abs_path).unwrap_or(false);
+        Some((text, has_bom))
+    }
+
+    fn encode_file(&self, abs_path: &str, text: &str) -> Result<Vec<u8>, String> {
+        if self.has_utf8_bom(abs_path) == Some(true) {
+            Ok(encode_utf8_with_bom(text))
+        } else {
+            Ok(encode_utf8(text))
+        }
     }
 
     fn write(&self, abs_path: &str, text: &str) -> Result<(), String> {
@@ -700,6 +604,14 @@ impl<T: DiffWorkspace + ?Sized> DiffWorkspace for Arc<T> {
         (**self).has_utf8_bom(abs_path)
     }
 
+    fn read_current(&self, abs_path: &str) -> Option<(String, bool)> {
+        (**self).read_current(abs_path)
+    }
+
+    fn encode_file(&self, abs_path: &str, text: &str) -> Result<Vec<u8>, String> {
+        (**self).encode_file(abs_path, text)
+    }
+
     fn write(&self, abs_path: &str, text: &str) -> Result<(), String> {
         (**self).write(abs_path, text)
     }
@@ -732,6 +644,14 @@ impl<T: DiffWorkspace + ?Sized> DiffWorkspace for Box<T> {
 
     fn has_utf8_bom(&self, abs_path: &str) -> Option<bool> {
         (**self).has_utf8_bom(abs_path)
+    }
+
+    fn read_current(&self, abs_path: &str) -> Option<(String, bool)> {
+        (**self).read_current(abs_path)
+    }
+
+    fn encode_file(&self, abs_path: &str, text: &str) -> Result<Vec<u8>, String> {
+        (**self).encode_file(abs_path, text)
     }
 
     fn write(&self, abs_path: &str, text: &str) -> Result<(), String> {
@@ -825,7 +745,8 @@ pub(crate) fn parse_git_batch_output(
         if &caps[1] != "blob" {
             continue;
         }
-        let (lang, source) = decode_language_input(None, content);
+        let (lang, source) =
+            decode_language_input(None, content, DecodeLanguageInputOptions::default());
         if lang.read_only_reason().is_none() {
             blobs.insert(object.to_owned(), source.text);
             bom_states.insert(object.to_owned(), source.has_utf8_bom);
@@ -868,7 +789,9 @@ pub(crate) fn read_git_blobs_with_runner(
 }
 
 fn spawn_git_cat_file_batch(repo_root: &Path, input: &str) -> Result<GitBatchOutput, String> {
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    clear_local_git_env(&mut cmd);
+    let mut child = cmd
         .args(["cat-file", "--batch"])
         .current_dir(repo_root)
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -898,7 +821,9 @@ fn read_test_attributes(repo_root: &Path, paths: &[String]) -> Vec<Option<bool>>
         payload.extend_from_slice(p.as_bytes());
         payload.push(0);
     }
-    let Ok(mut child) = Command::new("git")
+    let mut cmd = Command::new("git");
+    clear_local_git_env(&mut cmd);
+    let Ok(mut child) = cmd
         .args(["check-attr", "--stdin", "-z", "test"])
         .current_dir(repo_root)
         .stdin(Stdio::piped())
@@ -967,11 +892,38 @@ fn within(abs: &Path, base: &Path) -> bool {
     norm_abs.starts_with(&norm_base)
 }
 
+fn has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+}
+
+fn encode_with_spec(spec: (DecoderId, bool), text: &str) -> Result<Vec<u8>, String> {
+    match spec {
+        (DecoderId::Utf8, true) => Ok(encode_utf8_with_bom(text)),
+        (DecoderId::Utf8, false) => Ok(encode_utf8(text)),
+        (DecoderId::RawBytes, _) => encode_raw_bytes(text),
+    }
+}
+
+fn read_regular_file_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 #[derive(Default)]
 struct RealWorkspaceState {
     blob_cache: HashMap<String, Option<String>>,
     blob_bom_cache: HashMap<String, bool>,
-    encoders: HashMap<String, DecodedLanguageSource>,
+    encoders: HashMap<String, (DecoderId, bool)>,
     file_bom_cache: HashMap<String, bool>,
     test_attributes: HashMap<String, Option<bool>>,
 }
@@ -985,13 +937,16 @@ struct RealWorkspaceInner {
 
 impl RealWorkspaceInner {
     fn bounded(&self, abs: &Path) -> bool {
+        if abs.as_os_str().as_encoded_bytes().contains(&0) || has_git_component(abs) {
+            return false;
+        }
         if !self.bases.iter().any(|base| within(abs, base)) {
             return false;
         }
         let Ok(real) = fs::canonicalize(abs) else {
             return false;
         };
-        self.real_bases.iter().any(|base| within(&real, base))
+        !has_git_component(&real) && self.real_bases.iter().any(|base| within(&real, base))
     }
 }
 
@@ -1004,7 +959,15 @@ pub struct RealWorkspace {
 
 /// Construct a [`RealWorkspace`] rooted at the enclosing Git repository and `cwd`.
 pub fn real_workspace(cwd: impl AsRef<Path>) -> RealWorkspace {
-    let cwd_path = lexical_normalize(cwd.as_ref());
+    let raw_cwd = cwd.as_ref();
+    let abs_cwd = if raw_cwd.is_absolute() {
+        raw_cwd.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cur| cur.join(raw_cwd))
+            .unwrap_or_else(|_| raw_cwd.to_path_buf())
+    };
+    let cwd_path = lexical_normalize(&abs_cwd);
     let repo_root = find_repo_root(&cwd_path);
     let bases = match repo_root.as_ref() {
         Some(root) if root != &cwd_path => vec![root.clone(), cwd_path],
@@ -1024,9 +987,34 @@ pub fn real_workspace(cwd: impl AsRef<Path>) -> RealWorkspace {
     }
 }
 
+impl RealWorkspace {
+    fn decode_regular_file(&self, abs_path: &str) -> Option<(String, DecoderId, bool)> {
+        let p = Path::new(abs_path);
+        if !self.inner.bounded(p) {
+            return None;
+        }
+        if lookup_language_for_file(Some(abs_path))
+            .read_only_reason()
+            .is_some()
+        {
+            return None;
+        }
+        let bytes = read_regular_file_bytes(p)?;
+        let (language, source) = decode_language_input(
+            Some(abs_path),
+            &bytes,
+            DecodeLanguageInputOptions::default(),
+        );
+        if language.read_only_reason().is_some() {
+            return None;
+        }
+        Some((source.text, source.decoder_id, source.has_utf8_bom))
+    }
+}
+
 impl DiffWorkspace for RealWorkspace {
     fn resolve(&self, path: &str) -> Option<String> {
-        if Path::new(path).is_absolute() {
+        if path.contains('\0') || Path::new(path).is_absolute() {
             return None;
         }
         for base in &self.inner.bases {
@@ -1042,27 +1030,18 @@ impl DiffWorkspace for RealWorkspace {
     }
 
     fn read(&self, abs_path: &str) -> Option<String> {
-        let p = Path::new(abs_path);
-        if !self.inner.bounded(p) {
-            return None;
-        }
-        if lookup_language_for_file(Some(abs_path))
-            .read_only_reason()
-            .is_some()
-        {
-            return None;
-        }
-        let bytes = fs::read(p).ok()?;
-        let (language, source) = decode_language_input(Some(abs_path), &bytes);
-        if language.read_only_reason().is_some() {
-            return None;
-        }
-        let text = source.text.clone();
-        let has_bom = source.has_utf8_bom;
+        let (text, decoder_id, has_bom) = self.decode_regular_file(abs_path)?;
         let mut state = self.inner.state.lock().expect("workspace state mutex");
-        state.encoders.insert(abs_path.to_owned(), source);
+        state
+            .encoders
+            .insert(abs_path.to_owned(), (decoder_id, has_bom));
         state.file_bom_cache.insert(abs_path.to_owned(), has_bom);
         Some(text)
+    }
+
+    fn read_current(&self, abs_path: &str) -> Option<(String, bool)> {
+        let (text, _, has_bom) = self.decode_regular_file(abs_path)?;
+        Some((text, has_bom))
     }
 
     fn has_utf8_bom(&self, abs_path: &str) -> Option<bool> {
@@ -1075,7 +1054,7 @@ impl DiffWorkspace for RealWorkspace {
             .copied()
     }
 
-    fn write(&self, abs_path: &str, text: &str) -> Result<(), String> {
+    fn encode_file(&self, abs_path: &str, text: &str) -> Result<Vec<u8>, String> {
         let p = Path::new(abs_path);
         if !self.inner.bounded(p) {
             return Err(format!("Cannot write outside the workspace: {abs_path}"));
@@ -1086,26 +1065,36 @@ impl DiffWorkspace for RealWorkspace {
         }
         let encoder = {
             let state = self.inner.state.lock().expect("workspace state mutex");
-            state.encoders.get(abs_path).cloned()
+            state.encoders.get(abs_path).copied()
         };
-        let encoder = match encoder {
-            Some(enc) => enc,
+        let spec = match encoder {
+            Some(spec) => spec,
             None => {
-                let bytes = fs::read(p).map_err(|e| e.to_string())?;
-                let (lang, source) = decode_language_input(Some(abs_path), &bytes);
+                let bytes = read_regular_file_bytes(p)
+                    .ok_or_else(|| format!("Cannot write non-regular file: {abs_path}"))?;
+                let (lang, source) = decode_language_input(
+                    Some(abs_path),
+                    &bytes,
+                    DecodeLanguageInputOptions::default(),
+                );
                 if let Some(reason) = lang.read_only_reason() {
                     return Err(reason.to_owned());
                 }
+                let spec = (source.decoder_id, source.has_utf8_bom);
                 let mut state = self.inner.state.lock().expect("workspace state mutex");
                 state
                     .file_bom_cache
                     .insert(abs_path.to_owned(), source.has_utf8_bom);
-                state.encoders.insert(abs_path.to_owned(), source.clone());
-                source
+                state.encoders.insert(abs_path.to_owned(), spec);
+                spec
             }
         };
-        let encoded = encoder.encode(text)?;
-        fs::write(p, encoded).map_err(|e| e.to_string())
+        encode_with_spec(spec, text)
+    }
+
+    fn write(&self, abs_path: &str, text: &str) -> Result<(), String> {
+        let encoded = self.encode_file(abs_path, text)?;
+        atomic_write_regular_file(Path::new(abs_path), &encoded)
     }
 
     fn read_blob(&self, object: &str) -> Option<String> {
@@ -1263,6 +1252,7 @@ pub struct DiffEdit {
     pub source_text: Option<String>,
     pub lines: HashMap<usize, DiffLineTarget>,
     pub file_text: HashMap<String, String>,
+    pub file_boms: HashMap<String, bool>,
     old_file_lines: Arc<dyn Fn(usize) -> Option<Vec<Line>> + Send + Sync>,
     pub languages: Vec<DiffFileLanguages>,
     pub hunks: Vec<DiffHunkInfo>,
@@ -1281,6 +1271,7 @@ impl DiffEdit {
             source_text,
             lines,
             file_text,
+            file_boms: HashMap::new(),
             old_file_lines,
             languages,
             hunks,
@@ -1301,6 +1292,7 @@ struct FileMapping {
     abs_path: String,
     language: Arc<dyn Language>,
     file_text: String,
+    has_utf8_bom: Option<bool>,
     file_line_starts: Vec<usize>,
     new_to_diff: HashMap<usize, usize>,
 }
@@ -1542,7 +1534,7 @@ impl WorkspaceCache {
             for (key, section) in *sections {
                 if latest
                     .iter()
-                    .all(|other| other.get(key).map_or(true, |s| !s.waiting_on.is_empty()))
+                    .all(|other| other.get(key).is_none_or(|s| !s.waiting_on.is_empty()))
                 {
                     for parse in &section.waiting_on {
                         waited.insert(parse.clone());
@@ -1704,6 +1696,7 @@ fn placed_section(section: &BuiltSection, line: usize, offset: usize) -> BuiltSe
         abs_path: m.abs_path.clone(),
         language: Arc::clone(&m.language),
         file_text: m.file_text.clone(),
+        has_utf8_bom: m.has_utf8_bom,
         file_line_starts: m.file_line_starts.clone(),
         new_to_diff: m
             .new_to_diff
@@ -1801,12 +1794,6 @@ fn reconstructed_old_key(file: &DiffFile, file_index: usize, language: &dyn Lang
 enum Side {
     Old,
     New,
-}
-
-fn strip_first_char(s: &str) -> &str {
-    let mut chars = s.chars();
-    chars.next();
-    chars.as_str()
 }
 
 fn first_char_str(s: &str) -> &str {
@@ -2086,9 +2073,9 @@ pub(crate) fn reconstruct_old_file(
     }
 }
 
-fn old_blob_text<'a>(
+fn old_blob_text(
     object: &str,
-    old_blobs: Option<&'a HashMap<String, String>>,
+    old_blobs: Option<&HashMap<String, String>>,
     ws: &dyn DiffWorkspace,
 ) -> Option<String> {
     if !valid_git_object(object) {
@@ -2251,10 +2238,10 @@ pub fn build_diff_document_with_options(
 
     let mut lines: Vec<Line> = vec![Line::default(); raw_lines.len()];
     let fill_plain = |lines: &mut [Line], from: usize, to: usize| {
-        for i in from..to {
+        for (i, slot) in lines.iter_mut().enumerate().take(to).skip(from) {
             let raw = raw_lines.get(i).map_or("", String::as_str);
             let kind = model.lines.get(i).map_or(DiffLineKind::Other, |l| l.kind);
-            lines[i] = plain_diff_line(raw, kind);
+            *slot = plain_diff_line(raw, kind);
         }
     };
 
@@ -2801,6 +2788,7 @@ fn build_section(
             abs_path: abs.clone(),
             language: Arc::clone(&langs.new_language),
             file_text: ft.clone(),
+            has_utf8_bom: loaded.as_ref().and_then(|l| l.has_utf8_bom),
             file_line_starts: file_line_starts.clone(),
             new_to_diff: HashMap::new(),
         }),
@@ -3157,11 +3145,13 @@ fn build_hunk(hunk: &DiffHunk, mut ctx: HunkBuildCtx<'_>) -> StructureNode {
         &new_fragment,
         ctx.lines,
         ctx.raw_lines,
-        ctx.new_language,
-        ctx.new_file_name,
-        ctx.view_mode,
-        hunk.new_start > 1,
-        verified,
+        FragmentRenderSpec {
+            language: ctx.new_language,
+            file_name: ctx.new_file_name,
+            view_mode: ctx.view_mode,
+            mid_file: hunk.new_start > 1,
+            complete_file: verified,
+        },
     );
     if let Some(ref parsed) = new_parsed {
         for (index, frag) in new_fragment.iter().enumerate() {
@@ -3176,11 +3166,13 @@ fn build_hunk(hunk: &DiffHunk, mut ctx: HunkBuildCtx<'_>) -> StructureNode {
             &old_fragment,
             ctx.lines,
             ctx.raw_lines,
-            ctx.old_language,
-            ctx.old_file_name,
-            ctx.view_mode,
-            hunk.old_start > 1,
-            ctx.old_file_lines.is_some(),
+            FragmentRenderSpec {
+                language: ctx.old_language,
+                file_name: ctx.old_file_name,
+                view_mode: ctx.view_mode,
+                mid_file: hunk.old_start > 1,
+                complete_file: ctx.old_file_lines.is_some(),
+            },
         );
         if let Some(ref parsed) = old_parsed {
             for (index, frag) in old_fragment.iter().enumerate() {
@@ -3431,16 +3423,27 @@ pub(crate) fn complete_file_line(base: &Line, line_text: &str, spans: &[Span]) -
     })
 }
 
+struct FragmentRenderSpec<'a> {
+    language: &'a dyn Language,
+    file_name: Option<&'a str>,
+    view_mode: ViewMode,
+    mid_file: bool,
+    complete_file: bool,
+}
+
 fn apply_fragment_spans(
     fragment: &[FragmentLine],
     lines: &mut [Line],
     raw_lines: &[String],
-    language: &dyn Language,
-    file_name: Option<&str>,
-    view_mode: ViewMode,
-    mid_file: bool,
-    complete_file: bool,
+    spec: FragmentRenderSpec<'_>,
 ) -> Option<Document> {
+    let FragmentRenderSpec {
+        language,
+        file_name,
+        view_mode,
+        mid_file,
+        complete_file,
+    } = spec;
     if fragment.is_empty() {
         return None;
     }
@@ -3511,6 +3514,7 @@ fn merged_mappings(
                     abs_path: sm.abs_path.clone(),
                     language: Arc::clone(&sm.language),
                     file_text: sm.file_text.clone(),
+                    has_utf8_bom: sm.has_utf8_bom,
                     file_line_starts: sm.file_line_starts.clone(),
                     new_to_diff: HashMap::new(),
                 },
@@ -3559,9 +3563,13 @@ fn build_edit(
 ) -> DiffEdit {
     let mut lines = HashMap::new();
     let mut file_text = HashMap::new();
+    let mut file_boms = HashMap::new();
     for path in ordered_paths {
         let m = &mappings[path];
         file_text.insert(m.abs_path.clone(), m.file_text.clone());
+        if let Some(has_bom) = m.has_utf8_bom {
+            file_boms.insert(m.abs_path.clone(), has_bom);
+        }
         for (&new_line, &diff_line) in &m.new_to_diff {
             let marker_len = if raw_lines.get(diff_line).is_none_or(String::is_empty) {
                 0
@@ -3582,6 +3590,7 @@ fn build_edit(
         source_text: Some(source_text.to_owned()),
         lines,
         file_text,
+        file_boms,
         old_file_lines,
         languages,
         hunks,

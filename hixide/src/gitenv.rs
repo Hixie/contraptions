@@ -1,10 +1,196 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 const LOCAL_VARIABLES: [&str; 2] = ["rev-parse", "--local-env-vars"];
 const REPOSITORY_LOCATIONS: [&str; 3] = ["rev-parse", "--absolute-git-dir", "--show-toplevel"];
+
+const FALLBACK_LOCAL_GIT_ENV_VARS: [&str; 14] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+fn merge_local_git_env_vars(git_stdout: Option<&[u8]>) -> Vec<String> {
+    let mut set: HashSet<String> = FALLBACK_LOCAL_GIT_ENV_VARS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Some(bytes) = git_stdout {
+        for line in String::from_utf8_lossy(bytes).split('\n') {
+            let name = line.trim();
+            if !name.is_empty() && !name.starts_with("GIT_CONFIG") {
+                set.insert(name.to_owned());
+            }
+        }
+    }
+    let mut vars: Vec<String> = set.into_iter().collect();
+    vars.sort();
+    vars
+}
+
+fn local_git_env_vars() -> &'static [String] {
+    static VARS: OnceLock<Vec<String>> = OnceLock::new();
+    VARS.get_or_init(|| {
+        let output = Command::new("git")
+            .args(LOCAL_VARIABLES)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout);
+        merge_local_git_env_vars(output.as_deref())
+    })
+}
+
+/// Snapshot of the current process environment as UTF-8 key-value pairs, skipping non-UTF-8
+/// entries.
+pub fn current_env_map() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// Remove repository-pinning Git environment variables from `cmd` while preserving `GIT_CONFIG*`.
+pub fn clear_local_git_env(cmd: &mut Command) {
+    for var in local_git_env_vars() {
+        cmd.env_remove(var);
+    }
+}
+
+/// Set `FD_CLOEXEC` on `fd`.
+pub fn set_cloexec(fd: RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// Enable or disable `O_NONBLOCK` on `fd`.
+pub fn set_nonblock(fd: RawFd, nonblock: bool) -> io::Result<()> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let updated = if nonblock {
+            flags | libc::O_NONBLOCK
+        } else {
+            flags & !libc::O_NONBLOCK
+        };
+        if libc::fcntl(fd, libc::F_SETFL, updated) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Create a non-blocking, close-on-exec POSIX pipe pair `(read_fd, write_fd)`.
+pub fn open_nonblocking_pipe() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0 as RawFd; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok((fds[0], fds[1]));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        set_cloexec(fds[0]);
+        set_cloexec(fds[1]);
+        if let Err(err) = set_nonblock(fds[0], true).and_then(|()| set_nonblock(fds[1], true)) {
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(err);
+        }
+        Ok((fds[0], fds[1]))
+    }
+}
+
+/// Self-pipe wakeup channel for interrupting `libc::poll`.
+pub struct WakePipe {
+    read_fd: RawFd,
+    write_fd: Arc<Mutex<Option<RawFd>>>,
+}
+
+impl WakePipe {
+    pub fn new() -> io::Result<Self> {
+        let (r, w) = open_nonblocking_pipe()?;
+        Ok(Self {
+            read_fd: r,
+            write_fd: Arc::new(Mutex::new(Some(w))),
+        })
+    }
+
+    pub fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    pub fn wake(&self) {
+        if let Ok(guard) = self.write_fd.lock()
+            && let Some(fd) = *guard
+        {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+            }
+        }
+    }
+
+    pub fn waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let write_fd = Arc::clone(&self.write_fd);
+        move || {
+            if let Ok(guard) = write_fd.lock()
+                && let Some(fd) = *guard
+            {
+                let byte: u8 = 1;
+                unsafe {
+                    let _ = libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.write_fd.lock()
+            && let Some(wfd) = guard.take()
+        {
+            unsafe {
+                libc::close(wfd);
+            }
+        }
+        unsafe {
+            libc::close(self.read_fd);
+        }
+    }
+}
 
 struct GitOutput {
     success: bool,
@@ -225,6 +411,49 @@ mod tests {
         assert_eq!(
             resolved_outside.get("GIT_WORK_TREE").map(String::as_str),
             Some(real_repo.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn clear_local_git_env_unifies_rev_parse_and_fallback_vars_while_preserving_git_config() {
+        let fallback_only = merge_local_git_env_vars(None);
+        for expected in [
+            "GIT_DIR",
+            "GIT_QUARANTINE_PATH",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_SHALLOW_FILE",
+            "GIT_WORK_TREE",
+        ] {
+            assert!(
+                fallback_only.iter().any(|v| v == expected),
+                "missing fallback variable {expected}"
+            );
+        }
+
+        let merged = merge_local_git_env_vars(Some(
+            b"GIT_DIR\nGIT_FUTURE_LOCAL_VAR\nGIT_CONFIG\nGIT_CONFIG_PARAMETERS\nGIT_CONFIG_COUNT\n",
+        ));
+        assert!(merged.iter().any(|v| v == "GIT_FUTURE_LOCAL_VAR"));
+        assert!(merged.iter().any(|v| v == "GIT_SHALLOW_FILE"));
+        assert!(!merged.iter().any(|v| v.starts_with("GIT_CONFIG")));
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s|%s|%s' \"${GIT_DIR:-}\" \"${GIT_REPLACE_REF_BASE:-}\" \"${GIT_SHALLOW_FILE:-}\" \"${GIT_QUARANTINE_PATH:-}\" \"${GIT_CONFIG_PARAMETERS:-}\"",
+        ])
+        .env("GIT_DIR", "/bad/.git")
+        .env("GIT_REPLACE_REF_BASE", "refs/replace/")
+        .env("GIT_SHALLOW_FILE", "/bad/shallow")
+        .env("GIT_QUARANTINE_PATH", "/bad/quarantine")
+        .env("GIT_CONFIG_PARAMETERS", "'core.abbrev'='12'");
+        clear_local_git_env(&mut cmd);
+
+        let out = cmd.output().expect("run sh");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "||||'core.abbrev'='12'"
         );
     }
 }

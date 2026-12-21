@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::diffremap::remap_structure;
 use crate::languages::classes::{RecoloringHighlighter, lines_from_classes};
-use crate::languages::scanned::common::{GlobSyntax, color_glob, next_char_boundary};
+use crate::languages::glob::{GlobSyntax, color_glob};
 use crate::languages::structure::{LocatedEntry, TreeEntry, scanned_document};
 use crate::languages::{Highlighter, HunkStructureContext, Language, LanguageMetadata};
 use crate::model::{Document, Line, StructureKind, StructureNode, TokenClass};
@@ -42,7 +42,7 @@ enum DecodedPattern<'a> {
     Quoted {
         chars: String,
         end: usize,
-        /// Source byte offset for each `char` in `chars`, plus the closing quote offset at the end.
+        /// Source byte offset for each `char` in `chars`, plus the pattern content end offset.
         char_offsets: Vec<usize>,
     },
 }
@@ -108,56 +108,88 @@ fn parse_quoted_pattern(text: &str, start: usize) -> Option<DecodedPattern<'stat
     if bytes.get(start) != Some(&b'"') {
         return None;
     }
-    let mut chars = String::new();
-    let mut char_offsets = Vec::new();
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut byte_offsets: Vec<usize> = Vec::new();
     let mut at = start + 1;
     while at < bytes.len() && bytes[at] != b'\n' {
         let b = bytes[at];
         if b == b'"' {
-            if let Some(nul_pos) = chars.find('\0') {
-                let kept_chars = chars[..nul_pos].chars().count();
-                chars.truncate(nul_pos);
-                char_offsets.truncate(kept_chars);
+            let trailing_offset = if let Some(nul_idx) = raw_bytes.iter().position(|&x| x == 0) {
+                let nul_offset = byte_offsets[nul_idx];
+                raw_bytes.truncate(nul_idx);
+                byte_offsets.truncate(nul_idx);
+                nul_offset
+            } else {
+                at
+            };
+            let mut chars = String::new();
+            let mut char_offsets = Vec::new();
+            let mut idx = 0usize;
+            while idx < raw_bytes.len() {
+                match std::str::from_utf8(&raw_bytes[idx..]) {
+                    Ok(valid) => {
+                        for (rel, ch) in valid.char_indices() {
+                            char_offsets.push(byte_offsets[idx + rel]);
+                            chars.push(ch);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        let up_to = err.valid_up_to();
+                        if up_to > 0 {
+                            let valid = &raw_bytes[idx..idx + up_to];
+                            let valid_str = std::str::from_utf8(valid).unwrap_or("");
+                            for (rel, ch) in valid_str.char_indices() {
+                                char_offsets.push(byte_offsets[idx + rel]);
+                                chars.push(ch);
+                            }
+                            idx += up_to;
+                        }
+                        let skip = err.error_len().unwrap_or(1).max(1);
+                        char_offsets.push(byte_offsets[idx]);
+                        chars.push('\u{FFFD}');
+                        idx = (idx + skip).min(raw_bytes.len());
+                    }
+                }
             }
-            char_offsets.push(at);
+            char_offsets.push(trailing_offset);
             return Some(DecodedPattern::Quoted {
                 chars,
                 end: at + 1,
                 char_offsets,
             });
         }
-        char_offsets.push(at);
         if b != b'\\' {
-            let next = next_char_boundary(text, at);
-            chars.push_str(&text[at..next]);
-            at = next;
+            raw_bytes.push(b);
+            byte_offsets.push(at);
+            at += 1;
             continue;
         }
         let esc = *bytes.get(at + 1)?;
-        let decoded = match esc {
-            b'a' => Some(('\x07', 2)),
-            b'b' => Some(('\x08', 2)),
-            b'f' => Some(('\x0c', 2)),
-            b'n' => Some(('\n', 2)),
-            b'r' => Some(('\r', 2)),
-            b't' => Some(('\t', 2)),
-            b'v' => Some(('\x0b', 2)),
-            b'\\' => Some(('\\', 2)),
-            b'"' => Some(('"', 2)),
+        let (decoded_byte, consumed) = match esc {
+            b'a' => (0x07, 2),
+            b'b' => (0x08, 2),
+            b'f' => (0x0c, 2),
+            b'n' => (b'\n', 2),
+            b'r' => (b'\r', 2),
+            b't' => (b'\t', 2),
+            b'v' => (0x0b, 2),
+            b'\\' => (b'\\', 2),
+            b'"' => (b'"', 2),
             b'0'..=b'3' => {
                 let d1 = *bytes.get(at + 2)?;
                 let d2 = *bytes.get(at + 3)?;
                 if (b'0'..=b'7').contains(&d1) && (b'0'..=b'7').contains(&d2) {
-                    let val = (esc - b'0') * 64 + (d1 - b'0') * 8 + (d2 - b'0');
-                    Some((char::from(val), 4))
+                    ((esc - b'0') * 64 + (d1 - b'0') * 8 + (d2 - b'0'), 4)
                 } else {
-                    None
+                    return None;
                 }
             }
-            _ => None,
-        }?;
-        chars.push(decoded.0);
-        at += decoded.1;
+            _ => return None,
+        };
+        raw_bytes.push(decoded_byte);
+        byte_offsets.push(at);
+        at += consumed;
     }
     None
 }

@@ -85,16 +85,22 @@ pub fn build_peek_card(
     };
     let type_text = inferred_type.or(syntactic_type);
 
-    let collected = if semantics.is_some() {
-        collect_ident_uses_bounded(
-            doc,
-            node,
-            if expanded {
+    let collected = if let Some(sem) = semantics {
+        if crate::pager::has_pending_termination_signal() {
+            crate::references::IdentUseCollection {
+                uses: Vec::new(),
+                total: 0,
+            }
+        } else {
+            let cap = if expanded {
                 usize::MAX
+            } else if sem.is_external_rpc() {
+                8
             } else {
                 MAX_SEMANTIC_USES
-            },
-        )
+            };
+            collect_ident_uses_bounded(doc, node, cap)
+        }
     } else {
         crate::references::IdentUseCollection {
             uses: Vec::new(),
@@ -107,6 +113,9 @@ pub fn build_peek_card(
     let mut resolved_defs: HashMap<usize, Vec<DefTarget>> = HashMap::new();
     if let Some(sem) = semantics {
         for u in &ident_uses {
+            if crate::pager::has_pending_termination_signal() {
+                break;
+            }
             resolved_defs
                 .entry(u.use_offset)
                 .or_insert_with(|| sem.definition_of(u.use_offset));
@@ -1327,6 +1336,117 @@ mod tests {
         }
 
         let expanded = build_peek_card(&doc, &fn_node, Some(&sem), true);
+        assert!(!expanded.targets.iter().any(|t| t.expand));
+    }
+
+    #[test]
+    fn card_external_rpc_caps_collapsed_lookups_at_eight_and_expands_all_uses() {
+        struct ExternalRpcSemantics<F: Fn(usize) -> Vec<DefTarget> + Send + Sync> {
+            defs: F,
+        }
+
+        impl<F: Fn(usize) -> Vec<DefTarget> + Send + Sync> Semantics for ExternalRpcSemantics<F> {
+            fn type_at(&self, _offset: usize) -> Option<String> {
+                None
+            }
+
+            fn definition_of(&self, offset: usize) -> Vec<DefTarget> {
+                (self.defs)(offset)
+            }
+
+            fn file_lines(&self, _file_path: &str) -> Option<Vec<Line>> {
+                None
+            }
+
+            fn is_external_rpc(&self) -> bool {
+                true
+            }
+        }
+
+        let mut spans = vec![
+            Span::simple(0, "fn ", TokenClass::Keyword),
+            Span::simple(3, "work", TokenClass::FunctionName),
+            Span::simple(7, "() { ", TokenClass::Plain),
+        ];
+        let mut line_str = String::from("fn work() { ");
+        let mut col = cp_len(&line_str);
+        for i in 0..12 {
+            if i > 0 {
+                spans.push(Span::simple(col, " + ", TokenClass::Operator));
+                col += 3;
+                line_str.push_str(" + ");
+            }
+            let ident = format!("rpc{i}");
+            spans.push(Span::simple(col, ident.clone(), TokenClass::Identifier));
+            col += cp_len(&ident);
+            line_str.push_str(&ident);
+        }
+        spans.push(Span::simple(col, " }", TokenClass::Plain));
+        line_str.push_str(" }");
+
+        let fn_node = StructureNode {
+            kind: StructureKind::Function,
+            label: "ƒ work".to_owned(),
+            name: Some("work".to_owned()),
+            name_offset: Some(3),
+            start_line: 0,
+            end_line: 0,
+            start_col: 0,
+            end_col: cp_len(&line_str),
+            start_offset: 0,
+            end_offset: line_str.len(),
+            depth: 0,
+            children: Vec::new(),
+            meta: None,
+            ast_kinds: Vec::new(),
+        };
+        let doc = Document {
+            text: line_str.clone(),
+            lines: vec![Line::with_spans(&line_str, spans)],
+            structure: vec![fn_node.clone()],
+            flat_structure: vec![fn_node.clone()],
+            definitions: HashMap::new(),
+        };
+
+        let calls = AtomicUsize::new(0);
+        let rpc_sem = ExternalRpcSemantics {
+            defs: |off| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                vec![DefTarget {
+                    name: format!("rpc_{off}"),
+                    blob_offset: None,
+                    file_path: Some(format!("/work/mod_{off}.rs")),
+                    file_offset: Some(off),
+                    line: 3,
+                    col: Some(0),
+                    preview: "pub fn rpc() {}".to_owned(),
+                }]
+            },
+        };
+
+        let collapsed = build_peek_card(&doc, &fn_node, Some(&rpc_sem), false);
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
+        let collapsed_text = collapsed
+            .info
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(collapsed_text.contains("DEFINED ELSEWHERE · 8"));
+        assert!(collapsed_text.contains("4 remaining uses"));
+        assert!(collapsed.targets.iter().any(|t| t.expand));
+
+        calls.store(0, Ordering::Relaxed);
+        let expanded = build_peek_card(&doc, &fn_node, Some(&rpc_sem), true);
+        assert_eq!(calls.load(Ordering::Relaxed), 12);
+        let expanded_text = expanded
+            .info
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded_text.contains("DEFINED ELSEWHERE · 12"));
+        assert!(!expanded_text.contains("remaining use"));
         assert!(!expanded.targets.iter().any(|t| t.expand));
     }
 }

@@ -197,7 +197,7 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("a libfido2 tool printed something that is not base64".to_owned());
     }
     let decode_char = |b: u8| -> Option<u8> {
@@ -702,11 +702,6 @@ pub fn touch_gate(token: impl Into<String>, io: TouchGateIo) -> TouchGateService
     }
 }
 
-/// Create a `touch-gate` pull request service reading `~/.config/touch-gate`.
-pub fn touch_gate_default(token: impl Into<String>) -> TouchGateService {
-    touch_gate(token, TouchGateIo::from_env())
-}
-
 /// Run a `libfido2` CLI subprocess with `input` on stdin, terminating it immediately if
 /// `cancel` triggers.
 pub fn run_tool(
@@ -1003,11 +998,6 @@ impl Drop for PinnedTlsConnection {
     }
 }
 
-#[allow(deprecated)]
-fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
 /// Open a TLS 1.3 connection to `host:port` that accepts exclusively the server certificate
 /// whose DER encoding matches `certificate` byte-for-byte.
 pub fn connect_pinned(
@@ -1018,7 +1008,7 @@ pub fn connect_pinned(
 ) -> Result<Box<dyn TouchGateConnection>, ServiceError> {
     cancel.check().map_err(ServiceError::Aborted)?;
 
-    let provider = ring_crypto_provider();
+    let provider = crate::github::ring_crypto_provider();
     let verifier = Arc::new(PinnedCertVerifier {
         expected_der: certificate.to_vec(),
         provider: Arc::clone(&provider),
@@ -1106,55 +1096,78 @@ mod tests {
     use crate::github::MergeMethod;
     use crate::tasklog::{EndStep, plain_text};
 
-    const SERVER_CERT_B64: &str = concat!(
-        "MIIBXzCCAQagAwIBAgIUaLfZc3Hkf8j/6n/wta7fMRwiHN0wCgYIKoZIzj0EAwIw",
-        "FTETMBEGA1UEAwwKdG91Y2gtZ2F0ZTAgFw0yNjExMTMxOTQzMTNaGA8yMTI2MTAy",
-        "MDE5NDMxM1owFTETMBEGA1UEAwwKdG91Y2gtZ2F0ZTBZMBMGByqGSM49AgEGCCqG",
-        "SM49AwEHA0IABHNY5/uxI61E5wQusgbJ0J6Zhdw9APeZa0ztKUDjaVnCdgcT2TMM",
-        "KcHYfVIH89eA9HBvbsivMWgTsBYHcEtRkEujMjAwMB0GA1UdDgQWBBTS6C+GP+vt",
-        "VAOihAFzEJzSSYMt9zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQC",
-        "ICjLgvdiPmjzRkMwF0SBOPO7DXfsAnM5FgKwXWf3g5aoAiAkoPuDevZ9paAgV1+R",
-        "2g58VBMTo1IAkDplHCo6FeBPIg=="
-    );
-
-    const SERVER_KEY_B64: &str = concat!(
-        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZyxdFG68IAZK/H6b",
-        "tW12iZCBLaxMK3cqt9f/QCPaesGhRANCAARzWOf7sSOtROcELrIGydCemYXcPQD3",
-        "mWtM7SlA42lZwnYHE9kzDCnB2H1SB/PXgPRwb27IrzFoE7AWB3BLUZBL"
-    );
-
-    const OTHER_CERT_B64: &str = concat!(
-        "MIIBXzCCAQagAwIBAgIUXlgepUO/btYY7JI+Kz7wicyyeQkwCgYIKoZIzj0EAwIw",
-        "FTETMBEGA1UEAwwKdG91Y2gtZ2F0ZTAgFw0yNjExMTMxOTQzMTNaGA8yMTI2MTAy",
-        "MDE5NDMxM1owFTETMBEGA1UEAwwKdG91Y2gtZ2F0ZTBZMBMGByqGSM49AgEGCCqG",
-        "SM49AwEHA0IABNI3PBhmGe4QR188dpUjuudZaRVd4my6RABJFQtiNVoG7ktJOFcu",
-        "qQP4W1XdkC2cJdlvsLc47CZwpN2/k/zc4mjMjAwMB0GA1UdDgQWBBQ1s3w8uPKj",
-        "peYkS/APFKq2pu1eBzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQC",
-        "IA33I6i2uoXQ2tHs1egKKdHW8KngVrlSDv27We3zjcztAiB5ihn0N24OSMpHt2Kv",
-        "fmPWq6w8ogLojB/gnXlNXSf4HQ=="
-    );
+    const SERVER_CERT_DER: &[u8] = &[
+        48, 130, 1, 95, 48, 130, 1, 6, 160, 3, 2, 1, 2, 2, 20, 104,
+        183, 217, 115, 113, 228, 127, 200, 255, 234, 127, 240, 181, 174, 223, 49, 28,
+        34, 28, 221, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 48,
+        21, 49, 19, 48, 17, 6, 3, 85, 4, 3, 12, 10, 116, 111, 117, 99,
+        104, 45, 103, 97, 116, 101, 48, 32, 23, 13, 50, 54, 49, 49, 49, 51,
+        49, 57, 52, 51, 49, 51, 90, 24, 15, 50, 49, 50, 54, 49, 48, 50,
+        48, 49, 57, 52, 51, 49, 51, 90, 48, 21, 49, 19, 48, 17, 6, 3,
+        85, 4, 3, 12, 10, 116, 111, 117, 99, 104, 45, 103, 97, 116, 101, 48,
+        89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134,
+        72, 206, 61, 3, 1, 7, 3, 66, 0, 4, 115, 88, 231, 251, 177, 35,
+        173, 68, 231, 4, 46, 178, 6, 201, 208, 158, 153, 133, 220, 61, 0, 247,
+        153, 107, 76, 237, 41, 64, 227, 105, 89, 194, 118, 7, 19, 217, 51, 12,
+        41, 193, 216, 125, 82, 7, 243, 215, 128, 244, 112, 111, 110, 200, 175, 49,
+        104, 19, 176, 22, 7, 112, 75, 81, 144, 75, 163, 50, 48, 48, 48, 29,
+        6, 3, 85, 29, 14, 4, 22, 4, 20, 210, 232, 47, 134, 63, 235, 237,
+        84, 3, 162, 132, 1, 115, 16, 156, 210, 73, 131, 45, 247, 48, 15, 6,
+        3, 85, 29, 19, 1, 1, 255, 4, 5, 48, 3, 1, 1, 255, 48, 10,
+        6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 3, 71, 0, 48, 68, 2,
+        32, 40, 203, 130, 247, 98, 62, 104, 243, 70, 67, 48, 23, 68, 129, 56,
+        243, 187, 13, 119, 236, 2, 115, 57, 22, 2, 176, 93, 103, 247, 131, 150,
+        168, 2, 32, 36, 160, 251, 131, 122, 246, 125, 165, 160, 32, 87, 95, 145,
+        218, 14, 124, 84, 19, 19, 163, 82, 0, 144, 58, 101, 28, 42, 58, 21,
+        224, 79, 34,
+    ];
+    const SERVER_KEY_DER: &[u8] = &[
+        48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2,
+        1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 4, 109, 48, 107, 2,
+        1, 1, 4, 32, 103, 44, 93, 20, 110, 188, 32, 6, 74, 252, 126, 155,
+        181, 109, 118, 137, 144, 129, 45, 172, 76, 43, 119, 42, 183, 215, 255, 64,
+        35, 218, 122, 193, 161, 68, 3, 66, 0, 4, 115, 88, 231, 251, 177, 35,
+        173, 68, 231, 4, 46, 178, 6, 201, 208, 158, 153, 133, 220, 61, 0, 247,
+        153, 107, 76, 237, 41, 64, 227, 105, 89, 194, 118, 7, 19, 217, 51, 12,
+        41, 193, 216, 125, 82, 7, 243, 215, 128, 244, 112, 111, 110, 200, 175, 49,
+        104, 19, 176, 22, 7, 112, 75, 81, 144, 75,
+    ];
+    const OTHER_CERT_DER: &[u8] = &[
+        48, 130, 1, 95, 48, 130, 1, 6, 160, 3, 2, 1, 2, 2, 20, 94,
+        88, 30, 165, 67, 191, 110, 214, 24, 236, 146, 62, 43, 62, 240, 137, 204,
+        178, 121, 9, 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 48,
+        21, 49, 19, 48, 17, 6, 3, 85, 4, 3, 12, 10, 116, 111, 117, 99,
+        104, 45, 103, 97, 116, 101, 48, 32, 23, 13, 50, 54, 49, 49, 49, 51,
+        49, 57, 52, 51, 49, 51, 90, 24, 15, 50, 49, 50, 54, 49, 48, 50,
+        48, 49, 57, 52, 51, 49, 51, 90, 48, 21, 49, 19, 48, 17, 6, 3,
+        85, 4, 3, 12, 10, 116, 111, 117, 99, 104, 45, 103, 97, 116, 101, 48,
+        89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134,
+        72, 206, 61, 3, 1, 7, 3, 66, 0, 4, 210, 55, 60, 24, 102, 25,
+        238, 16, 71, 95, 60, 118, 149, 35, 186, 231, 89, 105, 21, 93, 226, 108,
+        186, 68, 0, 73, 21, 11, 98, 53, 90, 6, 238, 75, 73, 56, 87, 46,
+        254, 164, 15, 225, 109, 87, 118, 64, 182, 112, 151, 101, 190, 194, 220, 227,
+        176, 153, 194, 147, 118, 254, 79, 243, 115, 137, 163, 50, 48, 48, 48, 29,
+        6, 3, 85, 29, 14, 4, 22, 4, 20, 53, 179, 124, 60, 184, 242, 163,
+        165, 230, 36, 75, 240, 15, 20, 170, 182, 166, 237, 94, 7, 48, 15, 6,
+        3, 85, 29, 19, 1, 1, 255, 4, 5, 48, 3, 1, 1, 255, 48, 10,
+        6, 8, 42, 134, 72, 206, 61, 4, 3, 2, 3, 71, 0, 48, 68, 2,
+        32, 13, 247, 35, 168, 182, 186, 133, 208, 218, 209, 236, 213, 232, 10, 41,
+        209, 214, 240, 169, 224, 86, 185, 82, 14, 253, 187, 89, 237, 243, 141, 204,
+        237, 2, 32, 121, 138, 25, 244, 55, 110, 14, 72, 202, 71, 183, 98, 175,
+        126, 99, 214, 171, 172, 60, 162, 2, 232, 140, 31, 224, 157, 121, 77, 93,
+        39, 248, 29,
+    ];
 
     fn other_cert_der() -> Vec<u8> {
-        let fixed = concat!(
-            "MIIBXzCCAQagAwIBAgIUXlgepUO/btYY7JI+Kz7wicyyeQkwCgYIKoZIzj0EAwIw",
-            "FTETMBEGA1UEAwwKdG91Y2gtZ2F0ZTAgFw0yNjExMTMxOTQzMTNaGA8yMTI2MTAy",
-            "MDE5NDMxM1owFTETMBEGA1UEAwwKdG91Y2gtZ2F0ZTBZMBMGByqGSM49AgEGCCqG",
-            "SM49AwEHA0IABNI3PBhmGe4QR188dpUjuudZaRVd4my6RABJFQtiNVoG7ktJOFcu",
-            "/qQP4W1XdkC2cJdlvsLc47CZwpN2/k/zc4mjMjAwMB0GA1UdDgQWBBQ1s3w8uPKj",
-            "peYkS/APFKq2pu1eBzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQC",
-            "IA33I6i2uoXQ2tHs1egKKdHW8KngVrlSDv27We3zjcztAiB5ihn0N24OSMpHt2Kv",
-            "fmPWq6w8ogLojB/gnXlNXSf4HQ=="
-        );
-        let _ = OTHER_CERT_B64;
-        base64_decode(fixed).expect("other cert der")
+        OTHER_CERT_DER.to_vec()
     }
 
     fn server_cert_der() -> Vec<u8> {
-        base64_decode(SERVER_CERT_B64).expect("server cert der")
+        SERVER_CERT_DER.to_vec()
     }
 
     fn server_key_der() -> Vec<u8> {
-        base64_decode(SERVER_KEY_B64).expect("server key der")
+        SERVER_KEY_DER.to_vec()
     }
 
     fn hex_bytes(s: &str) -> Vec<u8> {
@@ -1193,7 +1206,7 @@ mod tests {
             + 'static,
     ) -> (u16, std::thread::JoinHandle<()>) {
         let cfg = Arc::new(
-            rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+            rustls::ServerConfig::builder_with_provider(crate::github::ring_crypto_provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_no_client_auth()
@@ -1250,14 +1263,17 @@ mod tests {
 
     impl TempConfigDir {
         fn new(port: u16, cert: &[u8]) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "hixide-tg-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = loop {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let candidate = std::env::temp_dir().join(format!(
+                    "hixide-tg-test-{}-{n}",
+                    std::process::id()
+                ));
+                if fs::create_dir(&candidate).is_ok() {
+                    break candidate;
+                }
+            };
             fs::create_dir_all(dir.join("keys")).unwrap();
             fs::write(dir.join("server"), format!("127.0.0.1:{port}\n")).unwrap();
             fs::write(dir.join("server.der"), cert).unwrap();
@@ -1273,12 +1289,10 @@ mod tests {
         }
     }
 
-    fn fake_tools(
-        holder: &str,
-    ) -> (
-        ToolRunner,
-        Arc<Mutex<Vec<(String, Vec<String>, String)>>>,
-    ) {
+    type RecordedToolCall = (String, Vec<String>, String);
+    type RecordedToolCalls = Arc<Mutex<Vec<RecordedToolCall>>>;
+
+    fn fake_tools(holder: &str) -> (ToolRunner, RecordedToolCalls) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let calls_ref = Arc::clone(&calls);
         let holder_owned = holder.to_owned();
@@ -1591,8 +1605,17 @@ mod tests {
 
     #[test]
     fn run_tool_executes_subprocesses_and_respects_pre_aborted_and_live_cancellation() {
-        let dir = std::env::temp_dir().join(format!("hixide-runtool-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        static NEXT_RUNTOOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = loop {
+            let n = NEXT_RUNTOOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "hixide-runtool-{}-{n}",
+                std::process::id()
+            ));
+            if fs::create_dir(&candidate).is_ok() {
+                break candidate;
+            }
+        };
         let marker = dir.join("ran");
 
         let aborted = CancelToken::cancelled();
@@ -1625,7 +1648,7 @@ mod tests {
             }
         );
 
-        // Live cancellation of a blocked subprocess synchronized via named FIFOs.
+        // Cancel a blocked child process after it writes to a named pipe to report that it started.
         let fifo_ready = dir.join("ready_fifo");
         let fifo_block = dir.join("block_fifo");
         let c_ready = std::ffi::CString::new(fifo_ready.to_string_lossy().as_bytes()).unwrap();
@@ -1643,7 +1666,7 @@ mod tests {
         let blocked_worker =
             std::thread::spawn(move || run_tool("sh", &["-c", &cmd_script], "", &token2_child));
 
-        // Wait until child signals readiness via `fifo_ready` (push, zero sleep!).
+        // Read from `fifo_ready` so cancellation runs once the child process is waiting.
         let ready_bytes = fs::read(&fifo_ready).unwrap();
         assert_eq!(ready_bytes, b"ok");
         token2.cancel_with("user cancelled key touch");

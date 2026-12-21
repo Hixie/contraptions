@@ -19,7 +19,7 @@ use crate::errors::ViewError;
 use crate::highlight::render_line_colored_into;
 use crate::languages::registry::{
     DecodeLanguageInputOptions, TEMPLATE_LANGUAGE_NAMES, decode_language_input, diff_semantics_for,
-    install_language_resolver, language_for_name, language_names,
+    language_for_name, language_names,
 };
 use crate::languages::{
     DiffOffsetMap, Language, LanguageInputKind, RenderInputExtent, Semantics, SemanticsOptions,
@@ -31,7 +31,7 @@ use crate::pager::{PagerOptions, run_pager};
 use crate::session::SessionOptions;
 
 const PRINT_CHUNK_BYTES: usize = 64 * 1024;
-/// Width of `Number.MAX_SAFE_INTEGER.toString()` (`"9007199254740991"` -> 16 digits) + 1 trailing space.
+// Reserve sixteen digits and a trailing space when the total line count is not yet known.
 const STREAM_UNKNOWN_COUNT_GUTTER_WIDTH: usize = 17;
 
 /// When ANSI color escapes should be emitted.
@@ -183,7 +183,6 @@ pub struct PreparedView {
 /// Entry point for `hixide`: loads input, parses it as a unified diff or with the selected
 /// language, and either launches the interactive TTY pager or streams formatted output to stdout.
 pub fn view_main(options: ViewOptions) -> Result<(), ViewError> {
-    install_language_resolver();
     let selection = piped_selection(&options)?;
     let stdout_tty = io::stdout().is_terminal();
     let interactive = !options.plain && stdout_tty;
@@ -376,7 +375,6 @@ pub fn build_view(
     force_diff: Option<bool>,
     selection: SourceSelection,
 ) -> Result<BuiltView, ViewError> {
-    install_language_resolver();
     let selected = select_view(input.into(), file, force_diff, &selection)?;
     built_view(&selected, None, false, true)
 }
@@ -402,7 +400,6 @@ fn build_prepared_view_internal(
     lines_only: bool,
     color: bool,
 ) -> Result<PreparedView, ViewError> {
-    install_language_resolver();
     let selected = select_view(input.into(), file, force_diff, &selection)?;
     let pending = defer_parses.then(PendingParses::default);
     let BuiltView {
@@ -770,9 +767,8 @@ where
 {
     let gutter_width = line_number_gutter_width(line_count, line_numbers);
     let mut chunk = String::with_capacity(PRINT_CHUNK_BYTES + 1024);
-    let mut index = 0usize;
 
-    for item in lines {
+    for (index, item) in lines.into_iter().enumerate() {
         let line = item.map_err(|e| ViewError::new(format!("hixide: {e}")))?;
         if index > 0 {
             chunk.push('\n');
@@ -781,7 +777,6 @@ where
             let _ = write!(chunk, "{:>width$} ", index + 1, width = gutter_width - 1);
         }
         render_line_colored_into(&line, color, &mut chunk);
-        index += 1;
 
         if chunk.len() >= PRINT_CHUNK_BYTES {
             if !write_bytes_catching_epipe(out, chunk.as_bytes())? {
@@ -795,6 +790,16 @@ where
         return Ok(());
     }
     flush_catching_epipe(out)
+}
+
+/// Write `text` followed by a newline to `out`, treating `BrokenPipe` as a clean exit.
+pub fn write_stdout_line<W: Write + ?Sized>(out: &mut W, text: &str) -> Result<(), ViewError> {
+    if write_bytes_catching_epipe(out, text.as_bytes())?
+        && write_bytes_catching_epipe(out, b"\n")?
+    {
+        flush_catching_epipe(out)?;
+    }
+    Ok(())
 }
 
 /// Write `data` to `out`, returning `Ok(false)` cleanly if `out` fails with `BrokenPipe`.

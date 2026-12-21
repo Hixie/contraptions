@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::decoder::Utf8BinaryProbe;
 use crate::languages::binary::{
-    BINARY_LANGUAGE, BinaryLineIter, MAX_BINARY_VIEW_BYTES, binary_language, binary_line_count,
+    BinaryLineIter, MAX_BINARY_VIEW_BYTES, binary_language, binary_line_count,
     binary_preview_extent,
 };
 use crate::languages::{
     Language, LanguageInputKind, RenderInputExtent, lookup_language_for_file,
-    metadata_names_filename,
 };
 
 pub const MAX_RETAINED_INPUT_BYTES: usize = 256 * 1024;
@@ -69,12 +68,6 @@ impl RenderedStreamInput {
 
     pub fn dispose(&mut self) {
         self.reader = None;
-    }
-
-    pub fn into_reader(mut self) -> Box<dyn Read + Send> {
-        self.reader
-            .take()
-            .unwrap_or_else(|| Box::new(io::empty()))
     }
 
     pub fn into_binary_lines(self) -> BinaryLineIter<Self> {
@@ -201,8 +194,7 @@ impl OpenFile for StdOpenFile {
 
     fn stat(&self) -> io::Result<OpenFileStat> {
         let Some(ref f) = self.file else {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "cannot stat closed file",
             ));
         };
@@ -419,13 +411,7 @@ pub fn load_view_input_from_source(
 }
 
 fn resolve_file_language(file_name: Option<&str>) -> Arc<dyn Language> {
-    let resolved = lookup_language_for_file(file_name);
-    if resolved.id() == "plain-text"
-        && metadata_names_filename(BINARY_LANGUAGE.metadata(), file_name)
-    {
-        return binary_language();
-    }
-    resolved
+    lookup_language_for_file(file_name)
 }
 
 fn direct_rendered_stream(source: InputSource, language: Arc<dyn Language>) -> RenderedStreamInput {

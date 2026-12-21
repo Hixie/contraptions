@@ -263,11 +263,14 @@ fn match_mysql_executed_comment(text: &str, at: usize) -> Option<usize> {
 }
 
 fn match_delimiter(text: &str, at: usize) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
-    if at + 9 > bytes.len() || !text[at..at + 9].eq_ignore_ascii_case("delimiter") {
+    if !text
+        .get(at..at + "delimiter".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("delimiter"))
+    {
         return None;
     }
-    let mut p = at + 9;
+    let bytes = text.as_bytes();
+    let mut p = at + "delimiter".len();
     let ws_start = p;
     while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
         p += 1;
@@ -491,9 +494,10 @@ fn lex(text: &str, mysql: bool) -> Lexed {
                      next_terminator: &mut usize|
      -> usize {
         if terminator != ";" && *next_terminator <= at {
-            *next_terminator = text[at + 1..]
+            let after = next_char_boundary(text, at);
+            *next_terminator = text[after..]
                 .find(terminator)
-                .map_or(bytes.len(), |rel| at + 1 + rel);
+                .map_or(bytes.len(), |rel| after + rel);
         }
         raw_end.min(level_end).min(*next_terminator)
     };

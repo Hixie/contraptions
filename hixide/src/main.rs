@@ -3,64 +3,73 @@ use std::process;
 
 use hixide::errors::ViewError;
 use hixide::languages::registry::{TEMPLATE_LANGUAGE_NAMES, language_names};
-use hixide::view::{ColorWhen, ViewOptions, view_main};
+use hixide::view::{ColorWhen, ViewOptions, view_main, write_stdout_line};
 
 const DESCRIPTION: &str = "\
 Interactive, syntax-aware pager for source files and diffs.
 
-A less-like viewer for source files, diffs, and git commit output. TypeScript
-and JavaScript are parsed with the TypeScript parser, with structure navigation
-and optional inferred types and go-to-definition. Markdown, JSON, JSONC, YAML,
-Python, Go, Swift, Kotlin, Rust, ObjectPascal, Dart, TOML, HCL, Starlark,
-Bazel rc, Lean, C, C++, CUDA, CSS, HTML, shell, makefile, Dockerfile, Java
-properties, INI, dotenv, Graphviz DOT, ProGuard, Git attributes, Git
-configuration, GNU linker script, XML, Org, CSV, TSV, assembly and SQL files
-use syntax highlighting selected from language metadata, as do Go's 'go.mod',
-'go.work', 'go.sum' and 'go.work.sum' files, Lean's 'lean-toolchain' files,
-Git, Docker and Bazel ignore files, and '.dat' files that hold a numeric table.
-Kotlin covers Gradle's '.gradle.kts' build scripts, ObjectPascal ('pascal')
-covers '.pas', '.pp', '.dpr' and '.lpr' source and project files, Dart ('dart')
-covers '.dart' source files, HCL covers OpenTofu and Terraform configuration,
-HTML colors its scripts as JavaScript or JSON and its style sheets as CSS,
-Starlark covers Bazel's BUILD, '.bzl' and '.bazel' files, '.bazelrc' files use
-the Bazel rc language, a '.h' header is colored with the C++ grammar unless
-piped with '--language c', shell covers Bash and POSIX shell, makefiles color
-their recipes as shell, Dockerfiles color the shell form of their commands as
-shell, INI covers Ansible configuration and inventories, dotenv covers
-environment files such as '.env' and '.env.example', Git configuration covers
-'.gitmodules' and '.gitconfig', linker scripts cover '.ld' and '.lds' files and
-the '.lds.S' and '.ld.S' files that the C preprocessor reads first, XML covers
-Android manifests and resources, SVG and Apple property lists, and SQL covers
-PostgreSQL, SQLite and MySQL scripts. Python interpreter shebangs select
-Python, 'swift' and 'xcrun swift' shebangs select Swift, 'kotlin' shebangs
-select Kotlin, 'dart' shebangs select Dart, 'sh', 'bash', 'dash' and 'ash'
-shebangs select shell, and 'make' and 'gmake' shebangs select the makefile
-language. Node, Deno and Bun shebangs select the TypeScript and JavaScript
-language family. For a name no language claims, source that starts with an XML
-declaration ('<?xml'), after any byte order mark, selects XML. A Jinja ('.j2',
-'.jinja', '.jinja2') or Terraform ('.tftpl') template is colored as the
-language the rest of its name selects, with the template's own syntax colored
-inside it. Known binary filenames, NUL-containing input and invalid UTF-8
-select the binary language. Its rendered view is a read-only hex dump with
-control pictures for bytes that have no printable ASCII character. Unnamed
-source and named files with unrecognized syntax remain plain text. Piped source
-can select syntax explicitly with '--language' or supply a virtual name with
-'--filename'. Either option suppresses unified-diff auto-detection; use
-'--diff' instead for a diff. The Markdown language also has a rendered view
-that formats headings, lists, quotes, tables, links, emphasis and code while
-retaining source line positions. Source views remain verbatim and add color
-only. Directive configuration covers nginx, Apache httpd, nftables, Netdata
-health alerts and sysusers.d. Logs, checksums, version files, PID files and
-keys are plain text by name.
+A less-like viewer for source files, diffs, and Git commit output. Syntax
+highlighting and structure navigation cover TypeScript, JavaScript, Markdown,
+JSON, JSONC, JSON Lines, YAML, Python, Go, Swift, Kotlin, Rust, ObjectPascal,
+Dart, TOML, HCL, Starlark, Bazel rc, Lean, C, C++, CUDA, CSS, HTML, shell,
+makefile, Dockerfile, Java properties, INI, dotenv, Graphviz DOT, ProGuard,
+Git attributes, Git configuration, systemd units, directive configuration,
+authorized keys, ignore files, GNU linker script, XML, Org, CSV, TSV, assembly,
+and SQL files. Go's 'go.mod', 'go.work', 'go.sum', and 'go.work.sum' files,
+Lean's 'lean-toolchain' files, and '.dat' files that hold a numeric table also
+use language metadata.
+
+TypeScript and JavaScript are parsed with the oxc Rust parser and resolve
+bindings, import maps, and inferred types directly in process. Installed
+Language Server Protocol servers also provide inferred types and
+go-to-definition in the background for Rust, ObjectPascal, Dart, C, C++, CUDA,
+Swift, Go, Python, Kotlin, TypeScript, and JavaScript.
+
+Kotlin covers Gradle's '.gradle.kts' build scripts. ObjectPascal ('pascal')
+covers '.pas', '.pp', '.dpr', and '.lpr' source files. Dart ('dart') covers
+'.dart' source files. HCL covers OpenTofu and Terraform configuration. HTML
+colors its scripts as JavaScript or JSON and its style sheets as CSS. Starlark
+covers Bazel's BUILD, '.bzl', and '.bazel' files, while '.bazelrc' files use
+the Bazel rc language. A '.h' header is colored with the C++ grammar unless
+piped with '--language c'. Shell covers Bash and POSIX shell, makefiles color
+their recipes as shell, and Dockerfiles color the shell form of their commands
+as shell. INI covers Ansible configuration and inventories. Dotenv covers
+environment files such as '.env' and '.env.example'. Git configuration covers
+'.gitmodules' and '.gitconfig'. Linker scripts cover '.ld' and '.lds' files
+and the '.lds.S' and '.ld.S' files that the C preprocessor reads first. XML
+covers Android manifests and resources, SVG, and Apple property lists. SQL
+covers PostgreSQL, SQLite, and MySQL scripts. Directive configuration covers
+nginx, Apache httpd, nftables, Netdata health alerts, and sysusers.d.
+
+Python interpreter shebangs select Python. 'swift' and 'xcrun swift' shebangs
+select Swift. 'kotlin' shebangs select Kotlin, and 'dart' shebangs select Dart.
+'sh', 'bash', 'dash', and 'ash' shebangs select shell. 'make' and 'gmake'
+shebangs select the makefile language. Node, Deno, and Bun shebangs select the
+TypeScript and JavaScript language family. For a name no language claims,
+source that starts with an XML declaration ('<?xml'), after any byte order
+mark, selects XML. A Jinja ('.j2', '.jinja', '.jinja2') or Terraform ('.tftpl')
+template is colored as the language the rest of its name selects, with the
+template's own syntax colored inside it.
+
+Known binary filenames, NUL-containing input, and invalid UTF-8 select the
+binary language. Its rendered view is a read-only hex dump with control
+pictures for bytes that have no printable ASCII character. Unnamed source and
+named files with unrecognized syntax remain plain text. Logs, checksums,
+version files, PID files, and keys are plain text by name. Piped source can
+select syntax explicitly with '--language' or supply a virtual name with
+'--filename'. Either option suppresses unified-diff auto-detection; pass
+'--diff' to view a diff. The Markdown language has a rendered view that formats
+headings, lists, quotes, tables, links, emphasis, and code while retaining
+source line positions. Source views remain verbatim and add color only.
 
 Raw unified diffs are detected automatically when their structural header is the
 first nonblank line. Standard Git commit output is detected from its complete
-header. Binary detection examines bytes; beyond shebangs, XML declarations and
+header. Binary detection examines bytes. Beyond shebangs, XML declarations, and
 the opening of a file whose extension several syntaxes share, such as '.conf',
 source content is not used to guess a language. Piping 'git diff' in gives added
 and removed lines their tints, full syntax color, a structure tree of the code
-each hunk touches, and the semantic features (inferred types, go-to-definition)
-answered against the CURRENT state of the workspace files the diff names.
+each hunk touches, and semantic features (inferred types and go-to-definition)
+answered against the current state of the workspace files the diff names.
 In a diff, T hides and shows test files: those whose names follow common test
 conventions, and those the repository marks with the 'test' Git attribute. A
 '.gitattributes' line such as 'scripts/test-* test' marks paths as tests, and
@@ -82,8 +91,8 @@ KEYS (press ? in the viewer for the full list):
   P push the checked-out branch to origin, then handle its pull request
   L land the branch's pull request · O settings, such as how P and L work
 
-When stdout is not a terminal (piped/redirected) it prints the colorized text
-and exits, like less.";
+When standard output is not a terminal, it prints the colorized text and exits,
+like less.";
 
 fn help_text() -> String {
     format!(
@@ -93,7 +102,7 @@ fn help_text() -> String {
 
 Options:
   -h, --help                 Show this help.
-  --color <when>             Colorize: always | auto | never (auto = when stdout is a TTY). (Default: \"auto\")
+  --color <when>             Colorize: always, auto (when standard output is a terminal), or never. (Default: \"auto\")
   --plain                    Do not launch the interactive pager; print colorized text and exit.
   -n, --line-numbers         Show line numbers (toggle with # in the viewer).
   --rendered                 Start in the rendered view when the input language supports one.
@@ -273,40 +282,37 @@ fn take_string_value<S: AsRef<str>>(
     Ok(next.to_owned())
 }
 
-fn write_stdout_line<W: Write>(mut out: W, text: &str) -> Result<(), ViewError> {
-    for slice in [text.as_bytes(), b"\n"] {
-        let mut offset = 0usize;
-        while offset < slice.len() {
-            match out.write(&slice[offset..]) {
-                Ok(0) => {
-                    return Err(ViewError::new("hixide: output stream accepted no bytes."));
-                }
-                Ok(n) => offset += n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
-                Err(err) => return Err(ViewError::new(format!("hixide: {err}"))),
-            }
-        }
-    }
-    match out.flush() {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(ViewError::new(format!("hixide: {err}"))),
-    }
-}
-
 fn run_cli<S: AsRef<str>>(args: &[S]) -> Result<(), ViewError> {
     match parse_cli_args(args)? {
-        CliAction::Help => write_stdout_line(io::stdout().lock(), &help_text()),
+        CliAction::Help => {
+            let mut stdout = io::stdout().lock();
+            write_stdout_line(&mut stdout, &help_text())
+        }
         CliAction::Run(options) => view_main(options),
     }
 }
 
+fn collect_os_args<I: IntoIterator<Item = std::ffi::OsString>>(
+    args: I,
+) -> Result<Vec<String>, ViewError> {
+    let mut out = Vec::new();
+    for os in args {
+        match os.into_string() {
+            Ok(s) => out.push(s),
+            Err(bad) => {
+                return Err(ViewError::new(format!(
+                    "hixide: argument is not valid UTF-8: {}",
+                    bad.to_string_lossy()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn main() {
-    let raw_args: Vec<String> = std::env::args()
-        .skip(1)
-        .collect();
-    if let Err(err) = run_cli(&raw_args) {
+    let res = collect_os_args(std::env::args_os().skip(1)).and_then(|args| run_cli(&args));
+    if let Err(err) = res {
         let _ = writeln!(io::stderr().lock(), "{}", err.message);
         process::exit(1);
     }
@@ -332,6 +338,13 @@ mod tests {
         assert!(text.contains("Dart ('dart')"));
         assert!(text.contains("'.dart'"));
         assert!(text.contains(TEMPLATE_LANGUAGE_NAMES));
+        for line in DESCRIPTION.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "DESCRIPTION line exceeds 80 columns ({}): {line}",
+                line.chars().count()
+            );
+        }
     }
 
     #[test]
@@ -414,18 +427,17 @@ mod tests {
             }
         }
 
-        write_stdout_line(ImmediateEpipe, &help_text()).expect("EPIPE must succeed cleanly");
+        let mut sink = ImmediateEpipe;
+        write_stdout_line(&mut sink, &help_text()).expect("EPIPE must succeed cleanly");
     }
 
     #[test]
     fn run_cli_views_pascal_and_dart_files_and_rejects_empty_file_cleanly() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
             "hixide-cli-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -457,5 +469,158 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_script_skips_test_mtimes_and_isolates_cargo_stdout_and_target_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "hixide-launcher-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let repo = root.join("repo");
+        let fake_bin = root.join("fake-bin");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("target/release")).unwrap();
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        let source_launcher = concat!(env!("CARGO_MANIFEST_DIR"), "/hixide");
+        let launcher = repo.join("hixide");
+        std::fs::copy(source_launcher, &launcher).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"hixide\"\n").unwrap();
+        std::fs::write(repo.join("Cargo.lock"), "# lock\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+        std::fs::write(repo.join("src/tests.rs"), "#[test] fn smoke() {}\n").unwrap();
+
+        let stub_bin = repo.join("target/release/hixide");
+        std::fs::write(&stub_bin, "#!/bin/sh\nprintf 'stub:%s\\n' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stamp = repo.join("target/release/.hixide.stamp");
+        std::fs::write(&stamp, "").unwrap();
+
+        let cargo_log = root.join("cargo.log");
+        let fake_cargo = fake_bin.join("cargo");
+        std::fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nprintf 'NOISY CARGO STDOUT\\n'\nprintf 'TARGET=%s\\nARGS=%s\\n' \"${{CARGO_TARGET_DIR:-}}\" \"$*\" >> '{}'\n",
+                cargo_log.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let set_mtime = |ts: &str, paths: &[&std::path::Path]| {
+            let status = Command::new("touch")
+                .arg("-t")
+                .arg(ts)
+                .args(paths)
+                .status()
+                .expect("run touch -t");
+            assert!(status.success(), "touch -t {ts} failed");
+        };
+
+        let cargo_toml = repo.join("Cargo.toml");
+        let cargo_lock = repo.join("Cargo.lock");
+        let lib_rs = repo.join("src/lib.rs");
+        let tests_rs = repo.join("src/tests.rs");
+        let src_dir = repo.join("src");
+
+        // Stamp (00:01) is newer than Cargo.toml, Cargo.lock, and src/lib.rs (00:00),
+        // while src/tests.rs and src/ directory mtime (00:02) are newer than stamp.
+        set_mtime("202001010000", &[&cargo_toml, &cargo_lock, &lib_rs]);
+        set_mtime("202001010001", &[&stamp]);
+        set_mtime("202001010002", &[&tests_rs, &src_dir]);
+
+        let inherited_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{inherited_path}", fake_bin.display());
+        let poison_target = root.join("poison-target");
+
+        let clean_out = Command::new("/bin/sh")
+            .arg(&launcher)
+            .args(["--plain", "alpha"])
+            .env("PATH", &test_path)
+            .env("CARGO_TARGET_DIR", &poison_target)
+            .output()
+            .expect("run launcher without rebuild");
+        assert!(
+            clean_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&clean_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&clean_out.stdout), "stub:--plain alpha\n");
+        assert!(
+            !cargo_log.exists(),
+            "touching src/tests.rs and src/ directory mtime must not invoke cargo"
+        );
+
+        // Make src/lib.rs newer than .hixide.stamp: cargo must run with stdout redirected away from fd 1
+        // and CARGO_TARGET_DIR isolated from the caller's environment.
+        set_mtime("202001010003", &[&lib_rs]);
+        let rebuild_out = Command::new("/bin/sh")
+            .arg(&launcher)
+            .args(["--plain", "beta"])
+            .env("PATH", &test_path)
+            .env("CARGO_TARGET_DIR", &poison_target)
+            .output()
+            .expect("run launcher with rebuild");
+        assert!(
+            rebuild_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&rebuild_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&rebuild_out.stdout),
+            "stub:--plain beta\n"
+        );
+        assert!(
+            String::from_utf8_lossy(&rebuild_out.stderr).contains("NOISY CARGO STDOUT"),
+            "cargo stdout must redirect to stderr"
+        );
+
+        let canon_repo = std::fs::canonicalize(&repo).unwrap();
+        let expected_target = canon_repo.join("target");
+        let logged = std::fs::read_to_string(&cargo_log).expect("cargo must have been invoked");
+        assert!(
+            !logged.contains(&*poison_target.to_string_lossy()),
+            "caller CARGO_TARGET_DIR leaked into cargo invocation: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("TARGET={}", expected_target.display())),
+            "expected isolated CARGO_TARGET_DIR in log: {logged}"
+        );
+        assert!(
+            logged.contains(&format!("--target-dir {}", expected_target.display())),
+            "expected --target-dir in log: {logged}"
+        );
+
+        // Dash-prefixed symlink invocation without Cargo.lock resolves cleanly and preserves arguments.
+        std::fs::remove_file(&cargo_lock).unwrap();
+        let dash_link = root.join("-hixide");
+        std::os::unix::fs::symlink(&launcher, &dash_link).unwrap();
+        let symlink_out = Command::new("/bin/sh")
+            .current_dir(&root)
+            .args(["--", "-hixide", "--plain", "gamma"])
+            .env("PATH", &test_path)
+            .output()
+            .expect("run launcher through dash-prefixed symlink");
+        assert!(
+            symlink_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&symlink_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&symlink_out.stdout),
+            "stub:--plain gamma\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
