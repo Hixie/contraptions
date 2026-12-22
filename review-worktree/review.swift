@@ -2,15 +2,22 @@ import Darwin
 import Foundation
 
 let urlScheme = "review-worktree"
+let defaultResolverRelativePath = ".config/review-worktree/resolve"
 
-/// A human-readable failure raised while parsing, resolving, or inspecting a
-/// target worktree or topic, paired with its command-line exit status.
+private let shellReservedWords: Set<String> = [
+    "!", "if", "then", "else", "elif", "fi", "for", "in", "while", "until",
+    "do", "done", "repeat", "case", "esac", "select", "function", "time",
+    "coproc", "nocorrect", "noglob", "builtin", "exec",
+]
+
+/// A human-readable failure raised while parsing a target, running the
+/// resolver, or launching iTerm2, paired with its command-line exit status.
 struct ReviewProblem: Error, Equatable, CustomStringConvertible {
     let description: String
     let exitCode: Int32
 
     init(_ description: String, exitCode: Int32 = 1) {
-        self.description = description
+        self.description = sanitizeForDisplay(description)
         self.exitCode = exitCode
     }
 
@@ -22,91 +29,91 @@ struct ReviewProblem: Error, Equatable, CustomStringConvertible {
 /// What the command-line arguments ask the program to do.
 enum LaunchAction: Equatable {
     case help
-    case run(targets: [String], printOnly: Bool)
-}
-
-/// A target extracted from a `review-worktree:` URL or command-line argument.
-enum ResolvedTarget: Equatable {
-    case worktree(id: String, path: String)
-    case topic(String)
+    case run(targets: [String], printOnly: Bool, resolver: String?)
 }
 
 /// A command to type into a new iTerm2 window.
 struct TerminalCommand: Equatable {
+    let directory: String?
     let command: String
     let closesOnSuccess: Bool
 
     var shellLine: String {
-        closesOnSuccess ? "unset HISTFILE && \(command) && exit" : command
+        let grouped = isSimpleShellCommand(command) ? command : "eval -- \(shellWord(command))"
+        let body = directory.map { "cd -- \(shellWord($0)) && \(grouped)" } ?? grouped
+        return closesOnSuccess ? "unset HISTFILE && \(body) && exit" : body
     }
 }
 
-/// An open pull request row from `~/.cache/github-prs.tsv`.
-struct PullRequest: Equatable {
-    let repo: String
-    let branch: String
-}
-
-/// Output and exit status of a child process.
-struct CommandOutput: Equatable {
+/// Raw output and termination state of a child process.
+struct ProcessResult: Equatable {
     let status: Int32
-    let stdout: String
+    let uncaughtSignal: Bool
+    let stdout: Data
     let stderr: String
 
-    func checked(_ label: String) throws(ReviewProblem) -> String {
-        guard status == 0 else {
-            throw ReviewProblem(stderr.isEmpty ? "\(label) exited with status \(status)" : stderr)
+    func checked(_ label: String) throws(ReviewProblem) -> Data {
+        guard !uncaughtSignal && status == 0 else {
+            let fallback = uncaughtSignal
+                ? "\(label) terminated by signal \(status)"
+                : "\(label) exited with status \(status)"
+            let code: Int32 = (!uncaughtSignal && (1...255).contains(status)) ? status : 1
+            throw ReviewProblem(stderr.isEmpty ? fallback : stderr, exitCode: code)
         }
         return stdout
     }
 }
 
-typealias ProcessRunner = (String, [String], [String: String]?) throws(ReviewProblem) -> CommandOutput
-
-private let singleCopyRelativePaths: [String: String] = [
-    "contraptions": "dev/contraptions",
-    "settings": "dev/settings",
-    "usable-git": "dev/usable-git",
-    "dogfood": "dev/commonfabric/dogfood",
-    "fishfood": "dev/commonfabric/fishfood",
-]
-
-private let prefixedRepositories: [(prefix: String, relativeParent: String)] = [
-    ("ℂ", "dev/commonfabric/cfs"),
-    ("ω", "dev/commonfabric/weaver"),
-    ("INFRA", "dev/commonfabric/infra"),
-    ("deno", "dev/denoland"),
-    ("cliffy", "dev/cliffy"),
-]
-
-private let repositoryAliases: [String: String] = [
-    "c": "cfs",
-    "w": "weaver",
-    "commonfabric-weaver": "weaver",
-    "web": "web-weaver",
-]
-
-private let scrubbedGitVariables = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-]
+typealias ProcessRunner = (String, [String], [String: String]?) throws(ReviewProblem) -> ProcessResult
 
 private func isControlScalar(_ scalar: Unicode.Scalar) -> Bool {
     scalar.value < 0x20 || scalar.value == 0x7F || (scalar.value >= 0x80 && scalar.value <= 0x9F)
 }
 
+private func isDisallowedTargetScalar(_ scalar: Unicode.Scalar) -> Bool {
+    isControlScalar(scalar) || scalar.value == 0xFEFF
+}
+
+private func isSafeBareShellScalar(_ scalar: Unicode.Scalar) -> Bool {
+    (scalar >= "a" && scalar <= "z")
+        || (scalar >= "A" && scalar <= "Z")
+        || (scalar >= "0" && scalar <= "9")
+        || scalar == "_" || scalar == "." || scalar == "/" || scalar == "-"
+}
+
+private func isSimpleShellCommand(_ command: String) -> Bool {
+    let words = command.split(separator: " ", omittingEmptySubsequences: false)
+    guard let first = words.first, !shellReservedWords.contains(String(first)) else {
+        return false
+    }
+    return words.allSatisfy { !$0.isEmpty && $0.unicodeScalars.allSatisfy(isSafeBareShellScalar) }
+}
+
+/// Replaces terminal control scalars and `U+FEFF` with `\xHH` escapes so
+/// diagnostics written to a terminal never emit raw escape sequences.
+func sanitizeForDisplay(_ text: String) -> String {
+    guard text.unicodeScalars.contains(where: isDisallowedTargetScalar) else {
+        return text
+    }
+    var out = ""
+    for scalar in text.unicodeScalars {
+        if isDisallowedTargetScalar(scalar) {
+            for byte in scalar.utf8 {
+                out += String(format: "\\x%02x", byte)
+            }
+        } else {
+            out.unicodeScalars.append(scalar)
+        }
+    }
+    return out
+}
+
 /// Quotes `text` as a single printable shell word for an interactive zsh line.
-/// Strings containing control characters use `$'...'` escaping so terminal
-/// control bytes are never sent raw to the pseudo-terminal.
+/// Escapes every single-quote scalar at the Unicode-scalar level so combining
+/// marks after `'` never bypass quoting, and hex-escapes control characters in
+/// `$'...'` form so raw control bytes are never sent to the pseudo-terminal.
 func shellWord(_ text: String) -> String {
-    if !text.isEmpty && text.unicodeScalars.allSatisfy({ scalar in
-        CharacterSet.alphanumerics.contains(scalar)
-            || scalar == "_" || scalar == "." || scalar == "/" || scalar == "-"
-    }) {
+    if !text.isEmpty && text.unicodeScalars.allSatisfy(isSafeBareShellScalar) {
         return text
     }
     if text.unicodeScalars.contains(where: isControlScalar) {
@@ -120,7 +127,7 @@ func shellWord(_ text: String) -> String {
             case "\t": escaped += "\\t"
             default:
                 if isControlScalar(scalar) {
-                    for byte in String(scalar).utf8 {
+                    for byte in scalar.utf8 {
                         escaped += String(format: "\\x%02x", byte)
                     }
                 } else {
@@ -131,44 +138,71 @@ func shellWord(_ text: String) -> String {
         escaped += "'"
         return escaped
     }
-    return "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    var quoted = "'"
+    for scalar in text.unicodeScalars {
+        if scalar == "'" {
+            quoted += "'\\''"
+        } else {
+            quoted.unicodeScalars.append(scalar)
+        }
+    }
+    quoted += "'"
+    return quoted
 }
 
-/// Extracts a worktree or topic identifier from a `review-worktree:` URL or a
-/// bare command-line identifier.
+/// Extracts a normalized slash-delimited target string from a `review-worktree:`
+/// URL or bare command-line argument, rejecting whitespace, control scalars,
+/// `U+FEFF`, empty path segments, and `.` or `..` traversal segments.
 func parseTarget(_ raw: String) throws(ReviewProblem) -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
-        throw .usage("Empty worktree target.")
+        throw .usage("Empty target.")
+    }
+    guard !trimmed.contains(where: \.isWhitespace),
+          !trimmed.unicodeScalars.contains(where: isDisallowedTargetScalar) else {
+        throw .usage("Invalid target: \(trimmed)")
     }
 
-    var body = trimmed
-    let head = trimmed.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
-    if let colon = head.firstIndex(of: ":") {
-        let scheme = String(head[..<colon]).lowercased()
+    let scalars = trimmed.unicodeScalars
+    let headEnd = scalars.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? scalars.endIndex
+    let body: String
+    if let colon = scalars[..<headEnd].firstIndex(of: ":") {
+        let scheme = String(scalars[..<colon]).lowercased()
         guard scheme == urlScheme else {
-            throw .usage("Unsupported URL scheme: \(scheme)")
+            throw .usage("Unsupported URL scheme in \(trimmed)")
         }
-        let afterScheme = trimmed[trimmed.index(after: colon)...].prefix { $0 != "?" && $0 != "#" }
-        if afterScheme.hasPrefix("//") && !afterScheme.hasPrefix("///") && afterScheme.count > 2 {
-            throw .usage("Unsupported URL authority; write \(urlScheme):TARGET.")
+        let afterColon = scalars[scalars.index(after: colon)...]
+        let pathEnd = afterColon.firstIndex { $0 == "?" || $0 == "#" } ?? afterColon.endIndex
+        var slice = afterColon[..<pathEnd]
+        if slice.starts(with: "//".unicodeScalars) && !slice.starts(with: "///".unicodeScalars) {
+            throw .usage("Unsupported URL authority in \(trimmed); write \(urlScheme):TARGET.")
         }
-        guard let decoded = String(afterScheme).removingPercentEncoding else {
-            throw .usage("Malformed percent-encoding in URL.")
+        if slice.starts(with: "///".unicodeScalars) {
+            slice = slice.dropFirst(3)
+        } else if slice.first == "/" {
+            slice = slice.dropFirst()
+        }
+        if slice.last == "/" {
+            slice = slice.dropLast()
+        }
+        guard let decoded = String(slice).removingPercentEncoding else {
+            throw .usage("Malformed percent-encoding in \(trimmed)")
         }
         body = decoded
-        while body.hasPrefix("/") {
-            body.removeFirst()
-        }
-        while body.hasSuffix("/") {
-            body.removeLast()
-        }
+    } else {
+        body = trimmed
     }
 
-    guard !body.isEmpty,
-          !body.contains(where: \.isWhitespace),
-          !body.unicodeScalars.contains(where: isControlScalar) else {
-        throw .usage("Invalid worktree identifier.")
+    let validSegments = !body.isEmpty
+        && !body.contains(where: \.isWhitespace)
+        && !body.unicodeScalars.contains(where: isDisallowedTargetScalar)
+        && body.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { segment in
+            !segment.isEmpty
+                && !segment.elementsEqual(".".unicodeScalars)
+                && !segment.elementsEqual("..".unicodeScalars)
+        }
+    guard validSegments else {
+        throw .usage("Invalid target: \(trimmed)")
     }
     return body
 }
@@ -177,138 +211,68 @@ func parseTarget(_ raw: String) throws(ReviewProblem) -> String {
 func parseLaunchArguments(_ arguments: [String]) throws(ReviewProblem) -> LaunchAction {
     var targets: [String] = []
     var printOnly = false
+    var resolver: String?
     var literal = false
     var index = 1
     while index < arguments.count {
         let arg = arguments[index]
         index += 1
-        if !literal {
-            switch arg {
-            case "--":
-                literal = true
-                continue
-            case "-h", "--help":
-                return .help
-            case "--print-command":
-                printOnly = true
-                continue
-            default:
-                if arg.hasPrefix("-psn_") {
-                    continue
-                }
-                if arg.hasPrefix("-NS") || arg.hasPrefix("-Apple") {
-                    if !arg.contains("=") && index < arguments.count {
-                        index += 1
-                    }
-                    continue
-                }
-                if arg.hasPrefix("-") {
-                    throw .usage("Unknown option: \(arg)")
-                }
+        if literal {
+            targets.append(arg)
+            continue
+        }
+        switch arg {
+        case "--":
+            literal = true
+        case "-h", "--help":
+            return .help
+        case "--print-command":
+            printOnly = true
+        case "--resolver":
+            guard index < arguments.count else {
+                throw .usage("Missing path after --resolver.")
             }
-        }
-        targets.append(arg)
-    }
-    return .run(targets: targets, printOnly: printOnly)
-}
-
-private func isDirectory(_ path: String) -> Bool {
-    var isDir: ObjCBool = false
-    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-}
-
-private func exactSubdirectories(_ directory: String) -> Set<String> {
-    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else {
-        return []
-    }
-    var result = Set<String>()
-    for entry in entries where entry != "." && entry != ".." && isDirectory("\(directory)/\(entry)") {
-        result.insert(entry)
-    }
-    return result
-}
-
-private func isBase36Code(_ text: some StringProtocol) -> Bool {
-    (text.count == 1 || text.count == 2)
-        && text.allSatisfy { $0.isASCII && ($0.isNumber || $0.isLetter) }
-}
-
-private func isDigitsOnly(_ text: some StringProtocol) -> Bool {
-    !text.isEmpty && text.allSatisfy { $0.isASCII && $0.isNumber }
-}
-
-/// The user's home directory, preferring `HOME` from the environment when set.
-func defaultHomeDirectory() -> String {
-    if let envHome = ProcessInfo.processInfo.environment["HOME"], !envHome.isEmpty {
-        return envHome
-    }
-    return NSHomeDirectory()
-}
-
-/// Resolves an identifier or `review-worktree:` URL into a topic or a worktree
-/// directory path.
-func resolveTarget(_ raw: String, homeDirectory: String = defaultHomeDirectory()) throws(ReviewProblem) -> ResolvedTarget {
-    let id = try parseTarget(raw)
-
-    if id.hasPrefix("top/") {
-        let number = id.dropFirst(4)
-        guard isDigitsOnly(number) else {
-            throw .usage("Invalid topic identifier: \(id)")
-        }
-        return .topic(id)
-    }
-
-    guard !id.contains("/") else {
-        throw .usage("Invalid worktree identifier: \(id)")
-    }
-
-    if let relative = singleCopyRelativePaths[id] {
-        return .worktree(id: id, path: "\(homeDirectory)/\(relative)")
-    }
-
-    let root: String
-    let code: Substring?
-    if let matched = prefixedRepositories.first(where: { id.hasPrefix($0.prefix) }) {
-        root = "\(homeDirectory)/\(matched.relativeParent)"
-        let rest = id.dropFirst(matched.prefix.count)
-        if rest.isEmpty {
-            code = nil
-        } else if rest.hasPrefix("-") {
-            code = rest.dropFirst()
-        } else {
-            code = rest
-        }
-    } else {
-        let commonfabric = "\(homeDirectory)/dev/commonfabric"
-        let repositories = exactSubdirectories(commonfabric)
-        let repo: String
-        if let alias = repositoryAliases[id] {
-            (repo, code) = (alias, nil)
-        } else if repositories.contains(id) {
-            (repo, code) = (id, nil)
-        } else if let hyphen = id.lastIndex(of: "-") {
-            let prefix = String(id[..<hyphen])
-            let resolvedRepo = repositoryAliases[prefix] ?? prefix
-            guard repositoryAliases[prefix] != nil || prefix == "labs" || repositories.contains(resolvedRepo) else {
-                throw .usage("Invalid worktree identifier: \(id)")
+            let value = arguments[index]
+            index += 1
+            guard !value.isEmpty else {
+                throw .usage("Empty --resolver path.")
             }
-            (repo, code) = (resolvedRepo, id[id.index(after: hyphen)...])
-        } else if id.hasPrefix("c") || id.hasPrefix("w"),
-                  let alias = repositoryAliases[String(id.prefix(1))] {
-            (repo, code) = (alias, id.dropFirst())
-        } else {
-            (repo, code) = ("labs", id[...])
+            resolver = value
+        case _ where arg.hasPrefix("--resolver="):
+            let value = String(arg.dropFirst("--resolver=".count))
+            guard !value.isEmpty else {
+                throw .usage("Empty --resolver path.")
+            }
+            resolver = value
+        case _ where arg.hasPrefix("-psn_"):
+            break
+        case _ where arg.hasPrefix("-NS") || arg.hasPrefix("-Apple"):
+            if !arg.contains("=") && index < arguments.count {
+                index += 1
+            }
+        case _ where arg.hasPrefix("-"):
+            throw .usage("Unknown option: \(arg)")
+        default:
+            targets.append(arg)
         }
-        root = "\(commonfabric)/\(repo)"
     }
+    return .run(targets: targets, printOnly: printOnly, resolver: resolver)
+}
 
-    guard let code else {
-        return .worktree(id: id, path: "\(root)/root")
+/// Selects the resolver executable path from an explicit option,
+/// `REVIEW_WORKTREE_RESOLVER`, or `~/.config/review-worktree/resolve`.
+func resolveExecutablePath(
+    explicit: String? = nil,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> String {
+    if let explicit, !explicit.isEmpty {
+        return explicit
     }
-    guard isBase36Code(code) else {
-        throw .usage("Invalid worktree identifier: \(id)")
+    if let envPath = environment["REVIEW_WORKTREE_RESOLVER"], !envPath.isEmpty {
+        return envPath
     }
-    return .worktree(id: id, path: "\(root)/\(code.uppercased())")
+    let home = (environment["HOME"].flatMap { $0.isEmpty ? nil : $0 }) ?? NSHomeDirectory()
+    return "\(home)/\(defaultResolverRelativePath)"
 }
 
 /// Runs `executable` with `arguments` directly with `/` as its current
@@ -317,7 +281,7 @@ func runProcess(
     _ executable: String,
     _ arguments: [String],
     environment: [String: String]? = nil
-) throws(ReviewProblem) -> CommandOutput {
+) throws(ReviewProblem) -> ProcessResult {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -329,226 +293,119 @@ func runProcess(
 
     let outPipe = Pipe()
     let errPipe = Pipe()
+    let outRead = outPipe.fileHandleForReading
+    let errRead = errPipe.fileHandleForReading
+    defer {
+        try? outRead.close()
+        try? errRead.close()
+    }
     process.standardOutput = outPipe
     process.standardError = errPipe
 
     do {
         try process.run()
     } catch {
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
         throw ReviewProblem("\(executable): \(error.localizedDescription)")
+    }
+    defer {
+        process.waitUntilExit()
     }
 
     var stderrData = Data()
+    var stderrReadError: (any Error)?
     let group = DispatchGroup()
     group.enter()
     DispatchQueue.global().async {
-        stderrData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        do {
+            stderrData = try errRead.readToEnd() ?? Data()
+        } catch {
+            stderrReadError = error
+        }
         group.leave()
     }
-    let stdoutData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let stdoutData: Data
+    do {
+        stdoutData = try outRead.readToEnd() ?? Data()
+    } catch {
+        group.wait()
+        throw ReviewProblem("\(executable): \(error.localizedDescription)")
+    }
     group.wait()
     process.waitUntilExit()
-
-    guard let stdoutText = String(data: stdoutData, encoding: .utf8),
-          let stderrText = String(data: stderrData, encoding: .utf8) else {
-        throw ReviewProblem("\(executable): output was not valid UTF-8")
+    if let stderrReadError {
+        throw ReviewProblem("\(executable): \(stderrReadError.localizedDescription)")
     }
-    return CommandOutput(
+
+    guard let stderrText = String(data: stderrData, encoding: .utf8) else {
+        throw ReviewProblem("\(executable): standard error was not valid UTF-8")
+    }
+    return ProcessResult(
         status: process.terminationStatus,
-        stdout: stdoutText.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n")),
+        uncaughtSignal: process.terminationReason == .uncaughtSignal,
+        stdout: stdoutData,
         stderr: stderrText.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
     )
 }
 
-private func gitEnvironment() -> [String: String] {
-    var env = ProcessInfo.processInfo.environment
-    for key in scrubbedGitVariables {
-        env.removeValue(forKey: key)
+/// Parses the resolver's `MODE\0DIRECTORY\0COMMAND` output into a terminal
+/// command.
+func parseResolverOutput(_ data: Data) throws(ReviewProblem) -> TerminalCommand {
+    guard !data.isEmpty else {
+        throw ReviewProblem("resolver produced empty output")
     }
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return env
+    let fields = data.split(separator: 0, omittingEmptySubsequences: false)
+    guard fields.count == 3 else {
+        throw ReviewProblem("resolver output must contain 3 NUL-separated fields (got \(fields.count))")
+    }
+    guard let mode = String(bytes: fields[0], encoding: .utf8),
+          let dirField = String(bytes: fields[1], encoding: .utf8),
+          let cmdField = String(bytes: fields[2], encoding: .utf8) else {
+        throw ReviewProblem("resolver output is not valid UTF-8")
+    }
+
+    let closesOnSuccess: Bool
+    switch mode {
+    case "close":
+        closesOnSuccess = true
+    case "keep":
+        closesOnSuccess = false
+    default:
+        throw ReviewProblem("invalid resolver mode: \(mode)")
+    }
+
+    if !dirField.isEmpty && dirField.utf8.first != UInt8(ascii: "/") {
+        throw ReviewProblem("resolver directory must be an absolute path: \(dirField)")
+    }
+
+    guard cmdField.contains(where: { !$0.isWhitespace }),
+          !cmdField.unicodeScalars.contains(where: isControlScalar) else {
+        throw ReviewProblem("invalid resolver command")
+    }
+
+    return TerminalCommand(
+        directory: dirField.isEmpty ? nil : dirField,
+        command: cmdField,
+        closesOnSuccess: closesOnSuccess
+    )
 }
 
-/// Parses the tab-separated pull-request rows maintained by `github-hookbar`.
-func parsePullRequests(_ text: String) -> [PullRequest] {
-    text.split(whereSeparator: \.isNewline).compactMap { line in
-        let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-        guard fields.count == 3,
-              !fields[0].isEmpty,
-              !fields[1].isEmpty,
-              isDigitsOnly(fields[2]),
-              let number = Int(fields[2]),
-              number > 0 else {
-            return nil
-        }
-        return PullRequest(repo: String(fields[0]), branch: String(fields[1]))
-    }
-}
-
-/// Reads `~/.cache/github-prs.tsv` under a shared `flock(2)` lock matching
-/// `github-hookbar`'s exclusive write lock.
-func readPullRequests(homeDirectory: String) throws(ReviewProblem) -> [PullRequest] {
-    let path = "\(homeDirectory)/.cache/github-prs.tsv"
-    var fd: Int32 = -1
-    repeat {
-        fd = Darwin.open(path, O_RDONLY | O_SHLOCK | O_CLOEXEC)
-    } while fd < 0 && errno == EINTR
-    if fd < 0 {
-        if errno == ENOENT {
-            return []
-        }
-        throw ReviewProblem("\(path): \(String(cString: strerror(errno)))")
-    }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-    let data: Data
-    do {
-        data = try handle.readToEnd() ?? Data()
-    } catch {
-        throw ReviewProblem("\(path): \(error.localizedDescription)")
-    }
-    guard let text = String(data: data, encoding: .utf8) else {
-        throw ReviewProblem("\(path): contents are not valid UTF-8")
-    }
-    return parsePullRequests(text)
-}
-
-/// Extracts `owner/name` in lowercase from an HTTPS, SSH, or SCP GitHub remote URL.
-func githubRepositorySlug(_ remoteURL: String) -> String? {
-    var trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    while trimmed.hasSuffix("/") {
-        trimmed.removeLast()
-    }
-    if trimmed.hasSuffix(".git") {
-        trimmed.removeLast(4)
-    }
-
-    let rawPath: Substring
-    if trimmed.contains("://") {
-        guard let parsed = URL(string: trimmed),
-              parsed.host?.lowercased() == "github.com" else {
-            return nil
-        }
-        rawPath = parsed.path.drop(while: { $0 == "/" })
-    } else if let colon = trimmed.firstIndex(of: ":") {
-        let hostPart = trimmed[..<colon]
-        guard !hostPart.contains("/") else {
-            return nil
-        }
-        let host = hostPart.firstIndex(of: "@").map { hostPart[hostPart.index(after: $0)...] } ?? hostPart
-        guard host.lowercased() == "github.com" else {
-            return nil
-        }
-        rawPath = trimmed[trimmed.index(after: colon)...].drop(while: { $0 == "/" })
-    } else {
-        return nil
-    }
-
-    let parts = rawPath.split(separator: "/", omittingEmptySubsequences: false)
-    guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
-        return nil
-    }
-    return "\(parts[0])/\(parts[1])".lowercased()
-}
-
-private func defaultMainBranch() -> String {
-    if let main = ProcessInfo.processInfo.environment["MAIN"], !main.isEmpty {
-        return main
-    }
-    return "main"
-}
-
-/// Resolves a raw target string or `review-worktree:` URL into the terminal
-/// command to run in iTerm2.
+/// Resolves a raw target string or `review-worktree:` URL by running the
+/// configured resolver executable.
 func resolveCommand(
     _ raw: String,
-    homeDirectory: String = defaultHomeDirectory(),
-    mainBranch: String = defaultMainBranch(),
-    pullRequestsLoader: (String) throws(ReviewProblem) -> [PullRequest] = readPullRequests,
+    resolver: String? = nil,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
     runner: ProcessRunner = runProcess
 ) throws(ReviewProblem) -> TerminalCommand {
-    switch try resolveTarget(raw, homeDirectory: homeDirectory) {
-    case .topic(let topic):
-        return TerminalCommand(command: "l \(topic)", closesOnSuccess: true)
-
-    case .worktree(let id, let path):
-        do throws(ReviewProblem) {
-            guard isDirectory(path) else {
-                throw ReviewProblem("folder does not exist (\(path))")
-            }
-            let quotedPath = shellWord(path)
-            let openWorktree = TerminalCommand(command: "cd -- \(quotedPath) && l", closesOnSuccess: false)
-            guard FileManager.default.fileExists(atPath: "\(path)/.git") else {
-                return openWorktree
-            }
-
-            let env = gitEnvironment()
-            let headCheck = try runner(
-                "/usr/bin/git",
-                ["--no-optional-locks", "-C", path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                env
-            )
-            if headCheck.status != 0 {
-                return openWorktree
-            }
-
-            let upstreamOut = try runner(
-                "/usr/bin/git",
-                ["--no-optional-locks", "-C", path, "remote", "get-url", "upstream"],
-                env
-            )
-            let remote: String
-            let remoteURL: String?
-            if upstreamOut.status == 0 {
-                remote = "upstream"
-                remoteURL = upstreamOut.stdout
-            } else {
-                remote = "origin"
-                let originOut = try runner(
-                    "/usr/bin/git",
-                    ["--no-optional-locks", "-C", path, "remote", "get-url", "origin"],
-                    env
-                )
-                remoteURL = originOut.status == 0 ? originOut.stdout : nil
-            }
-
-            let comparison = "refs/remotes/\(remote)/\(mainBranch)"
-            let countText = try runner(
-                "/usr/bin/git",
-                ["--no-optional-locks", "-C", path, "rev-list", "--count", "--end-of-options", "\(comparison)..HEAD"],
-                env
-            ).checked("git rev-list")
-            guard let commitCount = Int(countText) else {
-                throw ReviewProblem("unexpected git rev-list count: \(countText)")
-            }
-
-            if commitCount == 0 {
-                return openWorktree
-            }
-            if commitCount >= 2 {
-                return TerminalCommand(command: "cd -- \(quotedPath) && c --separate", closesOnSuccess: true)
-            }
-
-            let branchOut = try runner(
-                "/usr/bin/git",
-                ["--no-optional-locks", "-C", path, "symbolic-ref", "--quiet", "--short", "HEAD"],
-                env
-            )
-            let branch = (branchOut.status == 0 && !branchOut.stdout.isEmpty) ? branchOut.stdout : nil
-            let hasPR: Bool
-            if let branch, let repoSlug = remoteURL.flatMap(githubRepositorySlug) {
-                hasPR = try pullRequestsLoader(homeDirectory).contains {
-                    $0.branch == branch && $0.repo.lowercased() == repoSlug
-                }
-            } else {
-                hasPR = false
-            }
-
-            let reviewCommand = hasPR ? "c" : "c --separate"
-            return TerminalCommand(command: "cd -- \(quotedPath) && \(reviewCommand)", closesOnSuccess: true)
-        } catch {
-            throw ReviewProblem("\(id): \(error.description)", exitCode: error.exitCode)
-        }
+    let target = try parseTarget(raw)
+    let executable = resolveExecutablePath(explicit: resolver, environment: environment)
+    let output = try runner(executable, [target], environment).checked(executable)
+    do throws(ReviewProblem) {
+        return try parseResolverOutput(output)
+    } catch {
+        throw ReviewProblem("\(target): \(error.description)", exitCode: error.exitCode)
     }
 }
 
@@ -556,21 +413,19 @@ func resolveCommand(
 /// opened, formatting a printable diagnostic command when resolution fails.
 func urlShellLine(
     _ urlString: String,
-    homeDirectory: String = defaultHomeDirectory(),
-    mainBranch: String = defaultMainBranch(),
-    pullRequestsLoader: (String) throws(ReviewProblem) -> [PullRequest] = readPullRequests,
+    resolver: String? = nil,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
     runner: ProcessRunner = runProcess
 ) -> String {
     do throws(ReviewProblem) {
         return try resolveCommand(
             urlString,
-            homeDirectory: homeDirectory,
-            mainBranch: mainBranch,
-            pullRequestsLoader: pullRequestsLoader,
+            resolver: resolver,
+            environment: environment,
             runner: runner
         ).shellLine
     } catch {
-        return "unset HISTFILE && printf '%s\\n' \(shellWord("review-worktree: \(error.description)")) >&2"
+        return "printf '%s\\n' \(shellWord("review-worktree: \(error.description)")) >&2"
     }
 }
 
@@ -591,4 +446,41 @@ end run
 /// types `shellLine` after a Ctrl-U line clear.
 func openInITerm2(_ shellLine: String, runner: ProcessRunner = runProcess) throws(ReviewProblem) {
     _ = try runner("/usr/bin/osascript", ["-e", newITermWindowScript, "--", shellLine], nil).checked("osascript")
+}
+
+/// Writes `line` followed by a newline to standard error, ignoring broken-pipe
+/// errors.
+func writeStderr(_ line: String) {
+    try? FileHandle.standardError.write(contentsOf: Data((line + "\n").utf8))
+}
+
+/// Resolves and opens (or prints) each target in order, continuing after errors
+/// and returning the highest non-zero exit code encountered.
+func runTargets(
+    _ targets: [String],
+    printOnly: Bool,
+    resolver: String?,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    runner: ProcessRunner = runProcess,
+    opener: ((String) throws(ReviewProblem) -> Void)? = nil,
+    stdoutWriter: (String) -> Void = { print($0) },
+    stderrWriter: (String) -> Void = writeStderr
+) -> Int32 {
+    var exitCode: Int32 = 0
+    for raw in targets {
+        do throws(ReviewProblem) {
+            let command = try resolveCommand(raw, resolver: resolver, environment: environment, runner: runner)
+            if printOnly {
+                stdoutWriter(command.shellLine)
+            } else if let opener {
+                try opener(command.shellLine)
+            } else {
+                try openInITerm2(command.shellLine, runner: runner)
+            }
+        } catch {
+            stderrWriter("review-worktree: \(error.description)")
+            exitCode = max(exitCode, error.exitCode)
+        }
+    }
+    return exitCode
 }

@@ -1,45 +1,28 @@
 import AppKit
 
 let usageText = """
-Usage: review-worktree [--print-command] TARGET ...
+Usage: review-worktree [--print-command] [--resolver PATH] TARGET ...
 
-Open each TARGET worktree (or top/NNNN topic) in a new iTerm2 window using
-hixide (`c --separate`, `c`, or `l`). TARGET may be a worktree identifier
-such as CE, ℂW2, ωW3, or INFRA2, or a review-worktree: URL.
+Open each TARGET (or review-worktree:TARGET URL) in a new iTerm2 window by
+running ~/.config/review-worktree/resolve (or PATH) to choose the working
+directory, shell command, and window-close behavior.
 """
 
-func writeStderr(_ line: String) {
-    FileHandle.standardError.write(Data((line + "\n").utf8))
-}
-
-func runTargets(_ targets: [String], printOnly: Bool) -> Int32 {
-    var exitCode: Int32 = 0
-    for raw in targets {
-        do throws(ReviewProblem) {
-            let command = try resolveCommand(raw)
-            if printOnly {
-                print(command.shellLine)
-            } else {
-                try openInITerm2(command.shellLine)
-            }
-        } catch {
-            writeStderr("review-worktree: \(error.description)")
-            exitCode = max(exitCode, error.exitCode)
-        }
-    }
-    return exitCode
-}
-
 final class URLHandlerDelegate: NSObject, NSApplicationDelegate {
+    private let resolver: String?
     private let workerQueue = DispatchQueue(label: "local.review-worktree.open")
     private var inFlight = 0
+
+    init(resolver: String?) {
+        self.resolver = resolver
+    }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         inFlight += urls.count
         let strings = urls.map(\.absoluteString)
-        workerQueue.async { [weak self] in
+        workerQueue.async {
             for urlString in strings {
-                let shellLine = urlShellLine(urlString)
+                let shellLine = urlShellLine(urlString, resolver: self.resolver)
                 do throws(ReviewProblem) {
                     try openInITerm2(shellLine)
                 } catch {
@@ -47,7 +30,6 @@ final class URLHandlerDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.inFlight -= strings.count
                 if self.inFlight <= 0 {
                     NSApp.terminate(nil)
@@ -72,23 +54,26 @@ do throws(ReviewProblem) {
     exit(error.exitCode)
 }
 
+let configuredResolver: String?
 switch action {
 case .help:
     print(usageText)
     exit(0)
-case .run(let targets, let printOnly):
+case .run(let targets, let printOnly, let resolver):
     if !targets.isEmpty {
-        exit(runTargets(targets, printOnly: printOnly))
+        exit(runTargets(targets, printOnly: printOnly, resolver: resolver))
     }
     let launchedFromAppBundle = CommandLine.arguments.first?.hasSuffix(".app/Contents/MacOS/review-worktree") == true
-    if printOnly || !launchedFromAppBundle || isatty(STDIN_FILENO) != 0 {
+    let launchedByLaunchServices = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"]?.hasPrefix("application.") == true
+    if printOnly || !launchedFromAppBundle || !launchedByLaunchServices || isatty(STDIN_FILENO) != 0 {
         writeStderr(usageText)
         exit(2)
     }
+    configuredResolver = resolver
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
-let delegate = URLHandlerDelegate()
+let delegate = URLHandlerDelegate(resolver: configuredResolver)
 app.delegate = delegate
 app.run()
