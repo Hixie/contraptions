@@ -131,11 +131,21 @@ fn source_points(line: &Line, styler: impl Fn(&Span) -> Style) -> Vec<SourcePoin
     out
 }
 
+#[inline]
+fn is_printable_ascii(text: &str) -> bool {
+    text.as_bytes()
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b))
+}
+
 /// Display column that source column `col` lands on.
 pub fn display_column_of<T: LineText + ?Sized>(line: &T, mode: DisplayMode, col: usize) -> usize {
     let text = line.line_text();
+    if is_printable_ascii(text) {
+        return col.min(text.len());
+    }
     if mode == DisplayMode::Pictures && text_layout(text) == Layout::Narrow {
-        return col;
+        return col.min(cp_len(text));
     }
     let index = byte_index_of_char(text, col);
     let mut column = 0usize;
@@ -165,6 +175,9 @@ pub fn source_column_of<T: LineText + ?Sized>(
     display_col: usize,
 ) -> usize {
     let text = line.line_text();
+    if is_printable_ascii(text) {
+        return display_col.min(text.len());
+    }
     if mode == DisplayMode::Pictures && text_layout(text) == Layout::Narrow {
         return display_col.min(cp_len(text));
     }
@@ -189,6 +202,9 @@ pub fn source_column_of<T: LineText + ?Sized>(
 /// Number of terminal columns `line` occupies in `mode`.
 pub fn display_width<T: LineText + ?Sized>(line: &T, mode: DisplayMode) -> usize {
     let text = line.line_text();
+    if is_printable_ascii(text) {
+        return text.len();
+    }
     let layout = text_layout(text);
     if layout == Layout::Narrow && mode == DisplayMode::Pictures {
         return cp_len(text);
@@ -779,9 +795,30 @@ fn display_hidden(src: &[SourcePoint]) -> Vec<DisplayCell> {
     cells
 }
 
+fn contains_non_printable(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7e).contains(&b) {
+            i += 1;
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            return true;
+        }
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        if is_non_printable_char(ch) {
+            return true;
+        }
+        i += ch.len_utf8();
+    }
+    false
+}
+
 /// Whether `text` contains any C0, DEL, or C1 control character.
 pub fn has_non_printable(text: &str) -> bool {
-    text.chars().any(is_non_printable_char)
+    contains_non_printable(text)
 }
 
 /// Whether `text` draws in `mode` identically to `DisplayMode::Pictures`.
@@ -1338,6 +1375,11 @@ mod tests {
         assert_eq!(display_column_of(&ansi_line, DisplayMode::Ansi, 6), 1);
         assert_eq!(source_column_of(&ansi_line, DisplayMode::Ansi, 1), 6);
         assert_eq!(source_column_of(&ln("\x1b[31m"), DisplayMode::Ansi, 0), 0);
+
+        assert_eq!(display_column_of("abc", DisplayMode::Pictures, 99), 3);
+        assert_eq!(display_column_of("é\x07z", DisplayMode::Pictures, 2), 2);
+        assert_eq!(display_column_of("é\x07z", DisplayMode::Pictures, 99), 3);
+        assert_ne!(display_column_of("é\x07z", DisplayMode::Pictures, 99), 99);
     }
 
     #[test]
@@ -1390,5 +1432,38 @@ mod tests {
         assert_eq!(apply_sgr(Style::default(), "38").fg, None);
         assert_eq!(apply_sgr(Style::default(), "48;5;21").bg, Some([0, 0, 255]));
         assert_eq!(apply_sgr(Style::default(), "48;2;9;8;7").bg, Some([9, 8, 7]));
+    }
+
+    #[test]
+    fn has_non_printable_matches_char_predicate() {
+        let line_samples = [
+            "",
+            "clean ASCII 0123456789 !@#$%^&*()_+-=[]{}|;:',.<>/?~",
+            "tab\there",
+            "trailing\t",
+            "\x1b[31mred\x1b[0m",
+            "\x1b[2Jclear-screen",
+            "N\x08NA\x08A",
+            "_\x08u",
+            "bell\x07and\x00nul",
+            "del\x7fhere",
+            "c1-start\u{0080}end",
+            "c1-end\u{009f}end",
+            "nbsp\u{00a0}latin1-é-ü",
+            "漢字と😀とe\u{0301}",
+            "漢字\tafter-wide",
+            "漢字\u{0085}nel",
+        ];
+        for sample in line_samples {
+            assert_eq!(
+                has_non_printable(sample),
+                sample.chars().any(is_non_printable_char),
+                "has_non_printable({sample:?})"
+            );
+        }
+        assert!(has_non_printable("first\nsecond"));
+        assert!(!has_non_printable("plain ascii ~"));
+        assert!(has_non_printable("multi-byte prefix 漢字\u{0090}suffix"));
+        assert!(!has_non_printable("multi-byte printable 漢字\u{00a0}😀"));
     }
 }

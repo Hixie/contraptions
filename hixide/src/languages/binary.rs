@@ -364,7 +364,7 @@ impl Language for BinaryLanguage {
 
     fn parse_document(&self, text: &str, _file_name: Option<&str>, _mid_file: bool) -> Document {
         Document {
-            text: text.to_owned(),
+            text: Arc::from(text),
             lines: Vec::new(),
             structure: Vec::new(),
             flat_structure: Vec::new(),

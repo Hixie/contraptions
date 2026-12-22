@@ -4,7 +4,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use crate::ansi::{CSI, Rgb, term};
 use crate::blame::{BlameCancel, BlameLine, BlameRunner, blame_runner};
-use crate::diffdoc::{ParseJob, ParseOutcome, recolor_batch};
+use crate::diffdoc::{
+    CompletedDiffSection, DeferredSectionHighlighter, SectionBatchMsg,
+    start_section_highlight_workers,
+};
 use crate::editsource::EditableSource;
 use crate::errors::ViewError;
 use crate::filegateway::{FileGateway, real_file_gateway};
@@ -65,11 +68,11 @@ const RETRY_MERGE: &str = "Merge PR";
 const RETRY_PUSH: &str = "Retry push";
 const MAX_DECODE_LEFTOVER_BYTES: usize = crate::keys::MAX_PENDING_PASTE_BYTES + 1024;
 
-/// Options configuring an interactive pager session and any deferred background parses.
+/// Options configuring an interactive pager session and any deferred background highlighting.
 #[derive(Default)]
 pub struct PagerOptions {
     pub session: SessionOptions,
-    pub parses: Vec<ParseJob>,
+    pub section_highlighter: Option<Arc<DeferredSectionHighlighter>>,
     pub parses_ended: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -175,11 +178,24 @@ pub trait PagerDeps: Send + Sync {
     fn relay(&self, address: &str) -> Option<RelayConnect>;
     fn blame(&self) -> Arc<dyn BlameRunner>;
     fn files(&self) -> Box<dyn FileGateway>;
-    fn parse_in_background(
+    fn highlight_sections(
         &self,
-        jobs: Vec<ParseJob>,
-        deliver: Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
-    ) -> Result<Box<dyn FnOnce() + Send>, String>;
+        highlighter: Arc<DeferredSectionHighlighter>,
+        viewport_line: Arc<AtomicUsize>,
+        on_batch: Box<dyn Fn(SectionBatchMsg) + Send + Sync>,
+    ) -> Box<dyn FnOnce() + Send> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let handle = start_section_highlight_workers(
+            highlighter,
+            viewport_line,
+            cancelled,
+            on_batch,
+        );
+        Box::new(move || {
+            handle.cancel();
+            handle.join();
+        })
+    }
 }
 
 // ============================================================================
@@ -1191,42 +1207,6 @@ impl PagerDeps for RealPagerDeps {
     fn files(&self) -> Box<dyn FileGateway> {
         real_file_gateway()
     }
-
-    fn parse_in_background(
-        &self,
-        jobs: Vec<ParseJob>,
-        deliver: Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
-    ) -> Result<Box<dyn FnOnce() + Send>, String> {
-        if jobs.is_empty() {
-            return Ok(Box::new(|| {}));
-        }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_for_thread = Arc::clone(&cancelled);
-        thread::Builder::new()
-            .name("hixide-bg-parse".to_owned())
-            .spawn(move || {
-                let parser = crate::diffdoc::start_background_parse_with_cancel(
-                    jobs,
-                    None,
-                    Arc::clone(&cancel_for_thread),
-                );
-                while let Some(first) = parser.recv() {
-                    if cancel_for_thread.load(Ordering::Relaxed) {
-                        parser.cancel();
-                        break;
-                    }
-                    let mut batch = vec![first];
-                    while let Some(more) = parser.try_recv() {
-                        batch.push(more);
-                    }
-                    deliver(batch);
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Box::new(move || {
-            cancelled.store(true, Ordering::Relaxed);
-        }))
-    }
 }
 
 /// Construct production [`PagerDeps`] finding user files under `$HOME`.
@@ -1298,7 +1278,7 @@ impl RetryKind {
 
 enum WorkerMsg {
     GrammarLoaded(Option<String>),
-    ParseOutcomes(Vec<ParseOutcome>),
+    SectionBatch(SectionBatchMsg),
     BlameFinished {
         load: BlameLoad,
         result: Result<Vec<BlameLine>, String>,
@@ -1963,15 +1943,11 @@ pub fn run_pager_with_deps(
         cleaned_up: false,
         blame_cancel: BlameCancel::new(),
         reveal_walk: None,
-        parses: std::mem::take(&mut options.parses),
+        section_highlighter: options.section_highlighter.take(),
+        section_highlight_failure: None,
+        viewport_doc_line: Arc::new(AtomicUsize::new(0)),
         parses_running: false,
         session_tracks_highlighting: false,
-        parses_total: 0,
-        parses_parsed: 0,
-        parses_shown: 0,
-        parses_unfinished: 0,
-        parses_batch: 0,
-        parses_failures: Vec::new(),
         stop_parses: None,
         parses_ended: options.parses_ended.take(),
         worker_rx,
@@ -2072,15 +2048,11 @@ struct PagerDriver {
     blame_cancel: BlameCancel,
     reveal_walk: Option<RevealWalk>,
 
-    parses: Vec<ParseJob>,
+    section_highlighter: Option<Arc<DeferredSectionHighlighter>>,
+    section_highlight_failure: Option<String>,
+    viewport_doc_line: Arc<AtomicUsize>,
     parses_running: bool,
     session_tracks_highlighting: bool,
-    parses_total: usize,
-    parses_parsed: usize,
-    parses_shown: usize,
-    parses_unfinished: usize,
-    parses_batch: usize,
-    parses_failures: Vec<String>,
     stop_parses: Option<Box<dyn FnOnce() + Send>>,
     parses_ended: Option<Box<dyn FnOnce() + Send>>,
 
@@ -2138,9 +2110,7 @@ impl PagerDriver {
             return;
         }
         self.cleaned_up = true;
-        if let Some(stop) = self.stop_parses.take() {
-            stop();
-        }
+        let stop_parses = self.stop_parses.take();
         self.parses_running = false;
         if let Some(ref cancel) = self.task_cancel {
             cancel.cancel();
@@ -2173,6 +2143,9 @@ impl PagerDriver {
         let _ = self.deps.write(&out);
         REPORTING_ALL_KEYS_ACTIVE.store(false, Ordering::Release);
         let _ = self.tty.close();
+        if let Some(stop) = stop_parses {
+            stop();
+        }
     }
 
     fn paint(
@@ -2193,9 +2166,12 @@ impl PagerDriver {
         if self.cleaned_up {
             return Ok(());
         }
-        let doc = self.session.display_doc();
+        self.viewport_doc_line
+            .store(self.session.viewport_doc_line(), Ordering::Relaxed);
         let view = self.session.view();
-        self.paint(&doc, &view, changed_only)?;
+        let doc = self.session.doc();
+        self.painter
+            .paint(self.deps.as_ref(), doc, &view, changed_only)?;
 
         if (self.session.task_spinning() || self.is_highlighting())
             && !self.tty.has_timer(TimerSlot::Spinner)
@@ -2291,41 +2267,44 @@ impl PagerDriver {
         }
     }
 
-    fn start_parses(&mut self) -> Result<(), ViewError> {
-        self.parses_total = self.parses.iter().map(|job| job.text.len()).sum();
-        self.parses_parsed = 0;
-        self.parses_shown = 0;
-        self.parses_unfinished = self.parses.len();
-        self.parses_batch = recolor_batch(self.session.doc().text.len());
-        self.parses_failures.clear();
+    fn start_section_highlights(&mut self) -> Result<(), ViewError> {
+        let Some(highlighter) = self.section_highlighter.take() else {
+            return Ok(());
+        };
+        if highlighter.pending_file_count() == 0 {
+            if let Some(ended) = self.parses_ended.take() {
+                ended();
+            }
+            return Ok(());
+        }
         self.parses_running = true;
-
+        self.section_highlight_failure = None;
         self.session.show_highlight_progress(Some(0.0));
         self.session_tracks_highlighting = self.session.highlighting();
-        let jobs = self.parses.clone();
+        let viewport_line = Arc::clone(&self.viewport_doc_line);
         let chan = self.worker_chan.clone();
-        match self.deps.parse_in_background(
-            jobs,
-            Box::new(move |outcomes| {
-                chan.send(WorkerMsg::ParseOutcomes(outcomes));
+        let stop = self.deps.highlight_sections(
+            highlighter,
+            viewport_line,
+            Box::new(move |batch| {
+                chan.send(WorkerMsg::SectionBatch(batch));
             }),
-        ) {
-            Ok(stop) => {
-                self.drain_worker_messages()?;
-                if self.is_highlighting() {
-                    self.stop_parses = Some(stop);
-                } else {
-                    stop();
-                }
-            }
-            Err(err) => {
-                self.end_parses(Some(format!("Highlighting failed: {err}")));
-            }
+        );
+        self.stop_parses = Some(stop);
+        self.drain_worker_messages()?;
+        if !self.is_highlighting() {
+            self.end_parses(None);
         }
         self.draw(true)
     }
 
-    fn handle_parse_outcomes(&mut self, outcomes: &[ParseOutcome]) -> Result<(), ViewError> {
+    fn handle_section_batch(
+        &mut self,
+        sections: Vec<CompletedDiffSection>,
+        completed_files: usize,
+        total_files: usize,
+        finished: bool,
+    ) -> Result<(), ViewError> {
         if self.cleaned_up {
             return Ok(());
         }
@@ -2333,59 +2312,24 @@ impl PagerDriver {
             self.end_parses(None);
             return Ok(());
         }
-
-        let mut error_msg: Option<String> = None;
-        for outcome in outcomes {
-            let index = match outcome {
-                ParseOutcome::Parsed { index, .. } | ParseOutcome::Failed { index, .. } => *index,
-            };
-            let Some(job) = self.parses.get(index) else {
-                error_msg = Some(format!(
-                    "Highlighting failed: parse outcome index {index} out of bounds"
-                ));
-                break;
-            };
-            self.parses_parsed += job.text.len();
-            self.parses_unfinished = self.parses_unfinished.saturating_sub(1);
-            match outcome {
-                ParseOutcome::Parsed { result, .. } => {
-                    if let Err(err) = job.finish(result.clone()) {
-                        error_msg = Some(format!("Highlighting failed: {err}"));
-                        break;
-                    }
-                }
-                ParseOutcome::Failed { failure, .. } => {
-                    job.fail();
-                    self.parses_failures.push(failure.clone());
-                }
-            }
+        if self.section_highlight_failure.is_none() {
+            self.section_highlight_failure =
+                sections.iter().find_map(|sec| sec.failure.clone());
         }
-
-        if let Some(msg) = error_msg {
-            self.end_parses(Some(msg));
-            return self.draw(false);
+        if !sections.is_empty() {
+            self.session.apply_completed_sections(sections);
         }
-
-        if self.parses_unfinished > 0 {
-            let denom = self.parses_total.max(1) as f64;
-            self.session
-                .show_highlight_progress(Some(self.parses_parsed as f64 / denom));
-            if self.parses_parsed.saturating_sub(self.parses_shown) < self.parses_batch {
-                return Ok(());
-            }
-            self.parses_shown = self.parses_parsed;
-            self.session.reparse(true);
-        } else {
-            self.session.reparse(true);
-            let msg = (!self.parses_failures.is_empty()).then(|| {
-                format!(
-                    "Some files could not be highlighted, and are shown as plain text: {}",
-                    self.parses_failures[0]
-                )
+        if finished {
+            let msg = self.section_highlight_failure.take().map(|f| {
+                format!("Some files could not be highlighted, and are shown as plain text: {f}")
             });
             self.end_parses(msg);
+        } else {
+            let denom = total_files.max(1) as f64;
+            self.session
+                .show_highlight_progress(Some(completed_files as f64 / denom));
         }
-        self.draw(false)
+        self.draw(true)
     }
 
     fn service_settings(&mut self) {
@@ -2896,20 +2840,32 @@ impl PagerDriver {
     }
 
     fn drain_worker_messages(&mut self) -> Result<bool, ViewError> {
-        let mut coalesced_outcomes: Vec<ParseOutcome> = Vec::new();
+        let mut coalesced_sections: Vec<CompletedDiffSection> = Vec::new();
+        let mut section_progress: Option<(usize, usize, bool)> = None;
         while let Ok(msg) = self.worker_rx.try_recv() {
             if self.cleaned_up {
                 return Ok(false);
             }
-            if let WorkerMsg::ParseOutcomes(outcomes) = msg {
-                coalesced_outcomes.extend(outcomes);
+            if let WorkerMsg::SectionBatch(batch) = msg {
+                coalesced_sections.extend(batch.sections);
+                let prev_finished = section_progress.is_some_and(|(_, _, f)| f);
+                section_progress = Some((
+                    batch.completed_files,
+                    batch.total_files,
+                    prev_finished || batch.finished,
+                ));
                 continue;
             }
-            if !coalesced_outcomes.is_empty() {
-                self.handle_parse_outcomes(&std::mem::take(&mut coalesced_outcomes))?;
+            if let Some((completed, total, finished)) = section_progress.take() {
+                self.handle_section_batch(
+                    std::mem::take(&mut coalesced_sections),
+                    completed,
+                    total,
+                    finished,
+                )?;
             }
             match msg {
-                WorkerMsg::ParseOutcomes(_) => unreachable!(),
+                WorkerMsg::SectionBatch(_) => unreachable!(),
                 WorkerMsg::GrammarLoaded(failure) => match failure {
                     None => {
                         self.session.reparse(true);
@@ -3067,8 +3023,10 @@ impl PagerDriver {
                 }
             }
         }
-        if !coalesced_outcomes.is_empty() && !self.cleaned_up {
-            self.handle_parse_outcomes(&coalesced_outcomes)?;
+        if let Some((completed, total, finished)) = section_progress.take()
+            && !self.cleaned_up
+        {
+            self.handle_section_batch(coalesced_sections, completed, total, finished)?;
         }
         Ok(self.session.quit)
     }
@@ -3182,11 +3140,13 @@ impl PagerDriver {
         self.deps.write(&startup).map_err(ViewError::new)?;
 
         self.draw(false)?;
-        if !self.parses.is_empty() {
-            self.start_parses()?;
+        if self.section_highlighter.is_some() {
+            self.start_section_highlights()?;
         }
 
-        if let Some(ref sem) = self.shared_sem {
+        if let Some(ref sem) = self.shared_sem
+            && !(self.session.is_diff() && self.session.doc().structure.len() > 256)
+        {
             let sem_bg = Arc::clone(sem);
             self.prewarm_handle = thread::Builder::new()
                 .name("hixide-prewarm".to_owned())
@@ -3417,10 +3377,17 @@ mod tests {
 
     type ParserListener = Box<dyn Fn(Option<String>) + Send + Sync>;
     type ParserListeners = Arc<Mutex<Vec<ParserListener>>>;
-    type ParseCallback = Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>;
-    type CancelParseFn = Box<dyn FnOnce() + Send>;
-    type BgParseFn =
-        Box<dyn Fn(Vec<ParseJob>, ParseCallback) -> Result<CancelParseFn, String> + Send + Sync>;
+    type SectionBatchCallback = Box<dyn Fn(SectionBatchMsg) + Send + Sync>;
+    type StopHighlightFn = Box<dyn FnOnce() + Send>;
+    type BgHighlightFn = Box<
+        dyn Fn(
+                Arc<DeferredSectionHighlighter>,
+                Arc<AtomicUsize>,
+                SectionBatchCallback,
+            ) -> StopHighlightFn
+            + Send
+            + Sync,
+    >;
 
     struct FakeTty {
         steps: VecDeque<FakeStep>,
@@ -3561,7 +3528,7 @@ mod tests {
         removed_signals: Mutex<Vec<PagerSignal>>,
         tracker: Arc<Mutex<TtyTracker>>,
         parser_listeners: ParserListeners,
-        bg_parse: Option<BgParseFn>,
+        bg_highlight: Option<BgHighlightFn>,
         blame_fn: Option<Arc<dyn BlameRunner>>,
     }
 
@@ -3583,7 +3550,7 @@ mod tests {
                 removed_signals: Mutex::new(Vec::new()),
                 tracker: Arc::new(Mutex::new(TtyTracker::default())),
                 parser_listeners: Arc::new(Mutex::new(Vec::new())),
-                bg_parse: None,
+                bg_highlight: None,
                 blame_fn: None,
             })
         }
@@ -3709,15 +3676,26 @@ mod tests {
             real_file_gateway()
         }
 
-        fn parse_in_background(
+        fn highlight_sections(
             &self,
-            jobs: Vec<ParseJob>,
-            deliver: Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
-        ) -> Result<Box<dyn FnOnce() + Send>, String> {
-            if let Some(ref f) = self.bg_parse {
-                return f(jobs, deliver);
+            highlighter: Arc<DeferredSectionHighlighter>,
+            viewport_line: Arc<AtomicUsize>,
+            on_batch: Box<dyn Fn(SectionBatchMsg) + Send + Sync>,
+        ) -> Box<dyn FnOnce() + Send> {
+            if let Some(ref f) = self.bg_highlight {
+                return f(highlighter, viewport_line, on_batch);
             }
-            Err("these tests parse nothing in the background".to_owned())
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let handle = start_section_highlight_workers(
+                highlighter,
+                viewport_line,
+                cancelled,
+                on_batch,
+            );
+            Box::new(move || {
+                handle.cancel();
+                handle.join();
+            })
         }
     }
 
@@ -3921,7 +3899,7 @@ mod tests {
     }
 
     #[test]
-    fn background_parses_settle_jobs_and_invoke_parses_ended() {
+    fn background_section_highlights_patch_session_join_workers_and_invoke_parses_ended() {
         struct MemWs(String);
         impl DiffWorkspace for MemWs {
             fn resolve(&self, path: &str) -> Option<String> {
@@ -3936,7 +3914,7 @@ mod tests {
         let diff = format!(
             "diff --git a/answer.ts b/answer.ts\n--- a/answer.ts\n+++ b/answer.ts\n@@ -1 +1 @@\n-export const answer = 41;\n+{file_text}"
         );
-        let ws = MemWs(file_text);
+        let ws = Arc::new(MemWs(file_text));
         let cache = WorkspaceCache::new();
         let pending = PendingParses::new(0);
         let model = parse_diff(&diff).expect("valid diff");
@@ -3944,16 +3922,24 @@ mod tests {
         let built = build_diff_document_with_options(
             &diff,
             &model,
-            &ws,
+            ws.as_ref(),
             Some(&cache),
             ViewMode::Source,
             None,
             Some(&pending),
         )
         .expect("build diff doc");
-        let source = diff_source(ws, built.edit, Some(cache), None, Some(pending.clone()));
-        let jobs = pending.take();
-        assert!(!jobs.is_empty(), "expected deferred parse job");
+        let source = diff_source(
+            Arc::clone(&ws),
+            built.edit,
+            Some(cache),
+            None,
+            Some(pending.clone()),
+        );
+        let highlighter = pending
+            .take_section_highlighter(ws as Arc<dyn DiffWorkspace>)
+            .expect("deferred section highlighter");
+        assert_eq!(highlighter.pending_file_count(), 1);
 
         let ended_count = Arc::new(AtomicU64::new(0));
         let stopped_count = Arc::new(AtomicU64::new(0));
@@ -3961,45 +3947,53 @@ mod tests {
         let stopped_ref = Arc::clone(&stopped_count);
 
         let mut fake = FakePager::new(vec![FakeStep::WaitWoken, FakeStep::Eof]);
-        Arc::get_mut(&mut fake).unwrap().bg_parse = Some(Box::new(move |given, deliver| {
-            let outcomes: Vec<ParseOutcome> = given
-                .iter()
-                .enumerate()
-                .map(|(index, job)| ParseOutcome::Parsed {
-                    index,
-                    result: job.compute(),
+        Arc::get_mut(&mut fake).unwrap().bg_highlight =
+            Some(Box::new(move |hl, vp, on_batch| {
+                let handle = start_section_highlight_workers(
+                    hl,
+                    vp,
+                    Arc::new(AtomicBool::new(false)),
+                    on_batch,
+                );
+                let stop_ctr = Arc::clone(&stopped_ref);
+                Box::new(move || {
+                    stop_ctr.fetch_add(1, Ordering::AcqRel);
+                    handle.cancel();
+                    handle.join();
                 })
-                .collect();
-            thread::spawn(move || {
-                deliver(outcomes);
-            });
-            let stop_ctr = Arc::clone(&stopped_ref);
-            Ok(Box::new(move || {
-                stop_ctr.fetch_add(1, Ordering::AcqRel);
-            }))
-        }));
+            }));
 
         run_pager_with_deps(
             built.doc,
             PagerOptions {
-                session: SessionOptions::default(),
-                parses: jobs,
+                session: SessionOptions {
+                    color: true,
+                    ..SessionOptions::default()
+                },
+                section_highlighter: Some(highlighter),
                 parses_ended: Some(Box::new(move || {
                     ended_ref.fetch_add(1, Ordering::AcqRel);
                 })),
             },
             None,
             Some(source),
-            fake,
+            fake.clone(),
         )
-        .expect("pager background parse");
+        .expect("pager background section highlight");
 
-        // Verify ts_lang remained available and stop callback ran cleanly.
         assert_eq!(ts_lang.id(), "typescript");
-        assert!(stopped_count.load(Ordering::Acquire) <= 1);
-        // Note: With the stub Session::highlighting() returning false in wave-2 isolation,
-        // `handle_parse_outcomes` ends parses cleanly on first delivery and calls `parses_ended`.
+        assert_eq!(stopped_count.load(Ordering::Acquire), 1);
         assert_eq!(ended_count.load(Ordering::Acquire), 1);
+        let writes = fake.writes();
+        let bg_set = term::set_default_bg(ui::STATUS_BAR.bg.unwrap());
+        let batch_frames_with_osc11 = writes[2..]
+            .iter()
+            .filter(|w| w.contains(&bg_set))
+            .count();
+        assert_eq!(
+            batch_frames_with_osc11, 0,
+            "incremental section batch draws must use changed_only without re-emitting OSC 11"
+        );
     }
 
     #[test]
@@ -4075,9 +4069,32 @@ mod tests {
             "unexpected error: {tg_err}"
         );
 
-        let stop = deps
-            .parse_in_background(Vec::new(), Box::new(|_| {}))
-            .expect("empty parse jobs");
+        struct EmptyWs;
+        impl DiffWorkspace for EmptyWs {
+            fn resolve(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let empty_hl = Arc::new(DeferredSectionHighlighter::new(
+            Arc::from(""),
+            Arc::new(crate::diff::DiffModel {
+                files: Vec::new(),
+                lines: Vec::new(),
+            }),
+            Vec::new(),
+            Arc::new(EmptyWs),
+            None,
+            ViewMode::Source,
+            Vec::new(),
+        ));
+        let stop = deps.highlight_sections(
+            empty_hl,
+            Arc::new(AtomicUsize::new(0)),
+            Box::new(|_| {}),
+        );
         stop();
         assert_eq!(plain_text_language().id(), "plain-text");
 
@@ -4119,7 +4136,46 @@ mod tests {
     }
 
     #[test]
-    fn parser_load_callbacks_spinner_timers_and_parse_failures_run_cleanly() {
+    fn parser_load_callbacks_spinner_timers_and_section_failures_report_status_cleanly() {
+        use crate::diffdoc::DiffFileLanguages;
+        use crate::languages::{HunkStructureContext, Language, LanguageMetadata};
+        use crate::model::StructureNode;
+
+        struct BrokenLang;
+        impl Language for BrokenLang {
+            fn id(&self) -> &'static str {
+                "broken-test"
+            }
+            fn metadata(&self) -> &'static LanguageMetadata {
+                static META: LanguageMetadata = LanguageMetadata {
+                    extensions: &[".broken"],
+                    filenames: &[],
+                    filename_patterns: &[],
+                    aliases: &[],
+                    interpreters: &[],
+                    signatures: &[],
+                    shared_extensions: &[],
+                };
+                &META
+            }
+            fn parse_document(&self, _: &str, _: Option<&str>, _: bool) -> Document {
+                panic!("broken.ts: syntax failure");
+            }
+            fn highlight_lines(&self, _: &str, _: Option<&str>, _: bool) -> Vec<Line> {
+                panic!("broken.ts: syntax failure");
+            }
+            fn create_highlighter(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Box<dyn crate::languages::Highlighter> {
+                unreachable!()
+            }
+            fn hunk_structure(&self, _: HunkStructureContext<'_>) -> Vec<StructureNode> {
+                Vec::new()
+            }
+        }
+
         struct MemWs(String);
         impl DiffWorkspace for MemWs {
             fn resolve(&self, path: &str) -> Option<String> {
@@ -4134,21 +4190,27 @@ mod tests {
         let diff = format!(
             "diff --git a/broken.ts b/broken.ts\n--- a/broken.ts\n+++ b/broken.ts\n@@ -1 +1 @@\n-const broken = 0;\n+{file_text}"
         );
-        let ws = MemWs(file_text);
+        let ws = Arc::new(MemWs(file_text));
         let pending = PendingParses::new(0);
         let model = parse_diff(&diff).expect("valid diff");
+        let broken_lang: Arc<dyn Language> = Arc::new(BrokenLang);
+        let langs = vec![DiffFileLanguages {
+            old_language: Arc::clone(&broken_lang),
+            new_language: broken_lang,
+        }];
         let built = build_diff_document_with_options(
             &diff,
             &model,
-            &ws,
+            ws.as_ref(),
             None,
             ViewMode::Source,
-            None,
+            Some(&langs),
             Some(&pending),
         )
         .expect("build diff doc");
-        let jobs = pending.take();
-        assert!(!jobs.is_empty());
+        let highlighter = pending
+            .take_section_highlighter(ws as Arc<dyn DiffWorkspace>)
+            .expect("section highlighter");
 
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let gate_for_worker = Arc::clone(&gate);
@@ -4162,28 +4224,32 @@ mod tests {
             FakeStep::WaitWoken,
             FakeStep::Eof,
         ]);
-        Arc::get_mut(&mut fake).unwrap().bg_parse = Some(Box::new(move |given, deliver| {
-            let g = Arc::clone(&gate_for_worker);
-            let count = given.len();
-            thread::spawn(move || {
-                let (lock, cv) = &*g;
-                let mut go = lock.lock().unwrap();
-                while !*go {
-                    go = cv.wait(go).unwrap();
-                }
-                let outcomes = (0..count)
-                    .map(|index| ParseOutcome::Failed {
-                        index,
-                        failure: "broken.ts: syntax failure".to_owned(),
-                    })
-                    .collect();
-                deliver(outcomes);
-            });
-            Ok(Box::new(|| {}))
-        }));
+        Arc::get_mut(&mut fake).unwrap().console_size_result = Ok((120, 24));
+        Arc::get_mut(&mut fake).unwrap().bg_highlight =
+            Some(Box::new(move |hl, vp, on_batch| {
+                let g = Arc::clone(&gate_for_worker);
+                let worker = thread::spawn(move || {
+                    let (lock, cv) = &*g;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                    drop(go);
+                    let handle = start_section_highlight_workers(
+                        hl,
+                        vp,
+                        Arc::new(AtomicBool::new(false)),
+                        on_batch,
+                    );
+                    handle.join();
+                });
+                Box::new(move || {
+                    let _ = worker.join();
+                })
+            }));
 
         // Release the worker once the parser listener fires so FireAllTimers, ParserLoaded, and
-        // ParserFailed all execute while the background parse is active.
+        // ParserFailed all execute while background section highlighting is active.
         let release_gate = Arc::clone(&gate);
         let _unsub = fake.on_grammar_load(Box::new(move |failure| {
             if failure.is_some() {
@@ -4196,18 +4262,28 @@ mod tests {
         run_pager_with_deps(
             built.doc,
             PagerOptions {
-                session: SessionOptions::default(),
-                parses: jobs,
+                session: SessionOptions {
+                    color: false,
+                    ..SessionOptions::default()
+                },
+                section_highlighter: Some(highlighter),
                 parses_ended: Some(Box::new(move || {
                     ended_ref.fetch_add(1, Ordering::AcqRel);
                 })),
             },
             None,
             None,
-            fake,
+            fake.clone(),
         )
-        .expect("pager handles parser events and failed parse outcome");
+        .expect("pager handles parser events and failed section highlight");
         assert_eq!(ended.load(Ordering::Acquire), 1);
+        let output = fake.all_output();
+        assert!(
+            output.contains(
+                "Some files could not be highlighted, and are shown as plain text: broken.ts: syntax failure"
+            ),
+            "expected panic failure status message in output, got: {output}"
+        );
     }
 
     #[test]
@@ -4368,13 +4444,6 @@ mod tests {
             }
             fn files(&self) -> Box<dyn FileGateway> {
                 real_file_gateway()
-            }
-            fn parse_in_background(
-                &self,
-                _jobs: Vec<ParseJob>,
-                _deliver: Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
-            ) -> Result<Box<dyn FnOnce() + Send>, String> {
-                Err("unused".to_owned())
             }
         }
 
@@ -4736,13 +4805,6 @@ mod tests {
             }
             fn files(&self) -> Box<dyn FileGateway> {
                 self.0.files()
-            }
-            fn parse_in_background(
-                &self,
-                jobs: Vec<ParseJob>,
-                deliver: Box<dyn Fn(Vec<ParseOutcome>) + Send + Sync>,
-            ) -> Result<Box<dyn FnOnce() + Send>, String> {
-                self.0.parse_in_background(jobs, deliver)
             }
         }
 
@@ -5168,13 +5230,47 @@ while True:
                     .is_some()
             );
 
-            let child_pending = PendingParses::new(0);
+            struct ChildWs;
+            impl DiffWorkspace for ChildWs {
+                fn resolve(&self, path: &str) -> Option<String> {
+                    Some(format!("/ws/{path}"))
+                }
+                fn read(&self, _: &str) -> Option<String> {
+                    Some("abc\n".to_owned())
+                }
+            }
+            let child_diff = "diff --git a/p.x b/p.x\n--- a/p.x\n+++ b/p.x\n@@ -1 +1 @@\n-old\n+abc\n";
+            let child_model = Arc::new(parse_diff(child_diff).expect("child diff"));
             let child_lang: Arc<dyn Language> = Arc::new(PanickingLanguage);
-            assert!(child_pending.document("k", &child_lang, "abc", None).is_none());
-            let jobs = child_pending.take();
-            assert_eq!(jobs.len(), 1);
-            let child_bg = crate::diffdoc::start_background_parse(jobs, None);
-            assert!(matches!(child_bg.recv(), Some(ParseOutcome::Failed { .. })));
+            let child_hl = Arc::new(DeferredSectionHighlighter::new(
+                Arc::from(child_diff),
+                child_model,
+                vec![crate::diffdoc::DiffFileLanguages {
+                    old_language: Arc::clone(&child_lang),
+                    new_language: child_lang,
+                }],
+                Arc::new(ChildWs),
+                None,
+                ViewMode::Source,
+                vec![0],
+            ));
+            let failures: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let failures_ref = Arc::clone(&failures);
+            let child_handle = start_section_highlight_workers(
+                child_hl,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move |batch| {
+                    for sec in batch.sections {
+                        failures_ref.lock().unwrap().push(sec.failure);
+                    }
+                }),
+            );
+            child_handle.join();
+            assert_eq!(
+                failures.lock().unwrap().as_slice(),
+                &[Some("simulated grammar panic".to_owned())]
+            );
             assert!(
                 ACTIVE_TTY_RESTORE
                     .lock()
@@ -5265,6 +5361,261 @@ while True:
         assert!(
             child_stderr.contains("unsuppressed with kitty push"),
             "unsuppressed panic did not reach default stderr hook: {child_stderr}"
+        );
+    }
+
+    #[test]
+    fn section_highlighter_patches_live_pager_and_large_diffs_skip_automatic_prewarm() {
+        struct CountingSemantics(Arc<AtomicUsize>);
+        impl Semantics for CountingSemantics {
+            fn type_at(&self, _offset: usize) -> Option<String> {
+                None
+            }
+            fn definition_of(&self, _offset: usize) -> Vec<crate::languages::DefTarget> {
+                Vec::new()
+            }
+            fn file_lines(&self, _file_path: &str) -> Option<Vec<Line>> {
+                None
+            }
+            fn prewarm(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Deferred section highlighter streams syntax-colored section batches into the live
+        // pager and invokes parses_ended on completion.
+        let big_file = "src/diffedit.rs";
+        let full_text = fs::read_to_string(big_file).expect("read src/diffedit.rs");
+        let first_line = full_text.lines().next().unwrap_or("");
+        let diff = format!(
+            "diff --git a/{big_file} b/{big_file}\n--- a/{big_file}\n+++ b/{big_file}\n@@ -1 +1 @@\n-// old\n+{first_line}\n"
+        );
+        let prepared = crate::view::build_prepared_view(
+            diff.as_str(),
+            None,
+            None,
+            crate::view::SourceSelection::default(),
+            true,
+        )
+        .expect("prepare deferred diff");
+        assert!(prepared.section_highlighter.is_some());
+        let ended_count = Arc::new(AtomicUsize::new(0));
+        let ended_ref = Arc::clone(&ended_count);
+        let orig_ended = prepared.parses_ended;
+
+        let fake = FakePager::new(vec![FakeStep::WaitWoken, FakeStep::Bytes(b"q".to_vec())]);
+        run_pager_with_deps(
+            prepared.doc,
+            PagerOptions {
+                session: SessionOptions {
+                    color: true,
+                    ..SessionOptions::default()
+                },
+                section_highlighter: prepared.section_highlighter,
+                parses_ended: Some(Box::new(move || {
+                    ended_ref.fetch_add(1, Ordering::SeqCst);
+                    orig_ended();
+                })),
+            },
+            None,
+            Some(prepared.edit_source),
+            Arc::clone(&fake) as Arc<dyn PagerDeps>,
+        )
+        .expect("run pager with section highlighter");
+        assert_eq!(ended_count.load(Ordering::SeqCst), 1);
+
+        // 2. Positive vs negative automatic prewarm: small diffs prewarm semantics at startup,
+        // whereas diffs with more than 256 files skip automatic prewarm.
+        let small_prewarms = Arc::new(AtomicUsize::new(0));
+        let small_diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n";
+        let small_model = parse_diff(small_diff).expect("parse small diff");
+        let ws = crate::diffdoc::real_workspace(std::path::Path::new("."));
+        let small_built = crate::diffdoc::build_diff_document(small_diff, &small_model, &ws);
+        let small_src = diff_source(ws.clone(), small_built.edit, None, None, None);
+        run_pager_with_deps(
+            small_built.doc,
+            PagerOptions::default(),
+            Some(Box::new(CountingSemantics(Arc::clone(&small_prewarms)))),
+            Some(small_src),
+            FakePager::new(vec![FakeStep::Bytes(b"q".to_vec())]),
+        )
+        .expect("small diff pager");
+        assert_eq!(small_prewarms.load(Ordering::SeqCst), 1);
+
+        let large_prewarms = Arc::new(AtomicUsize::new(0));
+        let mut large_diff = String::new();
+        for i in 0..260 {
+            large_diff.push_str(&format!(
+                "diff --git a/f{i}.txt b/f{i}.txt\n--- a/f{i}.txt\n+++ b/f{i}.txt\n@@ -1 +1 @@\n-a\n+b\n"
+            ));
+        }
+        let large_model = parse_diff(&large_diff).expect("parse large diff");
+        let large_built = crate::diffdoc::build_diff_document(&large_diff, &large_model, &ws);
+        assert!(large_built.doc.structure.len() > 256);
+        let large_src = diff_source(ws, large_built.edit, None, None, None);
+        run_pager_with_deps(
+            large_built.doc,
+            PagerOptions::default(),
+            Some(Box::new(CountingSemantics(Arc::clone(&large_prewarms)))),
+            Some(large_src),
+            FakePager::new(vec![FakeStep::Bytes(b"q".to_vec())]),
+        )
+        .expect("large diff pager");
+        assert_eq!(large_prewarms.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cleanup_leaves_alt_screen_before_stopping_background_section_parses() {
+        let diff = concat!(
+            "diff --git a/a.ts b/a.ts\n",
+            "--- a/a.ts\n",
+            "+++ b/a.ts\n",
+            "@@ -1 +1 @@\n",
+            "-export const a = 1;\n",
+            "+export const a = 2;\n",
+        );
+        let model = parse_diff(diff).expect("parse diff");
+        struct SimpleWs;
+        impl DiffWorkspace for SimpleWs {
+            fn resolve(&self, path: &str) -> Option<String> {
+                Some(format!("/ws/{path}"))
+            }
+            fn read(&self, _: &str) -> Option<String> {
+                Some("export const a = 2;\n".to_owned())
+            }
+        }
+        let ws: Arc<dyn DiffWorkspace> = Arc::new(SimpleWs);
+
+        // 1. Positive case: quitting with `q` while background section parses are still running
+        // writes LEAVE_ALT_SCREEN before invoking `stop_parses`, and runs `stop_parses` before
+        // `run_pager_with_deps` returns.
+        let pending_quit = PendingParses::new(0);
+        let built_quit = build_diff_document_with_options(
+            diff,
+            &model,
+            ws.as_ref(),
+            None,
+            ViewMode::Source,
+            None,
+            Some(&pending_quit),
+        )
+        .expect("build quit diff");
+        let hl_quit = pending_quit
+            .take_section_highlighter(Arc::clone(&ws))
+            .expect("quit highlighter");
+
+        let mut fake_quit = FakePager::new(vec![FakeStep::Bytes(b"q".to_vec())]);
+        let fake_quit_for_stop = Arc::new(Mutex::new(None::<Arc<FakePager>>));
+        let fake_quit_lookup = Arc::clone(&fake_quit_for_stop);
+        let left_alt_before_stop = Arc::new(AtomicBool::new(false));
+        let left_alt_flag = Arc::clone(&left_alt_before_stop);
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_called);
+
+        Arc::get_mut(&mut fake_quit).unwrap().bg_highlight =
+            Some(Box::new(move |_hl, _vp, _on_batch| {
+                let lookup = Arc::clone(&fake_quit_lookup);
+                let left_flag = Arc::clone(&left_alt_flag);
+                let called = Arc::clone(&stop_flag);
+                Box::new(move || {
+                    let pager_ref = lookup
+                        .lock()
+                        .expect("fake lookup")
+                        .as_ref()
+                        .cloned()
+                        .expect("fake pager stored");
+                    left_flag.store(
+                        pager_ref.all_output().contains(term::LEAVE_ALT_SCREEN),
+                        Ordering::SeqCst,
+                    );
+                    called.store(true, Ordering::SeqCst);
+                })
+            }));
+        *fake_quit_for_stop.lock().expect("store fake") = Some(Arc::clone(&fake_quit));
+
+        run_pager_with_deps(
+            built_quit.doc,
+            PagerOptions {
+                section_highlighter: Some(hl_quit),
+                ..PagerOptions::default()
+            },
+            None,
+            None,
+            fake_quit,
+        )
+        .expect("quit while highlighting");
+        assert!(stop_called.load(Ordering::SeqCst));
+        assert!(
+            left_alt_before_stop.load(Ordering::SeqCst),
+            "LEAVE_ALT_SCREEN must be written before stop_parses joins worker threads"
+        );
+
+        // 2. Negative case: when section highlighting finishes before `q`, `end_parses` invokes
+        // `stop_parses` while the pager is still in the alternate screen.
+        let pending_done = PendingParses::new(0);
+        let built_done = build_diff_document_with_options(
+            diff,
+            &model,
+            ws.as_ref(),
+            None,
+            ViewMode::Source,
+            None,
+            Some(&pending_done),
+        )
+        .expect("build done diff");
+        let hl_done = pending_done
+            .take_section_highlighter(ws)
+            .expect("done highlighter");
+
+        let mut fake_done = FakePager::new(vec![
+            FakeStep::WaitWoken,
+            FakeStep::Bytes(b"q".to_vec()),
+        ]);
+        let fake_done_for_stop = Arc::new(Mutex::new(None::<Arc<FakePager>>));
+        let fake_done_lookup = Arc::clone(&fake_done_for_stop);
+        let left_alt_on_early_stop = Arc::new(AtomicBool::new(true));
+        let early_left_flag = Arc::clone(&left_alt_on_early_stop);
+
+        Arc::get_mut(&mut fake_done).unwrap().bg_highlight =
+            Some(Box::new(move |hl, vp, on_batch| {
+                let handle = start_section_highlight_workers(
+                    hl,
+                    vp,
+                    Arc::new(AtomicBool::new(false)),
+                    on_batch,
+                );
+                handle.join();
+                let lookup = Arc::clone(&fake_done_lookup);
+                let flag = Arc::clone(&early_left_flag);
+                Box::new(move || {
+                    let pager_ref = lookup
+                        .lock()
+                        .expect("fake lookup")
+                        .as_ref()
+                        .cloned()
+                        .expect("fake pager stored");
+                    flag.store(
+                        pager_ref.all_output().contains(term::LEAVE_ALT_SCREEN),
+                        Ordering::SeqCst,
+                    );
+                })
+            }));
+        *fake_done_for_stop.lock().expect("store fake") = Some(Arc::clone(&fake_done));
+
+        run_pager_with_deps(
+            built_done.doc,
+            PagerOptions {
+                section_highlighter: Some(hl_done),
+                ..PagerOptions::default()
+            },
+            None,
+            None,
+            fake_done,
+        )
+        .expect("finish before quit");
+        assert!(
+            !left_alt_on_early_stop.load(Ordering::SeqCst),
+            "early completion must stop parses before leaving alternate screen"
         );
     }
 }

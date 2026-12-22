@@ -13,10 +13,12 @@ use ring::digest::{Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::decoder::DecodedLanguageSource;
+use crate::diff::DiffModel;
 use crate::gitenv::clear_local_git_env;
 use crate::languages::{
     LanguageInputKind, decode_with_decoder, lookup_language_for_file, probe_is_binary,
 };
+use crate::lines::slice_line;
 
 /// Four-space indent Git places before every commit-message line in `git show` and `git log`.
 pub const MESSAGE_INDENT: &str = "    ";
@@ -320,6 +322,107 @@ pub fn commit_subjects<S: AsRef<str>>(lines: &[S]) -> HashMap<String, String> {
         }
     }
     out
+}
+
+fn collect_non_hunk_lines<'a>(
+    text: &'a str,
+    line_starts: Option<&[usize]>,
+    model: &DiffModel,
+) -> (Vec<&'a str>, Vec<usize>) {
+    let mut hunks = model
+        .files
+        .iter()
+        .flat_map(|f| f.hunks.iter())
+        .filter(|h| h.header_line < h.end_line);
+    let mut gap_lines = Vec::new();
+    let mut gap_indices = Vec::new();
+
+    if let Some(starts) = line_starts {
+        let total = starts.len();
+        let mut next_line = 0usize;
+        for hunk in hunks {
+            let skip_start = (hunk.header_line + 1).min(total);
+            for idx in next_line..skip_start {
+                gap_lines.push(slice_line(text, starts, idx).unwrap_or(""));
+                gap_indices.push(idx);
+            }
+            next_line = next_line.max(hunk.end_line.saturating_add(1)).min(total);
+        }
+        for idx in next_line..total {
+            gap_lines.push(slice_line(text, starts, idx).unwrap_or(""));
+            gap_indices.push(idx);
+        }
+    } else {
+        let mut current_hunk = hunks.next();
+        for (idx, line) in text.split('\n').enumerate() {
+            while let Some(h) = current_hunk
+                && idx > h.end_line
+            {
+                current_hunk = hunks.next();
+            }
+            if let Some(h) = current_hunk
+                && idx > h.header_line
+            {
+                continue;
+            }
+            gap_lines.push(line);
+            gap_indices.push(idx);
+        }
+    }
+    (gap_lines, gap_indices)
+}
+
+/// Locate commit headers in `text`, skipping verified diff hunk bodies from `model`.
+pub fn find_commit_headers_for_diff(
+    text: &str,
+    line_starts: Option<&[usize]>,
+    model: &DiffModel,
+) -> Vec<CommitHeader> {
+    let (gap_lines, gap_indices) = collect_non_hunk_lines(text, line_starts, model);
+    let mut headers = find_commit_headers(&gap_lines);
+    for h in &mut headers {
+        h.line = gap_indices[h.line];
+    }
+    headers
+}
+
+/// Map each commit hash in `text` to its subject line, skipping verified diff hunk bodies.
+pub fn commit_subjects_for_diff(
+    text: &str,
+    line_starts: Option<&[usize]>,
+    model: &DiffModel,
+) -> HashMap<String, String> {
+    let (gap_lines, _) = collect_non_hunk_lines(text, line_starts, model);
+    commit_subjects(&gap_lines)
+}
+
+/// Locate indented commit-message blocks in `text`, skipping verified diff hunk bodies.
+pub fn find_commit_messages_for_diff(
+    text: &str,
+    line_starts: Option<&[usize]>,
+    model: &DiffModel,
+) -> Vec<CommitMessage> {
+    let (gap_lines, gap_indices) = collect_non_hunk_lines(text, line_starts, model);
+    let mut messages = find_commit_messages(&gap_lines);
+    for m in &mut messages {
+        m.start = gap_indices[m.start];
+        m.end = gap_indices[m.end];
+    }
+    messages
+}
+
+/// Locate syntactically valid email commit envelopes in `text`, skipping verified diff hunk bodies.
+pub fn find_commit_header_candidates_for_diff(
+    text: &str,
+    line_starts: Option<&[usize]>,
+    model: &DiffModel,
+) -> Vec<CommitHeader> {
+    let (gap_lines, gap_indices) = collect_non_hunk_lines(text, line_starts, model);
+    let mut candidates = find_commit_header_candidates(&gap_lines);
+    for c in &mut candidates {
+        c.line = gap_indices[c.line];
+    }
+    candidates
 }
 
 /// Whether `sha` and `head` agree over a common prefix of at least 4 hex characters.
@@ -2651,6 +2754,310 @@ mod tests {
         assert_eq!(
             runner.head_sha().as_deref(),
             Some(double_amended.head.as_str())
+        );
+    }
+
+    #[test]
+    fn gap_only_commit_headers_and_subjects_match_full_line_scans() {
+        use crate::diff::parse_diff;
+
+        let empty_model = DiffModel {
+            files: Vec::new(),
+            lines: Vec::new(),
+        };
+
+        // Single-commit `git show` output.
+        let single = concat!(
+            "commit 0123456789abcdef0123456789abcdef01234567 (from fedcba9876543210fedcba9876543210fedcba98)\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:00:00 2026 -0700\n",
+            "\n",
+            "    Single commit subject\n",
+            "\n",
+            "    Body paragraph.\n",
+            "\n",
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " keep\n",
+            "-old\n",
+            "+commit deadbeef0000 inside hunk must be ignored\n",
+        );
+
+        // Multi-commit `git log -p` output with leading, middle, and trailing empty commits.
+        let multi_with_empty = concat!(
+            "commit 1111111111111111111111111111111111111111\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:00:00 2026 -0700\n",
+            "\n",
+            "    Leading empty commit\n",
+            "\n",
+            "commit 2222222222222222222222222222222222222222 (from 1111111111111111111111111111111111111111)\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:05:00 2026 -0700\n",
+            "\n",
+            "    Second commit with two files\n",
+            "\n",
+            "diff --git a/src/one.rs b/src/one.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/one.rs\n",
+            "+++ b/src/one.rs\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "diff --git a/src/two.rs b/src/two.rs\n",
+            "index 3333333..4444444 100644\n",
+            "--- a/src/two.rs\n",
+            "+++ b/src/two.rs\n",
+            "@@ -1 +1 @@\n",
+            "-c\n",
+            "+d\n",
+            "\n",
+            "commit 3333333333333333333333333333333333333333\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:10:00 2026 -0700\n",
+            "\n",
+            "    Middle empty commit\n",
+            "\n",
+            "commit 4444444444444444444444444444444444444444\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:15:00 2026 -0700\n",
+            "\n",
+            "    Fourth commit with diff\n",
+            "\n",
+            "diff --git a/src/three.rs b/src/three.rs\n",
+            "index 5555555..6666666 100644\n",
+            "--- a/src/three.rs\n",
+            "+++ b/src/three.rs\n",
+            "@@ -1 +1 @@\n",
+            "-e\n",
+            "+f\n",
+            "\n",
+            "commit 5555555555555555555555555555555555555555\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:20:00 2026 -0700\n",
+            "\n",
+            "    Trailing empty commit\n",
+        );
+
+        // Multi-commit compact one-line output and multi-patch email output.
+        let compact = concat!(
+            "1234abcd First compact commit\n",
+            "diff --git a/a b/a\n",
+            "--- a/a\n",
+            "+++ b/a\n",
+            "@@ -1 +1 @@\n",
+            "-1\n",
+            "+2\n",
+            "5678ef01 (from 1234abcd) Second compact commit\n",
+            "diff --git a/b b/b\n",
+            "--- a/b\n",
+            "+++ b/b\n",
+            "@@ -1 +1 @@\n",
+            "-3\n",
+            "+4\n",
+        );
+
+        let email = concat!(
+            "From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\r\n",
+            "From: A B <a@b.example>\r\n",
+            "Date: Wed, 1 Jul 2026 12:00:00 -0700\r\n",
+            "Subject: [PATCH 1/2] First email\r\n",
+            " subject\r\n",
+            "\r\n",
+            "diff --git a/f b/f\r\n",
+            "--- a/f\r\n",
+            "+++ b/f\r\n",
+            "@@ -1 +1 @@\r\n",
+            "-old\r\n",
+            "+new\r\n",
+            "-- \r\n",
+            "2.45.0\r\n",
+            "\r\n",
+            "From 89abcdef0123456789abcdef0123456789abcdef Mon Sep 17 00:00:00 2001\r\n",
+            "From: A B <a@b.example>\r\n",
+            "Date: Wed, 1 Jul 2026 12:05:00 -0700\r\n",
+            "Subject: [PATCH 2/2] Second email subject\r\n",
+            "\r\n",
+            "diff --git a/g b/g\r\n",
+            "--- a/g\r\n",
+            "+++ b/g\r\n",
+            "@@ -1 +1 @@\r\n",
+            "-x\r\n",
+            "+y\r\n",
+        );
+
+        for sample in [single, multi_with_empty, compact, email] {
+            let lines: Vec<&str> = sample.split('\n').collect();
+            let starts = crate::lines::compute_line_starts(sample);
+            let model = parse_diff(sample).expect("parse diff sample");
+            for line_starts in [None, Some(starts.as_slice())] {
+                assert_eq!(
+                    find_commit_headers_for_diff(sample, line_starts, &model),
+                    find_commit_headers(&lines),
+                );
+                assert_eq!(
+                    commit_subjects_for_diff(sample, line_starts, &model),
+                    commit_subjects(&lines),
+                );
+                assert_eq!(
+                    find_commit_messages_for_diff(sample, line_starts, &model),
+                    find_commit_messages(&lines),
+                );
+                assert_eq!(
+                    find_commit_header_candidates_for_diff(sample, line_starts, &model),
+                    find_commit_header_candidates(&lines),
+                );
+            }
+        }
+        assert_eq!(
+            find_commit_headers_for_diff(
+                multi_with_empty,
+                None,
+                &parse_diff(multi_with_empty).unwrap()
+            )
+            .len(),
+            5
+        );
+
+        // A commit-only stream with an empty `DiffModel` scans every line.
+        let log_only = concat!(
+            "commit aaaa111122223333444455556666777788889999\n",
+            "Author: A B <a@b.example>\n",
+            "\n",
+            "    Pure empty-commit log entry\n",
+        );
+        let log_lines: Vec<&str> = log_only.split('\n').collect();
+        let log_starts = crate::lines::compute_line_starts(log_only);
+        for line_starts in [None, Some(log_starts.as_slice())] {
+            assert_eq!(
+                find_commit_headers_for_diff(log_only, line_starts, &empty_model),
+                find_commit_headers(&log_lines),
+            );
+            assert_eq!(
+                commit_subjects_for_diff(log_only, line_starts, &empty_model),
+                commit_subjects(&log_lines),
+            );
+            assert_eq!(
+                find_commit_messages_for_diff(log_only, line_starts, &empty_model),
+                find_commit_messages(&log_lines),
+            );
+        }
+
+        // A working-tree diff without commit headers returns no headers and no subjects.
+        let plain_diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " keep\n",
+            "-old\n",
+            "+new\n",
+        );
+        let plain_model = parse_diff(plain_diff).expect("parse plain diff");
+        assert!(find_commit_headers_for_diff(plain_diff, None, &plain_model).is_empty());
+        assert!(commit_subjects_for_diff(plain_diff, None, &plain_model).is_empty());
+        assert!(find_commit_messages_for_diff(plain_diff, None, &plain_model).is_empty());
+        assert!(find_commit_header_candidates_for_diff(plain_diff, None, &plain_model).is_empty());
+    }
+
+    #[test]
+    fn multi_commit_diff_with_hunkless_files_and_metadata_prefixed_messages_matches_full_scan() {
+        use crate::diff::parse_diff;
+
+        let patch = concat!(
+            "commit aaaa111122223333444455556666777788889999\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:00:00 2026 -0700\n",
+            "\n",
+            "    Make helper executable and update icon\n",
+            "\n",
+            "diff --git a/bin/run.sh b/bin/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/assets/icon.png b/assets/icon.png\n",
+            "index 1111111..2222222 100644\n",
+            "Binary files a/assets/icon.png and b/assets/icon.png differ\n",
+            "\n",
+            "commit bbbb111122223333444455556666777788889999\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:05:00 2026 -0700\n",
+            "\n",
+            "    Document index and copy to metadata lines\n",
+            "    \n",
+            "    index 1234567..89abcde explains blob headers.\n",
+            "    copy to dest/path explains rename metadata.\n",
+            "index note outside four-space indent\n",
+            "copy to note outside four-space indent\n",
+            "\n",
+            "commit cccc111122223333444455556666777788889999\n",
+            "Author: A B <a@b.example>\n",
+            "Date:   Wed Jul 1 12:10:00 2026 -0700\n",
+            "\n",
+            "    Follow up with normal hunk\n",
+            "\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index 3333333..4444444 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " fn demo() {}\n",
+            "+// commit ffff0000 inside hunk body is not a commit header\n",
+            " \n",
+        );
+
+        let lines: Vec<&str> = patch.split('\n').collect();
+        let starts = crate::lines::compute_line_starts(patch);
+        let model = parse_diff(patch).expect("parse multi-commit patch");
+
+        assert_eq!(find_commit_headers(&lines).len(), 3);
+        assert_eq!(find_commit_messages(&lines).len(), 3);
+
+        for line_starts in [None, Some(starts.as_slice())] {
+            assert_eq!(
+                find_commit_headers_for_diff(patch, line_starts, &model),
+                find_commit_headers(&lines),
+            );
+            assert_eq!(
+                find_commit_messages_for_diff(patch, line_starts, &model),
+                find_commit_messages(&lines),
+            );
+            assert_eq!(
+                commit_subjects_for_diff(patch, line_starts, &model),
+                commit_subjects(&lines),
+            );
+        }
+
+        // Negative check: an unprefixed `commit <sha>` line inside a verified hunk body
+        // is skipped by `find_commit_headers_for_diff` even though raw `find_commit_headers` sees it.
+        let hunk_spoof = concat!(
+            "commit aaaa111122223333444455556666777788889999\n",
+            "\n",
+            "    First commit\n",
+            "\n",
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+added\n",
+        );
+        let spoof_model = parse_diff(hunk_spoof).expect("parse spoof diff");
+        let tampered_text = hunk_spoof.replace("+added", "commit deadbeef1234");
+        let tampered_lines: Vec<&str> = tampered_text.split('\n').collect();
+        let tampered_starts = crate::lines::compute_line_starts(&tampered_text);
+        assert_eq!(find_commit_headers(&tampered_lines).len(), 2);
+        assert_eq!(
+            find_commit_headers_for_diff(&tampered_text, Some(&tampered_starts), &spoof_model)
+                .len(),
+            1
+        );
+        assert_eq!(
+            find_commit_headers_for_diff(&tampered_text, None, &spoof_model).len(),
+            1
         );
     }
 }

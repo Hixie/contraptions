@@ -765,7 +765,7 @@ enum DocumentBacking {
         state: Mutex<SingleDocState>,
     },
     Diff {
-        diff_text: Mutex<String>,
+        diff_text: Mutex<Arc<str>>,
         maps: Arc<dyn DiffOffsetMap>,
     },
 }
@@ -843,7 +843,7 @@ impl LspSemantics {
     /// Construct a diff-mode LSP semantic client with an explicit server command.
     pub fn with_diff_command(
         command: LspServerCommand,
-        diff_text: &str,
+        diff_text: impl Into<Arc<str>>,
         maps: Arc<dyn DiffOffsetMap>,
         options: &SemanticsOptions,
     ) -> Option<Self> {
@@ -860,7 +860,7 @@ impl LspSemantics {
             cwd: PathBuf::from(&options.cwd),
             root,
             backing: DocumentBacking::Diff {
-                diff_text: Mutex::new(diff_text.to_owned()),
+                diff_text: Mutex::new(diff_text.into()),
                 maps,
             },
             worker: OnceLock::new(),
@@ -1625,8 +1625,8 @@ impl Semantics for LspSemantics {
             }
             DocumentBacking::Diff { diff_text, .. } => {
                 let mut current = diff_text.lock().unwrap();
-                if *current != new_text {
-                    *current = new_text.to_owned();
+                if current.as_ref() != new_text {
+                    *current = Arc::from(new_text);
                 }
             }
         }

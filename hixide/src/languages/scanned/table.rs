@@ -151,7 +151,7 @@ pub fn table_lines(text: &str, dialect: TableDialect) -> Vec<Line> {
 
 pub fn table_document(text: &str, dialect: TableDialect) -> Document {
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines: table_lines(text, dialect),
         structure: Vec::new(),
         flat_structure: Vec::new(),

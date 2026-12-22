@@ -134,7 +134,7 @@ impl Language for TypeScriptLanguage {
 
     fn create_diff_semantics(
         &self,
-        diff_text: &str,
+        diff_text: Arc<str>,
         maps: Arc<dyn DiffOffsetMap>,
         options: &SemanticsOptions,
     ) -> Option<Box<dyn Semantics>> {

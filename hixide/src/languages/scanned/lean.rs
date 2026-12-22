@@ -896,7 +896,7 @@ pub fn lean_toolchain_lines(text: &str) -> Vec<Line> {
 
 pub fn lean_toolchain_document(text: &str) -> Document {
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines: lean_toolchain_lines(text),
         structure: Vec::new(),
         flat_structure: Vec::new(),

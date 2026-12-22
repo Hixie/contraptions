@@ -79,7 +79,7 @@ pub fn build_peek_card(
         Some(off) if is_value_binding(node.kind) => semantics.and_then(|s| s.type_at(off)),
         _ => None,
     };
-    let syntactic_type = match &node.meta {
+    let syntactic_type = match node.meta.as_deref() {
         Some(NodeMeta::Variable { type_text, .. }) => type_text.clone(),
         _ => None,
     };
@@ -245,7 +245,7 @@ fn is_value_binding(kind: StructureKind) -> bool {
 }
 
 fn detail_section(node: &StructureNode) -> Vec<Line> {
-    let Some(ref meta) = node.meta else {
+    let Some(meta) = node.meta.as_deref() else {
         return Vec::new();
     };
     match meta {
@@ -992,6 +992,7 @@ fn glyph(kind: StructureKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::model::{Definition, TypeForm, TypeMember};
 
@@ -1049,7 +1050,7 @@ mod tests {
             ast_kinds: vec!["TypeReference".to_owned(), "Identifier".to_owned()],
         };
         let doc = Document {
-            text: "// app.ts\nconst x = a as B;\n".to_owned(),
+            text: Arc::from("// app.ts\nconst x = a as B;\n"),
             lines: vec![
                 Line::plain("// app.ts"),
                 Line::plain("const x = a as B;"),
@@ -1134,7 +1135,7 @@ mod tests {
             end_offset: 20,
             depth: 0,
             children: Vec::new(),
-            meta: Some(NodeMeta::Type {
+            meta: Some(Arc::new(NodeMeta::Type {
                 form: TypeForm::Interface,
                 members: vec![TypeMember {
                     name: "x".to_owned(),
@@ -1142,7 +1143,7 @@ mod tests {
                     optional: true,
                 }],
                 alias_text: None,
-            }),
+            })),
             ast_kinds: Vec::new(),
         };
         let doc = Document::plain("interface Bar { x?: number }");
@@ -1213,10 +1214,10 @@ mod tests {
             end_offset: 17,
             depth: 0,
             children: Vec::new(),
-            meta: Some(NodeMeta::Variable {
+            meta: Some(Arc::new(NodeMeta::Variable {
                 binds_to: "1".to_owned(),
                 type_text: Some("number".to_owned()),
-            }),
+            })),
             ast_kinds: Vec::new(),
         };
 
@@ -1253,16 +1254,16 @@ mod tests {
             end_offset: text.len(),
             depth: 0,
             children,
-            meta: Some(NodeMeta::Closure {
+            meta: Some(Arc::new(NodeMeta::Closure {
                 params: Vec::new(),
                 returns: vec!["ok".to_owned()],
                 signature: Some("() -> number".to_owned()),
-            }),
+            })),
             ast_kinds: Vec::new(),
         };
 
         let doc = Document {
-            text,
+            text: Arc::from(text),
             lines,
             structure: vec![target_node.clone(), fn_node.clone()],
             flat_structure: vec![target_node.clone(), fn_node.clone()],
@@ -1401,7 +1402,7 @@ mod tests {
             ast_kinds: Vec::new(),
         };
         let doc = Document {
-            text: line_str.clone(),
+            text: Arc::from(line_str.as_str()),
             lines: vec![Line::with_spans(&line_str, spans)],
             structure: vec![fn_node.clone()],
             flat_structure: vec![fn_node.clone()],

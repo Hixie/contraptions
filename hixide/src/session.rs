@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::actions::{
@@ -11,13 +11,17 @@ use crate::ansi::cp_len;
 use crate::blame::blame_key;
 use crate::card::{CardTarget, build_peek_card};
 use crate::commitmsg::{
-    CommitHeader, commit_subjects, find_commit_headers, find_commit_messages, without_transport_cr,
+    CommitHeader, commit_subjects, commit_subjects_for_diff, find_commit_headers,
+    find_commit_headers_for_diff, find_commit_messages, find_commit_messages_for_diff,
+    without_transport_cr,
 };
 use crate::diff::{DiffHunk, DiffLineKind, DiffModel, parse_diff};
 use crate::diffcounts::{
     DIFF_COUNT_MODES, DiffCountMode, DiffCounts, DiffLineCounts, comment_only_files,
-    compare_net_change, diff_count_mode_label, diff_counts, sum_diff_line_counts,
+    comment_only_files_with_model, compare_net_change, diff_count_mode_label, diff_counts,
+    diff_counts_with_model,
 };
+use crate::diffdoc::CompletedDiffSection;
 use crate::diffedit::adjust_hunk_counts as adjust_hunk_header_counts;
 use crate::display::{
     DISPLAY_MODES, DisplayMode, display_column_of, display_line, display_mode_label, display_width,
@@ -29,12 +33,14 @@ use crate::editsource::{
 };
 use crate::filegateway::{DirEntry, FileGateway, OpenedFile};
 use crate::fold::{
-    DiffFileRange, FoldPlan, build_fold_plan, diff_file_summary, diff_files, identity_fold,
+    DiffFileRange, FoldPlan, build_fold_plan, diff_file_summary, diff_files, diff_files_with_model,
+    identity_fold,
 };
 use crate::github::{MergeMethod, MergeRequest, pull_request_url};
 use crate::keys::{Key, MouseButton};
 use crate::languages::{Highlighter, RenderLineTopology, Semantics};
 use crate::lineedit::LineEdit;
+use crate::lines::same_str;
 use crate::model::{
     BlameLine, BlameRequest, BlameTarget, Document, Line, LineEndingProvenance, Span,
     StructureKind, StructureNode, TokenClass, ViewMode,
@@ -45,7 +51,7 @@ use crate::render::{
     DiffAnnotation, DiffAnnotationKind, DiffTotals, HighlightProgress, KEY_REACH, KEY_ROWS,
     KeyHint, OverlayState, SecurityKey, ViewState, blame_column_width, dialog_control_at,
     dialog_height, diff_annotation_decoration, diff_totals_decoration, diff_totals_width,
-    input_line_columns, input_line_index_at, labeled_diff_metadata_line, overlay_box,
+    input_line_columns, input_line_index_at, labeled_diff_metadata_line_with, overlay_box,
     overlay_line_at, radio_button_at, slider_stop_at,
 };
 use crate::settings::{NO_QUIT_DELAY, PULL_REQUEST_TOOLS, QUIT_DELAYS, ViewSettings};
@@ -54,7 +60,7 @@ use crate::tasklog::{
     words,
 };
 use crate::wrap::{
-    ActiveWrapMode, WrapDecoration, WrapMode, WrapPlan, build_wrap_plan, fit_view_layout,
+    ActiveWrapMode, WrapDecoration, WrapMode, WrapPlan, build_wrap_plan_from, fit_view_layout,
     wrapped_row_at, wrapped_row_for_position,
 };
 
@@ -68,7 +74,7 @@ pub struct SessionOptions {
 
 #[derive(Debug, Clone)]
 pub struct PushedFrame {
-    pub doc: Document,
+    pub doc: Arc<Document>,
     pub view: ViewState,
 }
 
@@ -358,6 +364,8 @@ struct ExpandEdge {
     marker_line: Option<usize>,
     aim_row: usize,
     line: usize,
+    hunk_start: usize,
+    hunk_end: usize,
     up: bool,
     room: HunkRoom,
 }
@@ -370,13 +378,28 @@ struct FoldAnchor {
 }
 
 #[derive(Clone)]
+enum JumpEntryKind {
+    File {
+        file_index: usize,
+        counts: DiffLineCounts,
+        collapsed: bool,
+    },
+    Commit {
+        short_sha: String,
+        subject: String,
+        counts: DiffLineCounts,
+        collapsed: bool,
+    },
+}
+
+#[derive(Clone)]
 struct JumpEntry {
     line: usize,
     end_line: usize,
-    display: Line,
     filter_text: String,
     name: String,
     file_index: Option<usize>,
+    kind: JumpEntryKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,7 +441,7 @@ struct PullRequestQuit {
 }
 
 fn same_text(a: &Document, b: &Document) -> bool {
-    if a.text != b.text || a.lines.len() != b.lines.len() {
+    if !same_str(&a.text, &b.text) || a.lines.len() != b.lines.len() {
         return false;
     }
     a.lines.iter().zip(&b.lines).all(|(la, lb)| la.text == lb.text)
@@ -455,13 +478,9 @@ fn first_match_at_or_after(matches: &[Match], row: usize, col: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn drop_range<T: Clone>(xs: &[T], from: usize, to: usize) -> Vec<T> {
-    let f = from.min(xs.len());
-    let t = to.min(xs.len()).max(f);
-    let mut out = Vec::with_capacity(xs.len() - (t - f));
-    out.extend_from_slice(&xs[..f]);
-    out.extend_from_slice(&xs[t..]);
-    out
+fn empty_doc_arc() -> Arc<Document> {
+    static EMPTY: OnceLock<Arc<Document>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Document::plain(""))))
 }
 
 pub fn help_overlay(has_multiple_commits: bool) -> (String, Vec<Line>, String) {
@@ -595,14 +614,6 @@ pub fn help_overlay(has_multiple_commits: bool) -> (String, Vec<Line>, String) {
 }
 
 #[derive(Clone)]
-struct BlameTargetCache {
-    source_version: u64,
-    source_doc_version: u64,
-    baseline_version: u64,
-    targets: Option<Arc<Vec<Option<BlameTarget>>>>,
-}
-
-#[derive(Clone)]
 struct WrapPlanCache {
     text_version: u64,
     fold_version: u64,
@@ -629,14 +640,24 @@ struct DisplayColumnCache {
     columns: HashMap<usize, Vec<usize>>,
 }
 
-type FileLineMap = Arc<Vec<Option<usize>>>;
-type FileLineCache = (u64, Option<FileLineMap>);
-type HunkRoomMap = Arc<HashMap<usize, HunkRoom>>;
-type HunkRoomCache = (u64, Option<HunkRoomMap>);
+#[derive(Default)]
+struct TextMemo {
+    fold_files: Option<Arc<Vec<DiffFileRange>>>,
+    diff_totals: Option<Option<DiffTotals>>,
+    file_gutter_max: Option<usize>,
+    commit_msg_ranges: Option<Arc<Vec<(usize, usize)>>>,
+    commit_headers: Option<Arc<Vec<CommitHeader>>>,
+    commit_subjects: Option<Arc<HashMap<String, String>>>,
+}
+
+type HunkRoomEntryCache = (u64, u64, HashMap<usize, Option<HunkRoom>>);
 
 pub struct Session {
-    source_doc: Document,
-    current_doc: Document,
+    source_doc: Arc<Document>,
+    current_doc: Arc<Document>,
+    initial_source_unchanged: bool,
+    flat_structure_dirty: bool,
+    flat_structure_monotonic: Option<bool>,
     view_mode: ViewMode,
     color: bool,
     line_number_mode: LineNumberMode,
@@ -648,7 +669,7 @@ pub struct Session {
     blames: HashMap<String, BlameEntry>,
     blame_wanted: Vec<BlameLoad>,
     blame_failures: HashSet<String>,
-    blame_target_cache: Option<BlameTargetCache>,
+    can_blame_cache: Option<(u64, u64, u64, bool)>,
     may_pass_end: bool,
     collapsed: HashSet<usize>,
     fold_version: u64,
@@ -658,7 +679,7 @@ pub struct Session {
     source_version: u64,
     baseline_version: u64,
 
-    fold_file_cache: Option<(u64, Arc<Vec<DiffFileRange>>)>,
+    text_memo: TextMemo,
     fold_plan_cache: Option<(u64, u64, Arc<FoldPlan>)>,
     wrap_plan_cache: Option<WrapPlanCache>,
     base_wrap_plan_cache: Option<BaseWrapPlanCache>,
@@ -667,12 +688,8 @@ pub struct Session {
     wrap_decoration_key: String,
     display_column_cache: Option<DisplayColumnCache>,
     max_display_width_cache: Option<(u64, u64, DisplayMode, usize)>,
-    non_print_cache: Option<(u64, bool)>,
-    file_line_cache: Option<FileLineCache>,
-    diff_metadata_cache: Option<(u64, Arc<Vec<usize>>)>,
-    room_cache: Option<HunkRoomCache>,
-    hunk_cache: Option<(u64, Arc<Vec<StructureNode>>)>,
-    commit_header_cache: Option<(u64, Arc<Vec<CommitHeader>>)>,
+    non_print_cache: Option<(u64, ViewMode, bool)>,
+    hunk_room_cache: Option<HunkRoomEntryCache>,
     jump_count_cache: Option<(u64, DiffCountMode, Arc<DiffCounts>)>,
     comment_only_cache: Option<(u64, Arc<Vec<bool>>)>,
 
@@ -681,8 +698,9 @@ pub struct Session {
     pub top: usize,
     pub left: usize,
     selected_index: Option<usize>,
+    selected_node_snapshot: Option<StructureNode>,
     query: String,
-    matches: Vec<Match>,
+    matches: Arc<Vec<Match>>,
     current_match: usize,
     search_anchor: Option<CursorPoint>,
     pub(crate) message: String,
@@ -737,7 +755,9 @@ pub struct Session {
     picker_sel: usize,
 
     jump_all: Vec<JumpEntry>,
-    jump_entries: Vec<JumpEntry>,
+    jump_entries_key: Option<(u64, u64, u64, DiffCountMode, bool)>,
+    jump_visible: Vec<usize>,
+    jump_shown_counts: DiffLineCounts,
     jump_filter: String,
     jump_sel: usize,
     jump_searching: bool,
@@ -762,16 +782,19 @@ impl Session {
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             })
         });
-        let buffer = source.as_ref().map(|s| {
-            let endings = s.line_ending_provenance(&doc.text).unwrap_or_default();
-            EditBuffer::with_line_endings(&doc.text, &endings)
-        });
         let initial_view_mode = options
             .view_mode
             .unwrap_or_else(|| source.as_ref().map_or(ViewMode::Source, |s| s.default_view_mode()));
+        let source_doc = Arc::new(doc);
+        let current_doc = Arc::clone(&source_doc);
+        let flat_structure_dirty =
+            !source_doc.structure.is_empty() && source_doc.flat_structure.is_empty();
         let mut session = Self {
-            source_doc: doc.clone(),
-            current_doc: doc,
+            source_doc,
+            current_doc,
+            initial_source_unchanged: true,
+            flat_structure_dirty,
+            flat_structure_monotonic: None,
             view_mode: ViewMode::Source,
             color: options.color,
             line_number_mode: if options.show_line_numbers {
@@ -787,7 +810,7 @@ impl Session {
             blames: HashMap::new(),
             blame_wanted: Vec::new(),
             blame_failures: HashSet::new(),
-            blame_target_cache: None,
+            can_blame_cache: None,
             may_pass_end: false,
             collapsed: HashSet::new(),
             fold_version: 0,
@@ -796,7 +819,7 @@ impl Session {
             source_doc_version: 0,
             source_version: 0,
             baseline_version: 0,
-            fold_file_cache: None,
+            text_memo: TextMemo::default(),
             fold_plan_cache: None,
             wrap_plan_cache: None,
             base_wrap_plan_cache: None,
@@ -806,11 +829,7 @@ impl Session {
             display_column_cache: None,
             max_display_width_cache: None,
             non_print_cache: None,
-            file_line_cache: None,
-            diff_metadata_cache: None,
-            room_cache: None,
-            hunk_cache: None,
-            commit_header_cache: None,
+            hunk_room_cache: None,
             jump_count_cache: None,
             comment_only_cache: None,
             width,
@@ -818,8 +837,9 @@ impl Session {
             top: 0,
             left: 0,
             selected_index: None,
+            selected_node_snapshot: None,
             query: String::new(),
-            matches: Vec::new(),
+            matches: Arc::new(Vec::new()),
             current_match: 0,
             search_anchor: None,
             message: String::new(),
@@ -855,7 +875,7 @@ impl Session {
             confirmation: None,
             pull_request_quit: None,
             source,
-            buffer,
+            buffer: None,
             highlighter: None,
             split_row: None,
             cursor_on: false,
@@ -870,7 +890,9 @@ impl Session {
             picker_entries: Vec::new(),
             picker_sel: 0,
             jump_all: Vec::new(),
-            jump_entries: Vec::new(),
+            jump_entries_key: None,
+            jump_visible: Vec::new(),
+            jump_shown_counts: DiffLineCounts::default(),
             jump_filter: String::new(),
             jump_sel: 0,
             jump_searching: false,
@@ -881,8 +903,8 @@ impl Session {
             && session.source.as_ref().is_some_and(|s| s.has_renderer())
         {
             session.view_mode = ViewMode::Rendered;
-            let initial_doc = session.source_doc.clone();
-            session.set_source_document(initial_doc);
+            let initial_doc = Arc::clone(&session.source_doc);
+            session.set_source_document_arc(initial_doc);
         }
         session
     }
@@ -891,12 +913,213 @@ impl Session {
         &self.current_doc
     }
 
-    fn set_source_document(&mut self, doc: Document) {
+    pub fn is_diff(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.is_diff())
+    }
+
+    pub fn viewport_doc_line(&mut self) -> usize {
+        self.display_row_to_doc(self.top)
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.buffer.as_ref().is_some_and(EditBuffer::dirty)
+    }
+
+    fn source_text_and_baseline(&self) -> (&str, &str) {
+        let text: &str = &self.source_doc.text;
+        let baseline = match self.buffer.as_ref() {
+            Some(b) if b.dirty() => b.baseline(),
+            _ => text,
+        };
+        (text, baseline)
+    }
+
+    fn ensure_buffer(&mut self) {
+        if self.buffer.is_some() {
+            return;
+        }
+        let Some(ref source) = self.source else {
+            return;
+        };
+        let endings = source
+            .line_ending_provenance(&self.source_doc.text)
+            .unwrap_or_default();
+        self.buffer = Some(EditBuffer::with_line_endings(
+            &self.source_doc.text,
+            &endings,
+        ));
+    }
+
+    fn bump_text_version(&mut self) {
+        self.text_version += 1;
+        self.text_memo = TextMemo::default();
+    }
+
+    fn shared_diff_model(&self) -> Option<Arc<DiffModel>> {
+        let model = self.source.as_ref()?.diff_model(&self.current_doc.text)?;
+        (model.lines.len() == self.current_doc.lines.len()).then_some(model)
+    }
+
+    fn ensure_flat_structure(&mut self) {
+        if !self.flat_structure_dirty {
+            return;
+        }
+        self.flat_structure_dirty = false;
+        self.flat_structure_monotonic = None;
+        let shared = Arc::ptr_eq(&self.source_doc, &self.current_doc);
+        if shared {
+            self.current_doc = empty_doc_arc();
+            let flat = crate::model::flatten_structure(&self.source_doc.structure);
+            Arc::make_mut(&mut self.source_doc).flat_structure = flat;
+            self.current_doc = Arc::clone(&self.source_doc);
+        } else {
+            let flat = crate::model::flatten_structure(&self.source_doc.structure);
+            Arc::make_mut(&mut self.source_doc).flat_structure = flat.clone();
+            Arc::make_mut(&mut self.current_doc).flat_structure = flat;
+        }
+        if let Some(snap) = self.selected_node_snapshot.clone() {
+            self.reselect(Some(&snap), |line| line);
+        }
+    }
+
+    pub fn apply_completed_sections(&mut self, sections: Vec<CompletedDiffSection>) {
+        if sections.is_empty() || self.is_dirty() || !self.initial_source_unchanged {
+            return;
+        }
+        let prev_selected = self.selected_node().cloned();
+        let update_flat = !self.flat_structure_dirty && self.source_doc.structure.len() <= 256;
+        if !update_flat && let Some(ref snap) = prev_selected {
+            if let Some(sec) = sections
+                .iter()
+                .find(|sec| sec.header_line <= snap.start_line && snap.start_line <= sec.end_line)
+            {
+                let section_flat =
+                    crate::model::flatten_structure(std::slice::from_ref(&sec.node));
+                self.selected_node_snapshot =
+                    match_section_snapshot(&section_flat, snap).or_else(|| Some(snap.clone()));
+            } else {
+                self.selected_node_snapshot = Some(snap.clone());
+            }
+        }
+        if let Some(ref mut cache) = self.display_column_cache {
+            for sec in &sections {
+                if sec.end_line.saturating_sub(sec.header_line) < cache.columns.len() {
+                    for line in sec.header_line..=sec.end_line {
+                        cache.columns.remove(&line);
+                    }
+                } else {
+                    cache
+                        .columns
+                        .retain(|&line, _| line < sec.header_line || line > sec.end_line);
+                }
+            }
+        }
+        if self.view_mode == ViewMode::Source && Arc::ptr_eq(&self.source_doc, &self.current_doc) {
+            self.current_doc = empty_doc_arc();
+            crate::diffdoc::apply_completed_sections_with_options(
+                Arc::make_mut(&mut self.source_doc),
+                sections,
+                update_flat,
+            );
+            if update_flat {
+                self.flat_structure_monotonic = None;
+            } else {
+                self.flat_structure_dirty = true;
+            }
+            self.current_doc = Arc::clone(&self.source_doc);
+            self.doc_version += 1;
+        } else {
+            let any_rendered_lines = sections.iter().any(|sec| sec.rendered_lines.is_some());
+            let anchor = (any_rendered_lines && self.wrap_lines()).then(|| self.viewport_anchor());
+            let mut source_sections = Vec::with_capacity(sections.len());
+            let mut rendered_sections = Vec::with_capacity(sections.len());
+            for sec in sections {
+                let (src_lines, shown_lines) = match sec.rendered_lines {
+                    Some(rendered) => (sec.source_lines, rendered),
+                    None => (sec.source_lines.clone(), sec.source_lines),
+                };
+                source_sections.push(CompletedDiffSection {
+                    file_index: sec.file_index,
+                    header_line: sec.header_line,
+                    end_line: sec.end_line,
+                    source_lines: src_lines,
+                    rendered_lines: None,
+                    node: sec.node.clone(),
+                    definitions: sec.definitions.clone(),
+                    failure: None,
+                    unfinished_tracker: sec.unfinished_tracker,
+                });
+                rendered_sections.push(CompletedDiffSection {
+                    file_index: sec.file_index,
+                    header_line: sec.header_line,
+                    end_line: sec.end_line,
+                    source_lines: shown_lines,
+                    rendered_lines: None,
+                    node: sec.node,
+                    definitions: sec.definitions,
+                    failure: None,
+                    unfinished_tracker: None,
+                });
+            }
+            crate::diffdoc::apply_completed_sections_with_options(
+                Arc::make_mut(&mut self.source_doc),
+                source_sections,
+                update_flat,
+            );
+            crate::diffdoc::apply_completed_sections_with_options(
+                Arc::make_mut(&mut self.current_doc),
+                rendered_sections,
+                update_flat,
+            );
+            if update_flat {
+                self.flat_structure_monotonic = None;
+            } else {
+                self.flat_structure_dirty = true;
+            }
+            self.doc_version += 1;
+            if any_rendered_lines {
+                self.wrap_plan_cache = None;
+                self.base_wrap_plan_cache = None;
+                self.expansion_layout_cache = None;
+                self.max_display_width_cache = None;
+                self.non_print_cache = None;
+                if let Some(a) = anchor {
+                    self.restore_wrapped_anchor(a);
+                } else {
+                    self.clamp_scroll();
+                }
+                if !self.query.is_empty() {
+                    self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
+                    self.current_match = clamp(
+                        self.current_match,
+                        0,
+                        self.matches.len().saturating_sub(1),
+                    );
+                }
+            }
+        }
         self.source_doc_version += 1;
+        if update_flat && prev_selected.is_some() {
+            self.reselect(prev_selected.as_ref(), |line| line);
+        }
+        if self.mode == Mode::JumpList && self.jump_count_mode == DiffCountMode::Comments {
+            self.rebuild_jump_entries();
+        }
+    }
+
+    fn set_source_document(&mut self, doc: Document) {
+        self.set_source_document_arc(Arc::new(doc));
+    }
+
+    fn set_source_document_arc(&mut self, doc: Arc<Document>) {
+        self.source_doc_version += 1;
+        self.flat_structure_dirty =
+            !doc.structure.is_empty() && doc.flat_structure.is_empty();
+        self.flat_structure_monotonic = None;
         if let Some(ref sem) = self.semantics {
             sem.notify_text_changed(&doc.text);
         }
-        self.source_doc = doc.clone();
+        self.source_doc = Arc::clone(&doc);
         if self.view_mode == ViewMode::Rendered
             && let Some(rendered) = self
                 .source
@@ -904,18 +1127,23 @@ impl Session {
                 .filter(|s| s.has_renderer())
                 .and_then(|s| s.render(&doc).ok().flatten())
         {
-            let mut shown = doc;
+            let mut shown = (*doc).clone();
             shown.lines = rendered.lines;
-            self.show_document(shown);
+            shown.structure = rendered.structure;
+            shown.flat_structure = rendered.flat_structure;
+            shown.definitions = rendered.definitions;
+            self.flat_structure_dirty =
+                !shown.structure.is_empty() && shown.flat_structure.is_empty();
+            self.show_document(Arc::new(shown));
         } else {
             self.view_mode = ViewMode::Source;
             self.show_document(doc);
         }
     }
 
-    fn show_document(&mut self, doc: Document) {
-        if !same_text(&self.current_doc, &doc) {
-            self.text_version += 1;
+    fn show_document(&mut self, doc: Arc<Document>) {
+        if !Arc::ptr_eq(&self.current_doc, &doc) && !same_text(&self.current_doc, &doc) {
+            self.bump_text_version();
         }
         self.doc_version += 1;
         self.current_doc = doc;
@@ -932,8 +1160,8 @@ impl Session {
         }
         let anchor = self.viewport_anchor();
         self.view_mode = mode;
-        let source_doc = self.source_doc.clone();
-        self.set_source_document(source_doc);
+        let source_doc = Arc::clone(&self.source_doc);
+        self.set_source_document_arc(source_doc);
         if self.wrap_lines() {
             self.restore_wrapped_anchor(ViewportAnchor {
                 display_col: 0,
@@ -945,7 +1173,7 @@ impl Session {
             self.clamp_scroll();
         }
         if !self.query.is_empty() {
-            self.matches = find_matches(&self.current_doc, &self.query);
+            self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
             self.current_match = clamp(
                 self.current_match,
                 0,
@@ -999,17 +1227,24 @@ impl Session {
         if !source.is_diff() {
             return Arc::new(Vec::new());
         }
-        if let Some((ver, ref cached)) = self.fold_file_cache
-            && ver == self.text_version
-        {
+        if let Some(ref cached) = self.text_memo.fold_files {
             return Arc::clone(cached);
         }
-        let files = diff_files(
-            &self.current_doc.text,
-            Some(&|paths: &[String]| source.declared_tests(paths).unwrap_or_default()),
-        );
+        let shared_model = self.shared_diff_model();
+        let source = self.source.as_ref().expect("checked");
+        let files = match shared_model {
+            Some(ref model) => diff_files_with_model(
+                &self.current_doc.text,
+                model,
+                Some(&|paths: &[String]| source.declared_tests(paths).unwrap_or_default()),
+            ),
+            None => diff_files(
+                &self.current_doc.text,
+                Some(&|paths: &[String]| source.declared_tests(paths).unwrap_or_default()),
+            ),
+        };
         let arc = Arc::new(files);
-        self.fold_file_cache = Some((self.text_version, Arc::clone(&arc)));
+        self.text_memo.fold_files = Some(Arc::clone(&arc));
         arc
     }
 
@@ -1018,26 +1253,57 @@ impl Session {
             return false;
         }
         let files = self.fold_files();
-        files
-            .iter()
-            .any(|f| self.collapsed.contains(&f.index) && doc_line >= f.header_line && doc_line <= f.end_line)
+        let idx = files.partition_point(|f| f.header_line <= doc_line);
+        idx.checked_sub(1).is_some_and(|i| {
+            let f = &files[i];
+            doc_line <= f.end_line && self.collapsed.contains(&f.index)
+        })
+    }
+
+    fn is_doc_line_hidden_body(&mut self, doc_line: usize) -> bool {
+        if self.collapsed.is_empty() {
+            return false;
+        }
+        let files = self.fold_files();
+        let idx = files.partition_point(|f| f.header_line < doc_line);
+        idx.checked_sub(1).is_some_and(|i| {
+            let f = &files[i];
+            doc_line <= f.end_line && self.collapsed.contains(&f.index)
+        })
     }
 
     fn active_diff_totals(&mut self) -> Option<DiffTotals> {
         if self.cursor_on || !self.source.as_ref().is_some_and(|s| s.is_diff()) {
             return None;
         }
-        let files = self.fold_files();
-        if files.is_empty() {
-            return None;
+        if let Some(totals) = self.text_memo.diff_totals {
+            return totals;
         }
-        let mut adds = 0usize;
-        let mut dels = 0usize;
-        for f in files.iter() {
-            adds += f.adds;
-            dels += f.dels;
-        }
-        Some(DiffTotals { adds, dels })
+        let totals = self.shared_diff_model().and_then(|model| {
+            if model.files.is_empty() {
+                return None;
+            }
+            let mut adds = 0usize;
+            let mut dels = 0usize;
+            for file in &model.files {
+                for h in &file.hunks {
+                    let start = h.header_line.saturating_add(1);
+                    let end = h.end_line.min(model.lines.len().saturating_sub(1));
+                    if start <= end && start < model.lines.len() {
+                        for dl in &model.lines[start..=end] {
+                            match dl.kind {
+                                DiffLineKind::Add => adds += 1,
+                                DiffLineKind::Del => dels += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Some(DiffTotals { adds, dels })
+        });
+        self.text_memo.diff_totals = Some(totals);
+        totals
     }
 
     fn corner_totals_width(&mut self) -> usize {
@@ -1045,8 +1311,9 @@ impl Session {
     }
 
     fn has_non_printables(&mut self) -> bool {
-        if let Some((ver, value)) = self.non_print_cache
+        if let Some((ver, mode, value)) = self.non_print_cache
             && ver == self.text_version
+            && mode == self.view_mode
         {
             return value;
         }
@@ -1055,7 +1322,7 @@ impl Session {
             .lines
             .iter()
             .any(|l| has_non_printable(&l.text));
-        self.non_print_cache = Some((self.text_version, value));
+        self.non_print_cache = Some((self.text_version, self.view_mode, value));
         value
     }
 
@@ -1077,15 +1344,6 @@ impl Session {
         arc
     }
 
-    pub fn display_doc(&mut self) -> Document {
-        if self.collapsed.is_empty() {
-            return self.current_doc.clone();
-        }
-        let mut out = self.current_doc.clone();
-        out.lines = self.fold_plan().display_lines.clone();
-        out
-    }
-
     fn wrap_plan(&mut self) -> Arc<WrapPlan> {
         let fold = self.fold_plan();
         let width = self.content_width();
@@ -1100,8 +1358,10 @@ impl Session {
         {
             return Arc::clone(&cache.plan);
         }
-        let plan = Arc::new(build_wrap_plan(
-            &fold.display_lines,
+        let doc = Arc::clone(&self.current_doc);
+        let plan = Arc::new(build_wrap_plan_from(
+            fold.len(),
+            |idx| fold.line(&doc.lines, idx).expect("folded line in bounds"),
             self.display_mode,
             width,
             &self.wrap_decorations,
@@ -1132,8 +1392,10 @@ impl Session {
         {
             return Arc::clone(&cache.plan);
         }
-        let plan = Arc::new(build_wrap_plan(
-            &fold.display_lines,
+        let doc = Arc::clone(&self.current_doc);
+        let plan = Arc::new(build_wrap_plan_from(
+            fold.len(),
+            |idx| fold.line(&doc.lines, idx).expect("folded line in bounds"),
             self.display_mode,
             width,
             &HashMap::new(),
@@ -1154,7 +1416,7 @@ impl Session {
         if self.wrap_lines() {
             self.wrap_plan().row_count
         } else {
-            self.fold_plan().display_lines.len()
+            self.fold_plan().len()
         }
     }
 
@@ -1172,8 +1434,9 @@ impl Session {
         let to = from + waiting;
         let back = |n: usize| if n >= to { n - waiting } else { n };
 
-        let mut doc = self.display_doc();
         let mut view = self.view();
+        let reduced_fold = Arc::new(self.fold_plan().without_display_range(from, to));
+        let doc = Arc::clone(&self.current_doc);
 
         let projected_annotations: Vec<DiffAnnotation> = view
             .diff_annotations
@@ -1201,29 +1464,34 @@ impl Session {
             })
             .collect();
 
-        doc.lines = drop_range(&doc.lines, from, to);
+        view.fold_plan = Some(Arc::clone(&reduced_fold));
         view.top = if rev.up {
             view.top
         } else {
             view.top.saturating_sub(waiting)
         };
-        view.line_numbers = view
-            .line_numbers
-            .as_ref()
-            .map(|nums| drop_range(nums, from, to));
+        if self.line_number_mode != LineNumberMode::Off {
+            let (nums, offset) = self.gutter_numbers_for_plan(&reduced_fold, view.top);
+            view.line_numbers = Some(nums);
+            view.line_numbers_offset = offset;
+        }
+        view.blame = self.blame_column_for_plan(&reduced_fold, view.top);
         view.selected = view.selected.map(|mut sel| {
             sel.start_line = back(sel.start_line);
             sel.end_line = back(sel.end_line);
             sel
         });
         view.matches = view.matches.map(|ms| {
-            ms.into_iter()
-                .filter(|m| m.line < from || m.line >= to)
-                .map(|mut m| {
-                    m.line = back(m.line);
-                    m
-                })
-                .collect()
+            Arc::new(
+                ms.iter()
+                    .copied()
+                    .filter(|m| m.line < from || m.line >= to)
+                    .map(|mut m| {
+                        m.line = back(m.line);
+                        m
+                    })
+                    .collect(),
+            )
         });
         view.expand_row = view.expand_row.map(|er| {
             if er < from {
@@ -1347,8 +1615,7 @@ impl Session {
         let end_synthetic = self.is_doc_line_collapsed(node.end_line);
         node.start_col = if start_synthetic { 0 } else { node.start_col };
         node.end_col = if end_synthetic {
-            fold.display_lines
-                .get(end_line)
+            fold.line(&self.current_doc.lines, end_line)
                 .map_or(0, |l| cp_len(&l.text))
         } else {
             node.end_col
@@ -1367,22 +1634,21 @@ impl Session {
                 line,
                 start: 0,
                 end: fold
-                    .display_lines
-                    .get(line)
+                    .line(&self.current_doc.lines, line)
                     .map_or(0, |l| cp_len(&l.text)),
             }
         }
     }
 
-    fn display_search(&mut self) -> (Vec<Match>, usize) {
+    fn display_search(&mut self) -> (Arc<Vec<Match>>, usize) {
         if self.collapsed.is_empty() {
-            return (self.matches.clone(), self.current_match);
+            return (Arc::clone(&self.matches), self.current_match);
         }
         let fold = self.fold_plan();
-        let raw_matches = self.matches.clone();
+        let raw_matches = Arc::clone(&self.matches);
         let mut matches: Vec<Match> = Vec::with_capacity(raw_matches.len());
         let mut current_match = 0usize;
-        for (source_index, raw) in raw_matches.into_iter().enumerate() {
+        for (source_index, &raw) in raw_matches.iter().enumerate() {
             let mapped = self.display_match(raw, &fold);
             let duplicate = matches
                 .last()
@@ -1394,7 +1660,27 @@ impl Session {
                 current_match = matches.len().saturating_sub(1);
             }
         }
-        (matches, current_match)
+        (Arc::new(matches), current_match)
+    }
+
+    fn deepest_section_at(nodes: &[StructureNode], line: usize) -> Option<&StructureNode> {
+        let upper = nodes.partition_point(|n| n.start_line <= line);
+        for node in nodes[..upper].iter().rev() {
+            if line < node.start_line {
+                continue;
+            }
+            if line <= node.end_line {
+                if let Some(child_sec) = Self::deepest_section_at(&node.children, line) {
+                    return Some(child_sec);
+                }
+                if node.kind == StructureKind::Section {
+                    return Some(node);
+                }
+            } else if node.kind == StructureKind::Section {
+                break;
+            }
+        }
+        None
     }
 
     fn current_file(&mut self) -> Option<String> {
@@ -1402,13 +1688,7 @@ impl Session {
             (true, Some(b)) => b.row,
             _ => self.display_row_to_doc(self.top),
         };
-        let mut section: Option<&StructureNode> = None;
-        for n in &self.current_doc.flat_structure {
-            if n.kind == StructureKind::Section && line >= n.start_line && line <= n.end_line {
-                section = Some(n);
-            }
-        }
-        if let Some(sec) = section {
+        if let Some(sec) = Self::deepest_section_at(&self.current_doc.structure, line) {
             if let Some(ref name) = sec.name {
                 return Some(name.clone());
             }
@@ -1425,11 +1705,7 @@ impl Session {
 
     fn viewport_anchor(&mut self) -> ViewportAnchor {
         let fold = self.fold_plan();
-        let mut folded_line = clamp(
-            self.top,
-            0,
-            fold.display_lines.len().saturating_sub(1),
-        );
+        let mut folded_line = clamp(self.top, 0, fold.len().saturating_sub(1));
         let mut display_col = self.left;
         if self.wrap_lines() {
             let plan = self.wrap_plan();
@@ -1463,8 +1739,7 @@ impl Session {
 
     fn anchor_source_col(&mut self, anchor: ViewportAnchor) -> usize {
         let fold = self.fold_plan();
-        fold.display_lines
-            .get(anchor.folded_line)
+        fold.line(&self.current_doc.lines, anchor.folded_line)
             .map_or(0, |line| {
                 source_column_of(line, self.display_mode, anchor.display_col)
             })
@@ -1481,8 +1756,8 @@ impl Session {
         }
     }
 
-    fn supports_expand(&mut self) -> bool {
-        self.expand_room().is_some()
+    fn supports_expand(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.supports_expand())
     }
 
     pub fn view(&mut self) -> ViewState {
@@ -1507,7 +1782,7 @@ impl Session {
             Vec::new()
         };
         diff_annotations = self.sync_wrap_decorations(&diff_annotations);
-        if !self.wrap_lines() {
+        if !self.wrap_lines() && self.left > 0 {
             let max_left = self.max_left_for(&diff_annotations);
             self.left = clamp(self.left, 0, max_left);
         }
@@ -1533,6 +1808,7 @@ impl Session {
             Some(OverlayState {
                 title: o.title.clone(),
                 lines,
+                lines_offset: 0,
                 scroll: self.overlay_scroll,
                 footer,
                 selected_line,
@@ -1542,9 +1818,15 @@ impl Session {
             None
         };
 
-        let wrap_plan = self.wrap_lines().then(|| (*self.wrap_plan()).clone());
-        let line_numbers =
-            (self.line_number_mode != LineNumberMode::Off).then(|| self.gutter_numbers());
+        let fold_plan = (!self.collapsed.is_empty()).then(|| self.fold_plan());
+        let wrap_plan = self.wrap_lines().then(|| self.wrap_plan());
+        let gutter_max_line = self.gutter_max_line();
+        let (line_numbers, line_numbers_offset) = if self.line_number_mode != LineNumberMode::Off {
+            let (nums, off) = self.gutter_numbers();
+            (Some(nums), off)
+        } else {
+            (None, 0)
+        };
         let blame = self.blame_column();
         let selected = self.display_selected();
         let input_line = match self.mode {
@@ -1604,9 +1886,12 @@ impl Session {
             color: self.color,
             is_diff: self.source.as_ref().is_some_and(|s| s.is_diff()),
             show_line_numbers: self.line_number_mode != LineNumberMode::Off,
+            fold_plan,
             wrap_mode: self.wrap_mode,
             wrap_plan,
             line_numbers,
+            line_numbers_offset,
+            gutter_max_line,
             blame,
             display_mode: self.display_mode,
             selected,
@@ -2129,7 +2414,7 @@ impl Session {
         } else if jump {
             self.jump_sel = move_pos(
                 self.jump_sel as isize,
-                self.jump_entries.len().saturating_sub(1),
+                self.jump_visible.len().saturating_sub(1),
             );
             self.scroll_jump_to_selection(self.jump_sel);
         } else if self.mode == Mode::TaskPrompt && key.name != "left" && key.name != "right" {
@@ -2177,7 +2462,7 @@ impl Session {
             return;
         }
         if self.mode == Mode::JumpList {
-            let last = self.jump_entries.len().saturating_sub(1);
+            let last = self.jump_visible.len().saturating_sub(1);
             self.jump_sel = signed_clamp((self.jump_sel as isize) + delta, last);
             self.scroll_jump_to_selection(self.jump_sel);
             return;
@@ -2196,7 +2481,7 @@ impl Session {
         self.top = clamp(self.top, 0, last);
         if self.wrap_lines() {
             self.left = 0;
-        } else {
+        } else if self.left > 0 {
             let max_l = self.max_left();
             self.left = clamp(self.left, 0, max_l);
         }
@@ -2235,11 +2520,11 @@ impl Session {
         if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
             return max_top(row_count, self.height);
         }
-        let has_trailing_empty = self
-            .fold_plan()
-            .display_lines
-            .last()
-            .is_some_and(|l| l.text.is_empty());
+        let fold = self.fold_plan();
+        let has_trailing_empty = !fold.is_empty()
+            && fold
+                .line(&self.current_doc.lines, fold.len() - 1)
+                .is_some_and(|l| l.text.is_empty());
         max_pager_top(
             diff_content_row_count(row_count, has_trailing_empty),
             self.height,
@@ -2247,6 +2532,9 @@ impl Session {
     }
 
     fn selected_node(&self) -> Option<&StructureNode> {
+        if self.flat_structure_dirty {
+            return self.selected_node_snapshot.as_ref();
+        }
         self.selected_index
             .and_then(|idx| self.current_doc.flat_structure.get(idx))
     }
@@ -2306,12 +2594,14 @@ impl Session {
     }
 
     fn select_node(&mut self, idx: usize) {
+        self.ensure_flat_structure();
         if idx >= self.current_doc.flat_structure.len() {
             return;
         }
         let viewport = self.wrap_lines().then(|| self.viewport_anchor());
         self.selected_index = Some(idx);
         let node = self.current_doc.flat_structure[idx].clone();
+        self.selected_node_snapshot = Some(node.clone());
         if let Some(vp) = viewport {
             self.restore_wrapped_anchor(vp);
         }
@@ -2339,6 +2629,7 @@ impl Session {
     }
 
     fn open_peek(&mut self, node: StructureNode, expanded: bool) {
+        self.ensure_flat_structure();
         let card = build_peek_card(
             &self.source_doc,
             &node,
@@ -2360,6 +2651,7 @@ impl Session {
     }
 
     fn expand_card(&mut self, node: &StructureNode) {
+        self.ensure_flat_structure();
         let scroll = self.overlay_scroll;
         let card = build_peek_card(&self.source_doc, node, self.semantics.as_deref(), true);
         if let Some(ref mut ov) = self.overlay {
@@ -2372,6 +2664,7 @@ impl Session {
     }
 
     fn lookup_definition(&mut self, name: &str) {
+        self.ensure_flat_structure();
         let Some(defs) = self
             .current_doc
             .definitions
@@ -2534,12 +2827,14 @@ impl Session {
     }
 
     fn jump_to_target(&mut self, target: &CardTarget) {
+        self.ensure_flat_structure();
         self.close_overlay();
         let idx = self
             .find_target_index(target)
             .or_else(|| node_at_line(&self.current_doc.flat_structure, target.dest_line));
-        self.selected_index = idx;
         let node = idx.and_then(|i| self.current_doc.flat_structure.get(i).cloned());
+        self.selected_index = idx;
+        self.selected_node_snapshot = node.clone();
         let source_col = if self.rendered_line_changes_columns(target.dest_line) {
             0
         } else {
@@ -2564,7 +2859,8 @@ impl Session {
         self.message = format!("→ line {}", target.dest_line + 1);
     }
 
-    fn resolve_target_node(&self, target: &CardTarget) -> Option<StructureNode> {
+    fn resolve_target_node(&mut self, target: &CardTarget) -> Option<StructureNode> {
+        self.ensure_flat_structure();
         let idx = self
             .find_target_index(target)
             .or_else(|| node_at_line(&self.current_doc.flat_structure, target.dest_line))?;
@@ -2588,7 +2884,11 @@ impl Session {
     }
 
     fn run_search(&mut self, jump_forward: bool) {
-        self.matches = find_matches(&self.current_doc, &self.query);
+        self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
+        self.select_match_from_viewport(jump_forward);
+    }
+
+    fn select_match_from_viewport(&mut self, jump_forward: bool) {
         if self.matches.is_empty() {
             self.current_match = 0;
             self.message = if self.query.is_empty() {
@@ -2608,10 +2908,8 @@ impl Session {
         } else {
             let anchor = top_doc - 1;
             if jump_forward {
-                self.matches
-                    .iter()
-                    .position(|m| m.line >= anchor)
-                    .unwrap_or(0)
+                let idx = self.matches.partition_point(|m| m.line < anchor);
+                if idx < self.matches.len() { idx } else { 0 }
             } else {
                 next_match_index(&self.matches, anchor, 0, false).unwrap_or(0)
             }
@@ -2630,7 +2928,7 @@ impl Session {
     }
 
     fn refresh_search_matches(&mut self) {
-        self.matches = find_matches(&self.current_doc, &self.query);
+        self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
         if self.matches.is_empty() {
             self.current_match = 0;
             return;
@@ -2664,7 +2962,8 @@ impl Session {
             return true;
         };
         if let Some(ref b) = self.buffer {
-            pol.edit_start(&b.lines, line).is_some()
+            pol.edit_start_at_revision(b.lines(), line, Some(b.revision()))
+                .is_some()
         } else {
             let lines: Vec<String> = self
                 .current_doc
@@ -2770,8 +3069,8 @@ impl Session {
             self.mode = Mode::Normal;
             self.input.clear();
             self.search_anchor = None;
-            if self.query.is_empty() {
-                self.matches.clear();
+            if self.query.is_empty() && !self.matches.is_empty() {
+                self.matches = Arc::new(Vec::new());
             }
             if self.cursor_on {
                 self.ensure_cursor_visible();
@@ -2786,9 +3085,12 @@ impl Session {
         }
         if key.name == "enter" {
             if self.mode == Mode::Search {
+                let reuse_matches = !self.input.is_empty() && self.query == self.input;
                 self.query = self.input.clone();
                 if self.search_anchor.is_some() || self.cursor_on {
                     self.place_cursor_at_match();
+                } else if reuse_matches {
+                    self.select_match_from_viewport(true);
                 } else {
                     self.run_search(true);
                 }
@@ -2985,8 +3287,13 @@ impl Session {
                     self.left = 0;
                 } else {
                     let step = self.horizontal_step();
-                    let max_l = self.max_left();
-                    self.left = clamp(self.left.saturating_sub(step), 0, max_l);
+                    let next_left = self.left.saturating_sub(step);
+                    if next_left == 0 {
+                        self.left = 0;
+                    } else {
+                        let max_l = self.max_left();
+                        self.left = clamp(next_left, 0, max_l);
+                    }
                 }
             }
             "l" => {
@@ -3053,8 +3360,11 @@ impl Session {
             "escape" => {
                 let anchor = self.wrap_lines().then(|| self.viewport_anchor());
                 self.selected_index = None;
+                self.selected_node_snapshot = None;
                 self.query.clear();
-                self.matches.clear();
+                if !self.matches.is_empty() {
+                    self.matches = Arc::new(Vec::new());
+                }
                 self.message.clear();
                 if let Some(a) = anchor {
                     self.restore_wrapped_anchor(a);
@@ -3076,8 +3386,7 @@ impl Session {
         self.display_mode = DISPLAY_MODES[(pos + 1) % DISPLAY_MODES.len()];
         let fold = self.fold_plan();
         let display_col = fold
-            .display_lines
-            .get(anchor.folded_line)
+            .line(&self.current_doc.lines, anchor.folded_line)
             .map_or(0, |line| display_column_of(line, self.display_mode, source_col));
         if self.wrap_lines() {
             self.restore_wrapped_anchor(ViewportAnchor {
@@ -3274,7 +3583,12 @@ impl Session {
             .as_ref()
             .and_then(|s| s.diff_count_contexts(&self.source_doc.text))
             .unwrap_or_default();
-        let files = Arc::new(comment_only_files(&self.source_doc.text, &contexts));
+        let files = Arc::new(match self.shared_diff_model() {
+            Some(ref model) => {
+                comment_only_files_with_model(&self.source_doc.text, model, &contexts)
+            }
+            None => comment_only_files(&self.source_doc.text, &contexts),
+        });
         self.comment_only_cache = Some((self.source_doc_version, Arc::clone(&files)));
         files
     }
@@ -3288,8 +3602,13 @@ impl Session {
                     self.left = 0;
                 } else {
                     let step = self.horizontal_step();
-                    let max_l = self.max_left();
-                    self.left = clamp(self.left.saturating_sub(step), 0, max_l);
+                    let next_left = self.left.saturating_sub(step);
+                    if next_left == 0 {
+                        self.left = 0;
+                    } else {
+                        let max_l = self.max_left();
+                        self.left = clamp(next_left, 0, max_l);
+                    }
                 }
             }
             "right" => {
@@ -3307,6 +3626,9 @@ impl Session {
 
     fn reveal_cursor(&mut self) {
         let is_editable = self.source.as_ref().is_some_and(|s| s.editable());
+        if is_editable {
+            self.ensure_buffer();
+        }
         if !is_editable || self.buffer.is_none() {
             self.message = self
                 .source
@@ -3330,6 +3652,7 @@ impl Session {
         self.wrap_mode = WrapMode::Off;
         self.cursor_on = true;
         self.selected_index = None;
+        self.selected_node_snapshot = None;
         let pictures_appear = self
             .current_doc
             .lines
@@ -3346,7 +3669,7 @@ impl Session {
         if let Some(ref mut b) = self.buffer {
             b.place(top_doc, cursor_col);
         }
-        self.seed_highlighter();
+        self.highlighter = None;
         self.ensure_cursor_visible();
 
         let mut changes: Vec<&str> = Vec::new();
@@ -3379,22 +3702,6 @@ impl Session {
         }
         self.collapsed.clear();
         self.mark_fold_changed();
-    }
-
-    fn seed_highlighter(&mut self) {
-        let Some(ref source) = self.source else {
-            self.highlighter = None;
-            return;
-        };
-        let Some(ref buffer) = self.buffer else {
-            self.highlighter = None;
-            return;
-        };
-        self.highlighter = source.create_highlighter(
-            &buffer.text(),
-            Some(&self.current_doc.lines),
-            Some(buffer.line_ending_provenance()),
-        );
     }
 
     fn handle_edit_key(&mut self, key: &Key) {
@@ -3532,6 +3839,14 @@ impl Session {
                 self.cursor_on = false;
                 self.reparse(false);
                 self.ensure_cursor_visible();
+                self.highlighter = None;
+                if self
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|b| !b.dirty() && b.kill_ring.is_empty())
+                {
+                    self.buffer = None;
+                }
                 return;
             }
             "ctrl-s" => {
@@ -3704,7 +4019,7 @@ impl Session {
                 let (line, col, line_len) = {
                     let b = self.buffer.as_ref().expect("buffer exists");
                     (
-                        b.lines.get(b.row).cloned().unwrap_or_default(),
+                        b.lines().get(b.row).cloned().unwrap_or_default(),
                         b.col,
                         b.current_line_length(),
                     )
@@ -3778,7 +4093,7 @@ impl Session {
         let Some(ref mut b) = self.buffer else {
             return;
         };
-        let Some(line) = b.lines.get(b.row) else {
+        let Some(line) = b.lines().get(b.row) else {
             return;
         };
         if !line.starts_with(' ') {
@@ -3810,7 +4125,7 @@ impl Session {
         let Some(ref mut b) = self.buffer else {
             return;
         };
-        let chars: Vec<char> = b.lines[b.row].chars().collect();
+        let chars: Vec<char> = b.lines()[b.row].chars().collect();
         let l_end = logical_end.min(chars.len());
         let transport = if l_end < chars.len() { "\r" } else { "" };
         let split = b.col.min(l_end);
@@ -3836,10 +4151,11 @@ impl Session {
         let Some(ref b) = self.buffer else {
             return false;
         };
-        b.lines
+        b.lines()
             .get(b.row)
             .is_some_and(|line| line.starts_with('-'))
-            && pol.region_kind(&b.lines, b.row) == Some(EditRegionKind::Removed)
+            && pol.region_kind_at_revision(b.lines(), b.row, Some(b.revision()))
+                == Some(EditRegionKind::Removed)
     }
 
     fn resurrect_removed_line(&mut self) -> bool {
@@ -3849,7 +4165,7 @@ impl Session {
         let target_row = self.buffer.as_ref().expect("checked").row;
         let parsed = self.parsed_hunk_at(target_row);
         let hunk_header = parsed.as_ref().map(|p| p.hunk.header_line);
-        let line = self.buffer.as_ref().expect("checked").lines[target_row].clone();
+        let line = self.buffer.as_ref().expect("checked").lines()[target_row].clone();
         let old_has_utf8_bom = parsed
             .as_ref()
             .and_then(|p| p.model.lines.get(target_row))
@@ -3862,7 +4178,7 @@ impl Session {
             .and_then(|s| s.policy())
             .and_then(|pol| {
                 let b = self.buffer.as_ref().expect("checked");
-                pol.has_utf8_bom(&b.lines, target_row)
+                pol.has_utf8_bom_at_revision(b.lines(), target_row, Some(b.revision()))
             })
             == Some(true);
         let carries_new_utf8_bom = new_has_utf8_bom
@@ -3906,11 +4222,11 @@ impl Session {
             if let Some(bom_row) = new_side_bom {
                 let carrier_row =
                     bom_row + usize::from(!(context || bom_row < target_row));
-                let carrier = b.lines.get(carrier_row).cloned();
+                let carrier = b.lines().get(carrier_row).cloned();
                 if let Some(ref c) = carrier {
                     if c.starts_with('+') {
                         let stripped: String = c.chars().skip(2).collect();
-                        b.lines[carrier_row] = format!("+{stripped}");
+                        b.set_line(carrier_row, format!("+{stripped}"));
                     } else if c.starts_with(' ') {
                         let cur_row = b.row;
                         let cur_col = b.col;
@@ -3945,8 +4261,8 @@ impl Session {
         if Some(b.row) != self.split_row || b.row == 0 {
             return;
         }
-        let cur = b.lines.get(b.row);
-        let above = b.lines.get(b.row - 1);
+        let cur = b.lines().get(b.row);
+        let above = b.lines().get(b.row - 1);
         if let (Some(cur), Some(above)) = (cur, above)
             && cur.starts_with('+')
             && above.starts_with('-')
@@ -3967,7 +4283,7 @@ impl Session {
     fn parsed_hunk_at(&self, row: usize) -> Option<ParsedHunk> {
         let b = self.buffer.as_ref()?;
         if let Some(pol) = self.source.as_ref().and_then(|s| s.policy())
-            && let Some(ph) = pol.hunk_at(&b.lines, row)
+            && let Some(ph) = pol.hunk_at(b.lines(), row)
         {
             return Some(ph);
         }
@@ -3993,7 +4309,7 @@ impl Session {
             };
             if matches!(dl.kind, DiffLineKind::Ctx | DiffLineKind::Add)
                 && dl.new_line == Some(0)
-                && b.lines
+                && b.lines()
                     .get(row)
                     .is_some_and(|line| line.chars().nth(1) == Some('\u{FEFF}'))
             {
@@ -4042,7 +4358,7 @@ impl Session {
         let Some(ref mut b) = self.buffer else {
             return false;
         };
-        adjust_hunk_header_counts(&mut b.lines, header, old_delta, new_delta)
+        adjust_hunk_header_counts(b.lines_mut(), header, old_delta, new_delta)
     }
 
     fn edit_start(&self) -> Option<usize> {
@@ -4050,7 +4366,7 @@ impl Session {
             return Some(0);
         };
         let b = self.buffer.as_ref()?;
-        pol.edit_start(&b.lines, b.row)
+        pol.edit_start_at_revision(b.lines(), b.row, Some(b.revision()))
     }
 
     fn current_logical_line_end(&self) -> usize {
@@ -4063,9 +4379,9 @@ impl Session {
         let Some(ref b) = self.buffer else {
             return 0;
         };
-        let line = b.lines.get(row).map_or("", String::as_str);
+        let line = b.lines().get(row).map_or("", String::as_str);
         let physical_end = cp_len(line);
-        let ordinary_end = if line.ends_with('\r') && row + 1 < b.lines.len() {
+        let ordinary_end = if line.ends_with('\r') && row + 1 < b.lines().len() {
             physical_end.saturating_sub(1)
         } else {
             physical_end
@@ -4073,7 +4389,7 @@ impl Session {
         let end = self
             .source
             .as_ref()
-            .and_then(|s| s.logical_end(&b.lines, row))
+            .and_then(|s| s.logical_end_at_revision(b.lines(), row, Some(b.revision())))
             .unwrap_or(ordinary_end);
         clamp(end, 0, physical_end)
     }
@@ -4082,15 +4398,15 @@ impl Session {
         let Some(ref b) = self.buffer else {
             return "";
         };
-        if b.row + 1 < b.lines.len() {
-            return if b.lines[b.row].ends_with('\r') {
+        if b.row + 1 < b.lines().len() {
+            return if b.lines()[b.row].ends_with('\r') {
                 "\r"
             } else {
                 ""
             };
         }
         if b.row > 0 {
-            return if b.lines[b.row - 1].ends_with('\r') {
+            return if b.lines()[b.row - 1].ends_with('\r') {
                 "\r"
             } else {
                 ""
@@ -4104,7 +4420,9 @@ impl Session {
         let Some(ref mut b) = self.buffer else {
             return;
         };
-        if b.col >= logical_end && logical_end < b.current_line_length() && b.row + 1 < b.lines.len()
+        if b.col >= logical_end
+            && logical_end < b.current_line_length()
+            && b.row + 1 < b.lines().len()
         {
             let next_row = b.row + 1;
             b.place(next_row, 0);
@@ -4130,7 +4448,8 @@ impl Session {
         let Some(ref b) = self.buffer else {
             return false;
         };
-        pol.region_kind(&b.lines, b.row) == Some(EditRegionKind::Message)
+        pol.region_kind_at_revision(b.lines(), b.row, Some(b.revision()))
+            == Some(EditRegionKind::Message)
     }
 
     fn allow_edit(&mut self, multiline: bool, split: bool) -> bool {
@@ -4245,7 +4564,7 @@ impl Session {
         let marker = self
             .buffer
             .as_ref()
-            .and_then(|b| b.lines.get(row))
+            .and_then(|b| b.lines().get(row))
             .and_then(|l| l.chars().next());
         let context = marker == Some(' ')
             && self
@@ -4254,7 +4573,7 @@ impl Session {
                 .and_then(|s| s.policy())
                 .and_then(|pol| {
                     let b = self.buffer.as_ref().expect("checked");
-                    pol.region_kind(&b.lines, row)
+                    pol.region_kind_at_revision(b.lines(), row, Some(b.revision()))
                 })
                 == Some(EditRegionKind::Hunk);
         let parsed = self.parsed_hunk_at(row);
@@ -4266,8 +4585,8 @@ impl Session {
         self.transfer_protected_prefix(marker_len, parsed.as_ref());
         if context {
             if let Some(ref mut b) = self.buffer {
-                let tail = b.lines[row][1..].to_owned();
-                b.lines[row] = format!("-{tail}");
+                let tail = b.lines()[row][1..].to_owned();
+                b.set_line(row, format!("-{tail}"));
                 b.place(row, 1);
             }
             self.adjust_hunk_counts(0, -1, hunk_header);
@@ -4306,7 +4625,7 @@ impl Session {
         let Some(ref mut b) = self.buffer else {
             return;
         };
-        let chars: Vec<char> = b.lines[b.row].chars().collect();
+        let chars: Vec<char> = b.lines()[b.row].chars().collect();
         let end = marker_len.min(chars.len());
         if end <= 1 {
             return;
@@ -4322,7 +4641,7 @@ impl Session {
             if !matches!(dl.kind, DiffLineKind::Ctx | DiffLineKind::Add) {
                 continue;
             }
-            let Some(target_line) = b.lines.get(row) else {
+            let Some(target_line) = b.lines().get(row) else {
                 continue;
             };
             let marker_width = usize::from(
@@ -4330,7 +4649,7 @@ impl Session {
             );
             let body: String = target_line.chars().skip(marker_width).collect();
             if dl.kind == DiffLineKind::Add {
-                b.lines[row] = format!("+{prefix}{body}");
+                b.set_line(row, format!("+{prefix}{body}"));
             } else {
                 let cur_row = b.row;
                 let cur_col = b.col;
@@ -4408,7 +4727,8 @@ impl Session {
         if let (Some(pol), Some(b)) = (
             self.source.as_ref().and_then(|s| s.policy()),
             self.buffer.as_ref(),
-        ) && let Some(msg) = pol.not_editable_message(&b.lines, b.row)
+        ) && let Some(msg) =
+            pol.not_editable_message_at_revision(b.lines(), b.row, Some(b.revision()))
         {
             return msg;
         }
@@ -4421,21 +4741,25 @@ impl Session {
     }
 
     fn after_edit(&mut self) {
+        self.initial_source_unchanged = false;
+        self.highlight_progress = None;
         self.selected_index = None;
+        self.selected_node_snapshot = None;
         self.collapse_unchanged_pair();
         self.clamp_to_logical_line();
         if self.source.is_some() && self.buffer.is_some() {
             let text = self.buffer.as_ref().expect("checked").text();
             if let Some(lines) = self.live_highlight(&text) {
-                let mut updated = self.source_doc.clone();
-                updated.text = text;
+                let mut updated = (*self.source_doc).clone();
+                updated.text = Arc::from(text);
                 updated.lines = lines;
                 self.source_doc_version += 1;
                 if let Some(ref sem) = self.semantics {
-                    sem.notify_text_changed(&updated.text);
+                    sem.notify_text_changed(updated.text.as_ref());
                 }
-                self.source_doc = updated.clone();
-                self.show_document(updated);
+                let updated_arc = Arc::new(updated);
+                self.source_doc = Arc::clone(&updated_arc);
+                self.show_document(updated_arc);
                 self.needs_reparse = true;
             } else {
                 let parsed = {
@@ -4685,6 +5009,11 @@ impl Session {
     }
 
     fn live_highlight(&mut self, text: &str) -> Option<Vec<Line>> {
+        if self.highlighter.is_none() {
+            self.highlighter = self.source.as_ref().and_then(|s| {
+                s.create_highlighter(&self.source_doc.text, Some(&self.source_doc.lines), None)
+            });
+        }
         if let Some(ref mut hl) = self.highlighter {
             return Some(hl.update(text).to_vec());
         }
@@ -4692,20 +5021,23 @@ impl Session {
     }
 
     pub fn reparse(&mut self, force: bool) {
-        if self.source.is_none() || self.buffer.is_none() || !(self.needs_reparse || force) {
+        if self.source.is_none() || !(self.needs_reparse || force) {
             return;
         }
         let selected = self.selected_node().cloned();
         let parsed = {
             let source = self.source.as_ref().expect("checked");
-            let buffer = self.buffer.as_ref().expect("checked");
-            let text = buffer.text();
-            let chosen = if text == self.source_doc.text {
-                self.source_doc.text.as_str()
+            if let Some(ref buffer) = self.buffer {
+                let text = buffer.text();
+                let chosen: &str = if same_str(&text, &self.source_doc.text) {
+                    &self.source_doc.text
+                } else {
+                    text.as_str()
+                };
+                source.parse(chosen, Some(buffer.line_ending_provenance()))
             } else {
-                text.as_str()
-            };
-            source.parse(chosen, Some(buffer.line_ending_provenance()))
+                source.parse(&self.source_doc.text, None)
+            }
         };
         self.set_source_document(parsed);
         self.reselect(selected.as_ref(), |line| line);
@@ -4713,11 +5045,7 @@ impl Session {
         if self.mode == Mode::JumpList {
             self.rebuild_jump_entries();
         }
-        if self.cursor_on {
-            self.seed_highlighter();
-        } else {
-            self.highlighter = None;
-        }
+        self.highlighter = None;
         self.clamp_scroll();
         if self.cursor_on {
             self.ensure_cursor_visible();
@@ -4756,7 +5084,7 @@ impl Session {
         let cw = self.content_width();
         let folded = self.doc_to_folded(row);
         let fold = self.fold_plan();
-        let (disp_col, last) = match fold.display_lines.get(folded) {
+        let (disp_col, last) = match fold.line(&self.current_doc.lines, folded) {
             Some(line) => {
                 let c = display_column_of(line, self.display_mode, col);
                 let l = c.max(
@@ -4771,8 +5099,10 @@ impl Session {
         } else if last >= self.left + cw {
             self.left = (last + 1).saturating_sub(cw);
         }
-        let max_l = self.max_left();
-        self.left = clamp(self.left, 0, max_l);
+        if self.left > 0 {
+            let max_l = self.max_left();
+            self.left = clamp(self.left, 0, max_l);
+        }
     }
 
     fn content_width(&mut self) -> usize {
@@ -4819,9 +5149,8 @@ impl Session {
         {
             return width;
         }
-        let width = fold
-            .display_lines
-            .iter()
+        let width = (0..fold.len())
+            .filter_map(|i| fold.line(&self.current_doc.lines, i))
             .map(|l| display_width(l, self.display_mode))
             .max()
             .unwrap_or(0);
@@ -4864,12 +5193,13 @@ impl Session {
         let content_width = self.content_width();
         let mut width = self.max_display_width().saturating_sub(content_width);
         let fold = self.fold_plan();
+        let doc = Arc::clone(&self.current_doc);
         let mut constrained: HashSet<usize> = annotations.iter().map(|a| a.line).collect();
         if self.corner_totals_width() > 0 {
             constrained.insert(0);
         }
         for line_idx in constrained {
-            if let Some(line) = fold.display_lines.get(line_idx) {
+            if let Some(line) = fold.line(&doc.lines, line_idx) {
                 let avail = self.line_content_width(line_idx, annotations, content_width);
                 width = width.max(display_width(line, self.display_mode).saturating_sub(avail));
             }
@@ -4902,11 +5232,16 @@ impl Session {
             return;
         }
         let leading = width.saturating_sub(1).min(4);
-        let max_l = self.max_left();
-        self.left = clamp(col.saturating_sub(leading), 0, max_l);
+        let target_left = col.saturating_sub(leading);
+        if target_left == 0 {
+            self.left = 0;
+        } else {
+            let max_l = self.max_left();
+            self.left = clamp(target_left, 0, max_l);
+        }
     }
 
-    fn has_diff_margin(&mut self) -> bool {
+    fn has_diff_margin(&self) -> bool {
         !self.cursor_on && self.supports_expand()
     }
 
@@ -4930,91 +5265,151 @@ impl Session {
         self.message = format!("Line numbers: {label}");
     }
 
-    fn gutter_width(&mut self) -> usize {
-        if self.line_number_mode == LineNumberMode::Off {
-            return 0;
+    fn gutter_max_line(&mut self) -> Option<usize> {
+        match self.line_number_mode {
+            LineNumberMode::Off => None,
+            LineNumberMode::Input => Some(self.current_doc.lines.len()),
+            LineNumberMode::File => {
+                if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
+                    return Some(self.current_doc.lines.len());
+                }
+                if let Some(max_num) = self.text_memo.file_gutter_max {
+                    return Some(max_num);
+                }
+                let mut best = 0usize;
+                if let Some(model) = self.shared_diff_model() {
+                    for file in &model.files {
+                        for h in &file.hunks {
+                            if h.new_count > 0 {
+                                best = best.max(h.new_start + h.new_count - 1);
+                            }
+                        }
+                    }
+                }
+                for &(start, end) in self.commit_message_ranges().iter() {
+                    best = best.max(end.saturating_sub(start) + 1);
+                }
+                self.text_memo.file_gutter_max = Some(best);
+                Some(best)
+            }
         }
-        let max_num = self
-            .gutter_numbers()
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0);
+    }
+
+    fn gutter_width(&mut self) -> usize {
+        let Some(max_num) = self.gutter_max_line() else {
+            return 0;
+        };
         (max_num.max(1).to_string().len() + 1).max(4)
     }
 
-    fn gutter_numbers(&mut self) -> Vec<Option<usize>> {
-        let plan = self.fold_plan();
-        let rows = plan.display_lines.len();
-        let file_nums = if self.line_number_mode == LineNumberMode::File {
-            self.file_line_numbers()
+    fn commit_message_ranges(&mut self) -> Arc<Vec<(usize, usize)>> {
+        if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
+            return Arc::new(Vec::new());
+        }
+        if let Some(ref ranges) = self.text_memo.commit_msg_ranges {
+            return Arc::clone(ranges);
+        }
+        let messages = if let Some(model) = self.shared_diff_model() {
+            find_commit_messages_for_diff(&self.current_doc.text, None, &model)
         } else {
-            None
+            let texts: Vec<&str> = self
+                .current_doc
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect();
+            find_commit_messages(&texts)
         };
-        (0..rows)
+        let arc = Arc::new(messages.into_iter().map(|m| (m.start, m.end)).collect());
+        self.text_memo.commit_msg_ranges = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn visible_folded_range(&mut self, plan: &FoldPlan, top: usize) -> (usize, usize) {
+        if plan.is_empty() {
+            return (0, 0);
+        }
+        if self.wrap_lines() {
+            let wrap = self.wrap_plan();
+            if wrap.row_count == 0 {
+                return (0, 0);
+            }
+            let first_row = clamp(top, 0, wrap.row_count.saturating_sub(1));
+            let last_row = clamp(
+                top + self.content_rows() - 1,
+                0,
+                wrap.row_count.saturating_sub(1),
+            );
+            let first_line = wrapped_row_at(&wrap, first_row).map_or(0, |r| r.line);
+            let last_line = wrapped_row_at(&wrap, last_row)
+                .map_or(plan.len().saturating_sub(1), |r| r.line);
+            let start = first_line.min(plan.len());
+            let end = (last_line + 1).min(plan.len()).max(start);
+            (start, end)
+        } else {
+            let start = top.min(plan.len());
+            let end = (top + self.content_rows()).min(plan.len()).max(start);
+            (start, end)
+        }
+    }
+
+    fn gutter_numbers(&mut self) -> (Vec<Option<usize>>, usize) {
+        let plan = self.fold_plan();
+        self.gutter_numbers_for_plan(&plan, self.top)
+    }
+
+    fn gutter_numbers_for_plan(
+        &mut self,
+        plan: &FoldPlan,
+        top: usize,
+    ) -> (Vec<Option<usize>>, usize) {
+        let (first_line, end_line) = self.visible_folded_range(plan, top);
+        if first_line >= end_line {
+            return (Vec::new(), first_line);
+        }
+        if self.line_number_mode != LineNumberMode::File {
+            let nums = (first_line..end_line)
+                .map(|r| Some(plan.display_to_doc(r) + 1))
+                .collect();
+            return (nums, first_line);
+        }
+        if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
+            let nums = (first_line..end_line)
+                .map(|r| Some(plan.display_to_doc(r) + 1))
+                .collect();
+            return (nums, first_line);
+        }
+        let model = self.shared_diff_model();
+        let msg_ranges = self.commit_message_ranges();
+        let nums = (first_line..end_line)
             .map(|r| {
                 let doc_line = plan.display_to_doc(r);
-                match file_nums {
-                    Some(ref nums) => nums.get(doc_line).copied().flatten(),
-                    None => Some(doc_line + 1),
+                let mi = msg_ranges.partition_point(|&(start, _)| start <= doc_line);
+                if let Some(&(start, end)) = mi.checked_sub(1).and_then(|i| msg_ranges.get(i))
+                    && doc_line <= end
+                {
+                    return Some(doc_line - start + 1);
                 }
+                model
+                    .as_ref()
+                    .and_then(|m| m.lines.get(doc_line))
+                    .and_then(|dl| dl.new_line.map(|nl| nl + 1))
             })
-            .collect()
-    }
-
-    fn file_line_numbers(&mut self) -> Option<Arc<Vec<Option<usize>>>> {
-        if let Some((ver, ref cached)) = self.file_line_cache
-            && ver == self.text_version
-        {
-            return cached.clone();
-        }
-        let computed = self.compute_file_line_numbers().map(Arc::new);
-        self.file_line_cache = Some((self.text_version, computed.clone()));
-        computed
-    }
-
-    fn compute_file_line_numbers(&self) -> Option<Vec<Option<usize>>> {
-        if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
-            return None;
-        }
-        let texts: Vec<&str> = self
-            .current_doc
-            .lines
-            .iter()
-            .map(|l| l.text.as_str())
             .collect();
-        let mut out = vec![None; texts.len()];
-        if let Some(model) = parse_diff(&self.current_doc.text) {
-            for (i, dl) in model.lines.iter().enumerate() {
-                if i >= out.len() {
-                    break;
-                }
-                if let Some(nl) = dl.new_line {
-                    out[i] = Some(nl + 1);
-                }
-            }
-        }
-        for m in find_commit_messages(&texts) {
-            for (offset, slot) in out
-                .iter_mut()
-                .skip(m.start)
-                .take(m.end.saturating_sub(m.start) + 1)
-                .enumerate()
-            {
-                *slot = Some(offset + 1);
-            }
-        }
-        Some(out)
+        (nums, first_line)
     }
 
     fn toggle_blame(&mut self) {
-        if !self.blame_on
-            && !self
-                .blame_targets_cached()
-                .is_some_and(|targets| targets.iter().any(Option::is_some))
-        {
-            self.message = "No line here can be blamed".to_owned();
-            return;
+        let mut precomputed_in_view: Option<bool> = None;
+        if !self.blame_on {
+            let (can, in_view) = self.can_blame_any_line_with_view();
+            if !can {
+                self.message = "No line here can be blamed".to_owned();
+                return;
+            }
+            if !self.wrap_lines() {
+                precomputed_in_view = in_view;
+            }
         }
         let anchor = self.wrap_lines().then(|| self.viewport_anchor());
         self.blame_on = !self.blame_on;
@@ -5025,11 +5420,14 @@ impl Session {
         self.message = if !self.blame_on {
             "Blame off".to_owned()
         } else if shown {
-            if self
-                .blame_targets_in_view()
-                .iter()
-                .any(Option::is_some)
-            {
+            let has_in_view = precomputed_in_view.unwrap_or_else(|| {
+                let plan = self.fold_plan();
+                self.blame_targets_in_view_for_plan(&plan, self.top)
+                    .0
+                    .iter()
+                    .any(Option::is_some)
+            });
+            if has_in_view {
                 "Blame on".to_owned()
             } else {
                 "Blame on; no line in view can be blamed".to_owned()
@@ -5050,66 +5448,208 @@ impl Session {
                 .source
                 .as_ref()
                 .is_some_and(|s| s.render_line_topology() != RenderLineTopology::Independent);
-        topology_ok && self.blame_targets_cached().is_some()
+        topology_ok && self.can_blame_any_line()
     }
 
-    fn blame_targets_cached(&mut self) -> Option<Arc<Vec<Option<BlameTarget>>>> {
-        let source = self.source.as_ref()?;
-        if let Some(ref cache) = self.blame_target_cache
-            && cache.source_version == self.source_version
-            && cache.source_doc_version == self.source_doc_version
-            && cache.baseline_version == self.baseline_version
-        {
-            return cache.targets.clone();
+    fn can_blame_any_line(&mut self) -> bool {
+        self.can_blame_any_line_with_view().0
+    }
+
+    fn can_blame_any_line_with_view(&mut self) -> (bool, Option<bool>) {
+        if self.source.is_none() {
+            return (false, Some(false));
         }
-        let text = self.source_doc.text.as_str();
-        let baseline = self
-            .buffer
-            .as_ref()
-            .map_or(text, |b| b.baseline());
-        let targets = source.blame_targets(text, baseline).map(Arc::new);
-        self.blame_target_cache = Some(BlameTargetCache {
-            source_version: self.source_version,
-            source_doc_version: self.source_doc_version,
-            baseline_version: self.baseline_version,
-            targets: targets.clone(),
-        });
-        targets
+        if let Some((sv, sdv, bv, can)) = self.can_blame_cache
+            && sv == self.source_version
+            && sdv == self.source_doc_version
+            && bv == self.baseline_version
+        {
+            return (can, None);
+        }
+        let plan = self.fold_plan();
+        let in_view = self
+            .blame_targets_in_view_for_plan(&plan, self.top)
+            .0
+            .iter()
+            .any(Option::is_some);
+        let can = in_view || self.probe_blameable_line_in_document();
+        self.can_blame_cache = Some((
+            self.source_version,
+            self.source_doc_version,
+            self.baseline_version,
+            can,
+        ));
+        (can, Some(in_view))
+    }
+
+    fn probe_blameable_line_in_document(&mut self) -> bool {
+        let is_diff = self.source.as_ref().is_some_and(|s| s.is_diff());
+        let has_path = self.source.as_ref().is_some_and(|s| s.path().is_some());
+        if !is_diff {
+            let Some(ref source) = self.source else {
+                return false;
+            };
+            let (text, baseline) = self.source_text_and_baseline();
+            if has_path {
+                return !self.source_doc.lines.is_empty()
+                    && source
+                        .blame_targets_for_lines(text, baseline, &[0])
+                        .iter()
+                        .any(Option::is_some);
+            }
+            return source
+                .blame_targets(text, baseline)
+                .is_some_and(|ts| ts.iter().any(Option::is_some));
+        }
+
+        let headers = self.commit_headers();
+        let commit_ranges = self.commit_message_ranges();
+        if !headers.is_empty() || !commit_ranges.is_empty() {
+            let mut commit_candidates = Vec::with_capacity(headers.len() + commit_ranges.len());
+            for h in headers.iter() {
+                commit_candidates.push(h.line);
+            }
+            for &(start, _) in commit_ranges.iter() {
+                commit_candidates.push(start);
+            }
+            commit_candidates.sort_unstable();
+            commit_candidates.dedup();
+            let (text, baseline) = self.source_text_and_baseline();
+            if let Some(ref source) = self.source {
+                for chunk in commit_candidates.chunks(8) {
+                    if source
+                        .blame_targets_for_lines(text, baseline, chunk)
+                        .iter()
+                        .any(Option::is_some)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if let Some(model) = self.shared_diff_model() {
+            let Some(ref source) = self.source else {
+                return false;
+            };
+            let (text, baseline) = self.source_text_and_baseline();
+            let mut small_batch = Vec::with_capacity(8);
+            for file in &model.files {
+                for hunk in &file.hunks {
+                    let body_start = hunk.header_line + 1;
+                    let body_end = hunk.end_line.min(model.lines.len().saturating_sub(1));
+                    if body_start <= body_end {
+                        let mut saw_old = false;
+                        let mut saw_new = false;
+                        for line in body_start..=body_end {
+                            if let Some(dl) = model.lines.get(line) {
+                                if !saw_old && dl.old_line.is_some() {
+                                    small_batch.push(line);
+                                    saw_old = true;
+                                }
+                                if !saw_new && dl.new_line.is_some() {
+                                    if small_batch.last().copied() != Some(line) {
+                                        small_batch.push(line);
+                                    }
+                                    saw_new = true;
+                                }
+                                if saw_old && saw_new {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if small_batch.len() >= 8 {
+                        if source
+                            .blame_targets_for_lines(text, baseline, &small_batch)
+                            .iter()
+                            .any(Option::is_some)
+                        {
+                            return true;
+                        }
+                        small_batch.clear();
+                    }
+                }
+            }
+            if !small_batch.is_empty()
+                && source
+                    .blame_targets_for_lines(text, baseline, &small_batch)
+                    .iter()
+                    .any(Option::is_some)
+            {
+                return true;
+            }
+            false
+        } else if let Some(ref source) = self.source {
+            let (text, baseline) = self.source_text_and_baseline();
+            source
+                .blame_targets(text, baseline)
+                .is_some_and(|ts| ts.iter().any(Option::is_some))
+        } else {
+            false
+        }
     }
 
     fn blame_column(&mut self) -> Option<BlameView> {
+        let plan = self.fold_plan();
+        self.blame_column_for_plan(&plan, self.top)
+    }
+
+    fn blame_column_for_plan(&mut self, plan: &FoldPlan, top: usize) -> Option<BlameView> {
         if !self.blame_shown() {
             return None;
         }
-        let targets = self.blame_targets_in_view();
+        let (targets, offset) = self.blame_targets_in_view_for_plan(plan, top);
         let lines: Vec<Option<BlameLine>> = targets
             .into_iter()
             .map(|target| target.and_then(|t| self.blame_for(&t)))
             .collect();
         Some(BlameView {
             lines,
+            offset,
             now: (self.now)(),
         })
     }
 
-    fn blame_targets_in_view(&mut self) -> Vec<Option<BlameTarget>> {
-        let Some(targets) = self.blame_targets_cached() else {
-            return Vec::new();
-        };
-        let top_doc = self.display_row_to_doc(self.top);
-        let first = self.doc_to_folded(top_doc);
-        let bot_doc = self.display_row_to_doc(self.top + self.content_rows() - 1);
-        let last = self.doc_to_folded(bot_doc);
-        let plan = self.fold_plan();
-        (0..plan.display_lines.len())
-            .map(|row| {
-                if row >= first && row <= last {
-                    targets.get(plan.display_to_doc(row)).cloned().flatten()
-                } else {
-                    None
+    fn blame_targets_in_view_for_plan(
+        &mut self,
+        plan: &FoldPlan,
+        top: usize,
+    ) -> (Vec<Option<BlameTarget>>, usize) {
+        let (first_line, end_line) = self.visible_folded_range(plan, top);
+        if self.source.is_none() || first_line >= end_line {
+            return (Vec::new(), first_line);
+        }
+        let files = (!self.collapsed.is_empty()).then(|| self.fold_files());
+        let span = end_line - first_line;
+        let mut out = vec![None; span];
+        let mut queried_slots = Vec::with_capacity(span);
+        let mut queried_doc_lines = Vec::with_capacity(span);
+        for (slot, row) in (first_line..end_line).enumerate() {
+            let doc_line = plan.display_to_doc(row);
+            if let Some(ref files) = files {
+                let idx = files.partition_point(|f| f.header_line <= doc_line);
+                let is_collapsed = idx.checked_sub(1).is_some_and(|i| {
+                    let f = &files[i];
+                    doc_line <= f.end_line && self.collapsed.contains(&f.index)
+                });
+                if is_collapsed {
+                    continue;
                 }
-            })
-            .collect()
+            }
+            queried_slots.push(slot);
+            queried_doc_lines.push(doc_line);
+        }
+        if !queried_doc_lines.is_empty() {
+            let (text, baseline) = self.source_text_and_baseline();
+            if let Some(ref source) = self.source {
+                let resolved = source.blame_targets_for_lines(text, baseline, &queried_doc_lines);
+                for (slot, target) in queried_slots.into_iter().zip(resolved) {
+                    out[slot] = target;
+                }
+            }
+        }
+        (out, first_line)
     }
 
     fn blame_for(&mut self, target: &BlameTarget) -> Option<BlameLine> {
@@ -5198,20 +5738,28 @@ impl Session {
     }
 
     fn request_save(&mut self, target: Option<SaveTarget>) -> bool {
+        let Some(ref source_check) = self.source else {
+            self.message = "Nothing to save.".to_owned();
+            return false;
+        };
+        if !source_check.editable() {
+            self.message = source_check
+                .reason()
+                .unwrap_or("This view is read-only.")
+                .to_owned();
+            return false;
+        }
+        if !self.is_dirty() {
+            self.message = "Saved 0 files".to_owned();
+            return true;
+        }
+        self.ensure_buffer();
         let (Some(source), Some(buffer)) = (self.source.as_ref(), self.buffer.as_mut()) else {
             self.message = "Nothing to save.".to_owned();
             return false;
         };
-        if !source.editable() {
-            self.message = source.reason().unwrap_or("This view is read-only.").to_owned();
-            return false;
-        }
         let baseline = buffer.baseline().to_owned();
         let current = buffer.text();
-        if !buffer.dirty() {
-            self.message = "Saved 0 files".to_owned();
-            return true;
-        }
         let amend = source.pending_amend(&baseline, &current);
         if amend.is_some() && target.is_none() {
             self.mode = Mode::AmendPrompt;
@@ -5237,16 +5785,17 @@ impl Session {
         ) {
             Ok(msg) => {
                 self.message = msg;
+                self.initial_source_unchanged = false;
                 let saved_baseline = source.baseline_after_save(&baseline, &current, options);
                 buffer.set_baseline(saved_baseline);
                 self.baseline_version += 1;
                 self.blames.clear();
                 self.blame_failures.clear();
-                self.blame_target_cache = None;
-                self.room_cache = None;
+                self.can_blame_cache = None;
+                self.hunk_room_cache = None;
                 if let Some(refreshed) = source.line_ending_provenance(&current) {
                     let retained = buffer.line_ending_provenance().to_vec();
-                    let merged: Vec<Option<LineEndingProvenance>> = (0..buffer.lines.len())
+                    let merged: Vec<Option<LineEndingProvenance>> = (0..buffer.lines().len())
                         .map(|i| {
                             refreshed
                                 .get(i)
@@ -5589,7 +6138,7 @@ impl Session {
         };
         if self.mode == Mode::FilePicker && line < self.picker_entries.len() {
             self.picker_sel = line;
-        } else if self.mode == Mode::JumpList && line < self.jump_entries.len() {
+        } else if self.mode == Mode::JumpList && line < self.jump_visible.len() {
             self.jump_sel = line;
             self.scroll_jump_to_selection(line);
         } else {
@@ -5622,8 +6171,8 @@ impl Session {
         before_button_action: Option<&mut dyn FnMut(PushedFrame)>,
     ) {
         self.dialog_focus = (dialog.fields.len() + index) as isize;
-        let doc = self.display_doc();
         let mut view = self.view();
+        let doc = Arc::clone(&self.current_doc);
         let mut pushed_dialog = dialog.clone();
         pushed_dialog.focus = Some(index);
         pushed_dialog.field_focus = None;
@@ -5802,6 +6351,7 @@ impl Session {
     }
 
     fn perform_revert(&mut self, scope: RevertScope) {
+        self.ensure_buffer();
         let Some(result) = (match (self.source.as_ref(), self.buffer.as_ref()) {
             (Some(source), Some(buffer)) => source.revert(
                 buffer.baseline(),
@@ -5832,6 +6382,7 @@ impl Session {
                 endings.as_deref().unwrap_or(&[]),
             );
         }
+        self.initial_source_unchanged = false;
         self.split_row = None;
         self.snap_cursor_to_editable();
         if let (Some(source), Some(buffer)) = (self.source.as_ref(), self.buffer.as_ref()) {
@@ -5839,9 +6390,7 @@ impl Session {
             self.set_source_document(parsed);
         }
         self.needs_reparse = false;
-        if self.cursor_on {
-            self.seed_highlighter();
-        }
+        self.highlighter = None;
         self.clamp_scroll();
         self.ensure_cursor_visible();
         self.message = match scope {
@@ -5857,14 +6406,23 @@ impl Session {
         let Some(ref mut b) = self.buffer else {
             return;
         };
-        while b.row + 1 < b.lines.len() && pol.edit_start(&b.lines, b.row).is_none() {
+        while b.row + 1 < b.lines().len()
+            && pol
+                .edit_start_at_revision(b.lines(), b.row, Some(b.revision()))
+                .is_none()
+        {
             let next_row = b.row + 1;
             b.place(next_row, 0);
         }
     }
 
     fn perform_expand(&mut self) {
-        if !self.supports_expand() || self.buffer.is_none() {
+        if !self.supports_expand() {
+            self.message = "Expanding context isn't available here.".to_owned();
+            return;
+        }
+        self.ensure_buffer();
+        if self.buffer.is_none() {
             self.message = "Expanding context isn't available here.".to_owned();
             return;
         }
@@ -5969,6 +6527,8 @@ impl Session {
             self.baseline_version += 1;
             b.set_text(&r.text, r.cursor_line, col, &line_endings);
         }
+        self.initial_source_unchanged = false;
+        self.highlight_progress = None;
         self.split_row = None;
         if let (Some(source), Some(buffer)) = (self.source.as_ref(), self.buffer.as_ref()) {
             let parsed = source.parse(&r.text, Some(buffer.line_ending_provenance()));
@@ -5981,7 +6541,7 @@ impl Session {
         self.expansion_layout_cache = None;
 
         if self.cursor_on {
-            self.seed_highlighter();
+            self.highlighter = None;
             self.clamp_scroll();
             self.ensure_cursor_visible();
             self.report_reveal(&r);
@@ -6073,12 +6633,16 @@ impl Session {
         let Some(node) = node else {
             return;
         };
+        self.ensure_flat_structure();
         let start_line = moved(node.start_line);
         self.selected_index = self.current_doc.flat_structure.iter().position(|n| {
             n.start_line == start_line
                 && n.kind == node.kind
                 && (node.kind == StructureKind::Hunk || n.label == node.label)
         });
+        self.selected_node_snapshot = self
+            .selected_index
+            .and_then(|idx| self.current_doc.flat_structure.get(idx).cloned());
     }
 
     fn node_on_screen_with_layout(
@@ -6087,12 +6651,7 @@ impl Session {
         plan: Option<&WrapPlan>,
         top: usize,
     ) -> bool {
-        let in_hidden_file = self.fold_files().iter().any(|f| {
-            self.collapsed.contains(&f.index)
-                && node.start_line > f.header_line
-                && node.start_line <= f.end_line
-        });
-        if in_hidden_file {
+        if self.is_doc_line_hidden_body(node.start_line) {
             return false;
         }
         self.node_end_row_with_plan(node, plan) >= top
@@ -6129,38 +6688,28 @@ impl Session {
         (Some(base), base_top)
     }
 
-    fn expand_room(&mut self) -> Option<Arc<HashMap<usize, HunkRoom>>> {
-        if let Some((ver, ref cached)) = self.room_cache
-            && ver == self.text_version
-        {
-            return cached.clone();
+    fn hunk_room_at(&mut self, hunk_start_line: usize) -> Option<HunkRoom> {
+        if !self.supports_expand() {
+            return None;
+        }
+        let needs_reset = self
+            .hunk_room_cache
+            .as_ref()
+            .is_none_or(|(tv, bv, _)| *tv != self.text_version || *bv != self.baseline_version);
+        if needs_reset {
+            self.hunk_room_cache =
+                Some((self.text_version, self.baseline_version, HashMap::new()));
+        }
+        let (_, _, map) = self.hunk_room_cache.as_mut().expect("initialized");
+        if let Some(&cached) = map.get(&hunk_start_line) {
+            return cached;
         }
         let room = self
             .source
             .as_ref()
-            .and_then(|s| s.expand_room(&self.current_doc.text))
-            .map(Arc::new);
-        self.room_cache = Some((self.text_version, room.clone()));
+            .and_then(|s| s.expand_room_at(&self.current_doc.text, hunk_start_line));
+        map.insert(hunk_start_line, room);
         room
-    }
-
-    fn diff_metadata_lines(&mut self) -> Arc<Vec<usize>> {
-        if let Some((ver, ref lines)) = self.diff_metadata_cache
-            && ver == self.text_version
-        {
-            return Arc::clone(lines);
-        }
-        let mut lines = Vec::new();
-        if let Some(model) = parse_diff(&self.current_doc.text) {
-            for (line, dl) in model.lines.iter().enumerate() {
-                if matches!(dl.kind, DiffLineKind::Meta | DiffLineKind::Hunk) {
-                    lines.push(line);
-                }
-            }
-        }
-        let arc = Arc::new(lines);
-        self.diff_metadata_cache = Some((self.text_version, Arc::clone(&arc)));
-        arc
     }
 
     fn adjacent_diff_metadata_line(&mut self, expand: Option<&ExpandOffer>) -> Option<usize> {
@@ -6171,8 +6720,12 @@ impl Session {
         } else {
             expand.line + 1
         };
-        let meta = self.diff_metadata_lines();
-        meta.binary_search(&line).ok().map(|_| line)
+        let model = self.shared_diff_model()?;
+        matches!(
+            model.lines.get(line).map(|l| l.kind),
+            Some(DiffLineKind::Meta | DiffLineKind::Hunk)
+        )
+        .then_some(line)
     }
 
     fn display_adjacent_diff_metadata_rows(&mut self, expand: Option<&ExpandOffer>) -> Vec<usize> {
@@ -6223,45 +6776,81 @@ impl Session {
     }
 
     fn sync_wrap_decorations(&mut self, annotations: &[DiffAnnotation]) -> Vec<DiffAnnotation> {
+        if !self.wrap_lines() {
+            if !self.wrap_decoration_key.is_empty() {
+                self.wrap_decorations.clear();
+                self.wrap_decoration_key.clear();
+                self.wrap_plan_cache = None;
+            }
+            return annotations.to_vec();
+        }
         let mut visible = annotations.to_vec();
-        let base_top = if self.wrap_lines() {
-            self.expansion_layout().1
+        let (tentative_decs, tentative_key) = self.wrap_decoration_state(&visible);
+        let has_metadata = visible
+            .iter()
+            .any(|a| a.kind == DiffAnnotationKind::DiffMetadata);
+        if tentative_key == self.wrap_decoration_key && !has_metadata {
+            return visible;
+        }
+        let base_top = self.expansion_layout().1;
+        let a = self.viewport_anchor();
+        let cw = self.content_width();
+        let active_mode = self.active_wrap_mode();
+        let tentative_plan: Arc<WrapPlan> = if tentative_key == self.wrap_decoration_key
+            && let Some(ref cache) = self.wrap_plan_cache
+            && cache.text_version == self.text_version
+            && cache.fold_version == self.fold_version
+            && cache.mode == self.display_mode
+            && cache.wrap_mode == active_mode
+            && cache.width == cw
+        {
+            Arc::clone(&cache.plan)
         } else {
-            0
-        };
-        let anchor = self.wrap_lines().then(|| self.viewport_anchor());
-        if let Some(a) = anchor {
-            let (tentative_decs, _) = self.wrap_decoration_state(&visible);
             let fold = self.fold_plan();
-            let cw = self.content_width();
-            let plan = build_wrap_plan(
-                &fold.display_lines,
+            let doc = Arc::clone(&self.current_doc);
+            Arc::new(build_wrap_plan_from(
+                fold.len(),
+                |idx| fold.line(&doc.lines, idx).expect("folded line in bounds"),
                 self.display_mode,
                 cw,
                 &tentative_decs,
-                self.active_wrap_mode(),
-            );
-            let top = self.wrapped_top_for_anchor(a, &plan);
-            visible = self.metadata_with_visible_triangle(&visible, &plan, top);
-        }
-        let (decs, key) = self.wrap_decoration_state(&visible);
+                active_mode,
+            ))
+        };
+        let top = self.wrapped_top_for_anchor(a, &tentative_plan);
+        visible = self.metadata_with_visible_triangle(&visible, &tentative_plan, top);
+        let (decs, key) = if visible.len() == annotations.len() {
+            (tentative_decs, tentative_key.clone())
+        } else {
+            self.wrap_decoration_state(&visible)
+        };
         if key == self.wrap_decoration_key {
             return visible;
         }
         self.wrap_decorations = decs;
-        self.wrap_decoration_key = key;
-        self.wrap_plan_cache = None;
-        if let Some(a) = anchor {
-            self.restore_wrapped_anchor(a);
-            let decorated_plan = self.wrap_plan();
-            let base_plan = self.base_wrap_plan();
-            self.expansion_layout_cache = Some(ExpansionLayoutCache {
-                decorated_plan,
-                decorated_top: self.top,
-                base_plan,
-                base_top,
+        self.wrap_decoration_key = key.clone();
+        if key == tentative_key {
+            self.wrap_plan_cache = Some(WrapPlanCache {
+                text_version: self.text_version,
+                fold_version: self.fold_version,
+                mode: self.display_mode,
+                wrap_mode: active_mode,
+                width: cw,
+                decorations: key,
+                plan: tentative_plan,
             });
+        } else {
+            self.wrap_plan_cache = None;
         }
+        self.restore_wrapped_anchor(a);
+        let decorated_plan = self.wrap_plan();
+        let base_plan = self.base_wrap_plan();
+        self.expansion_layout_cache = Some(ExpansionLayoutCache {
+            decorated_plan,
+            decorated_top: self.top,
+            base_plan,
+            base_top,
+        });
         visible
     }
 
@@ -6318,8 +6907,8 @@ impl Session {
         };
         let metadata_label_line = if self.wrap_lines() {
             let fold = self.fold_plan();
-            labeled_diff_metadata_line(
-                &fold.display_lines,
+            labeled_diff_metadata_line_with(
+                |idx| fold.line(&self.current_doc.lines, idx),
                 self.display_mode,
                 content_width,
                 annotations,
@@ -6362,44 +6951,104 @@ impl Session {
         (decorations, key)
     }
 
-    fn hunks(&mut self) -> Arc<Vec<StructureNode>> {
-        if let Some((ver, ref hunks)) = self.hunk_cache
-            && ver == self.doc_version
-        {
-            return Arc::clone(hunks);
+    fn visible_hunk_spans(&mut self, min_doc: usize, max_doc: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if let Some(model) = self.shared_diff_model() {
+            let first_file = model.files.partition_point(|f| f.end_line < min_doc);
+            for (rel_idx, file) in model.files[first_file..].iter().enumerate() {
+                let file_index = first_file + rel_idx;
+                if file.header_line > max_doc {
+                    break;
+                }
+                if self.collapsed.contains(&file_index) {
+                    continue;
+                }
+                let first_hunk = file.hunks.partition_point(|h| h.end_line < min_doc);
+                for hunk in &file.hunks[first_hunk..] {
+                    if hunk.header_line > max_doc {
+                        break;
+                    }
+                    out.push((hunk.header_line, hunk.end_line));
+                }
+            }
+            return out;
         }
-        let hunks = Arc::new(
-            self.current_doc
-                .flat_structure
-                .iter()
-                .filter(|n| n.kind == StructureKind::Hunk)
-                .cloned()
-                .collect(),
-        );
-        self.hunk_cache = Some((self.doc_version, Arc::clone(&hunks)));
-        hunks
+
+        let structure = &self.current_doc.structure;
+        let first_sec = structure.partition_point(|n| n.end_line < min_doc);
+        let mut raw = Vec::new();
+        for node in &structure[first_sec..] {
+            if node.start_line > max_doc {
+                break;
+            }
+            if node.kind == StructureKind::Hunk {
+                raw.push((node.start_line, node.end_line));
+            } else {
+                let first_child = node.children.partition_point(|c| c.end_line < min_doc);
+                for child in &node.children[first_child..] {
+                    if child.start_line > max_doc {
+                        break;
+                    }
+                    if child.kind == StructureKind::Hunk {
+                        raw.push((child.start_line, child.end_line));
+                    }
+                }
+            }
+        }
+        for (start, end) in raw {
+            if !self.is_doc_line_hidden_body(start) {
+                out.push((start, end));
+            }
+        }
+        out
     }
 
     fn visible_edges(&mut self, plan: Option<&WrapPlan>, top: usize) -> Vec<ExpandEdge> {
-        let Some(room) = self.expand_room() else {
+        if !self.supports_expand() {
             return Vec::new();
-        };
+        }
+        let fold = self.fold_plan();
+        if fold.is_empty() {
+            return Vec::new();
+        }
         let rows = self.content_rows();
+        let (first_folded, last_folded) = match plan {
+            Some(p) => {
+                if p.row_count == 0 || top >= p.row_count {
+                    return Vec::new();
+                }
+                let first = wrapped_row_at(p, top).map_or(0, |r| r.line);
+                let last_row = clamp(top + rows - 1, 0, p.row_count.saturating_sub(1));
+                let last =
+                    wrapped_row_at(p, last_row).map_or(fold.len().saturating_sub(1), |r| r.line);
+                (first, last)
+            }
+            None => {
+                if top >= fold.len() {
+                    return Vec::new();
+                }
+                (top, (top + rows - 1).min(fold.len() - 1))
+            }
+        };
+        let min_doc = fold.display_to_doc(first_folded);
+        let max_doc = fold.display_to_doc(last_folded);
+        let candidates = self.visible_hunk_spans(min_doc, max_doc);
         let on_screen = |r: usize| r >= top && r < top + rows;
-        let hunks = self.hunks();
         let mut out = Vec::new();
-        for h in hunks.iter() {
-            if !self.node_on_screen_with_layout(h, plan, top) {
+        for (hunk_start, hunk_end) in candidates {
+            let start_row = self.doc_to_display_with_plan(hunk_start, 0, plan);
+            let end_row = self.doc_to_display_end_with_plan(hunk_end, plan);
+            if end_row < top || start_row >= top + rows {
                 continue;
             }
-            let Some(&r) = room.get(&h.start_line) else {
+            let Some(r) = self.hunk_room_at(hunk_start) else {
                 continue;
             };
-            let first_body_line = h.start_line + 1;
-            let has_body = first_body_line <= h.end_line;
+            let first_body_line = hunk_start + 1;
+            let has_body = first_body_line <= hunk_end;
             let pairs = [
-                (h.start_line, has_body.then_some(first_body_line), true),
-                (h.end_line, has_body.then_some(h.end_line), false),
+                (hunk_start, has_body.then_some(first_body_line), true),
+                (hunk_end, has_body.then_some(hunk_end), false),
             ];
             for (line, marker_line, up) in pairs {
                 let aim_row = self.doc_to_display_end_with_plan(line, plan);
@@ -6410,6 +7059,8 @@ impl Session {
                         marker_line,
                         aim_row,
                         line,
+                        hunk_start,
+                        hunk_end,
                         up,
                         room: r,
                     });
@@ -6427,19 +7078,11 @@ impl Session {
             return None;
         }
         let sel = self.selected_node().cloned();
-        let hunks = self.hunks();
         let own: Vec<ExpandEdge> = match sel {
             Some(ref s) if self.node_on_screen_with_layout(s, plan, top) => edges
                 .iter()
                 .copied()
-                .filter(|e| {
-                    hunks.iter().any(|h| {
-                        h.start_line <= e.line
-                            && e.line <= h.end_line
-                            && s.start_line >= h.start_line
-                            && s.start_line <= h.end_line
-                    })
-                })
+                .filter(|e| s.start_line >= e.hunk_start && s.start_line <= e.hunk_end)
                 .collect(),
             _ => Vec::new(),
         };
@@ -6694,16 +7337,18 @@ impl Session {
         let parsed = new_source.parse(&text, Some(buffer.line_ending_provenance()));
 
         self.source = Some(new_source);
+        self.initial_source_unchanged = false;
         self.source_version += 1;
         self.baseline_version += 1;
-        self.text_version += 1;
+        self.bump_text_version();
         self.highlight_progress = None;
         self.buffer = Some(buffer);
         self.split_row = None;
         self.highlighter = None;
         self.blames.clear();
         self.blame_failures.clear();
-        self.blame_target_cache = None;
+        self.can_blame_cache = None;
+        self.hunk_room_cache = None;
         self.clear_folds();
         self.set_source_document(parsed);
         if let Some(ref sem) = self.semantics {
@@ -6714,8 +7359,13 @@ impl Session {
         self.cursor_on = false;
         self.close_overlay();
         self.selected_index = None;
+        self.selected_node_snapshot = None;
+        self.jump_all.clear();
+        self.jump_entries_key = None;
         self.query.clear();
-        self.matches.clear();
+        if !self.matches.is_empty() {
+            self.matches = Arc::new(Vec::new());
+        }
         self.current_match = 0;
         self.top = 0;
         self.left = 0;
@@ -6756,6 +7406,7 @@ impl Session {
         OverlayState {
             title: format!("Open file — {name}"),
             lines,
+            lines_offset: 0,
             scroll: self.overlay_scroll,
             footer: "↑/↓ select · enter open · ⌫ up · esc cancel".to_owned(),
             selected_line: (!self.picker_entries.is_empty()).then_some(self.picker_sel),
@@ -6767,29 +7418,137 @@ impl Session {
         if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
             return Arc::new(Vec::new());
         }
-        if let Some((ver, ref headers)) = self.commit_header_cache
-            && ver == self.text_version
-        {
+        if let Some(ref headers) = self.text_memo.commit_headers {
             return Arc::clone(headers);
         }
-        let texts: Vec<&str> = self
-            .current_doc
-            .lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect();
-        let headers = Arc::new(find_commit_headers(&texts));
-        self.commit_header_cache = Some((self.text_version, Arc::clone(&headers)));
+        let headers = Arc::new(if let Some(model) = self.shared_diff_model() {
+            find_commit_headers_for_diff(&self.current_doc.text, None, &model)
+        } else {
+            let texts: Vec<&str> = self
+                .current_doc
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect();
+            find_commit_headers(&texts)
+        });
+        self.text_memo.commit_headers = Some(Arc::clone(&headers));
         headers
     }
 
+    fn commit_subjects(&mut self) -> Arc<HashMap<String, String>> {
+        if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
+            return Arc::new(HashMap::new());
+        }
+        if let Some(ref subjects) = self.text_memo.commit_subjects {
+            return Arc::clone(subjects);
+        }
+        let subjects = Arc::new(if let Some(model) = self.shared_diff_model() {
+            commit_subjects_for_diff(&self.current_doc.text, None, &model)
+        } else {
+            let texts: Vec<&str> = self
+                .current_doc
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect();
+            commit_subjects(&texts)
+        });
+        self.text_memo.commit_subjects = Some(Arc::clone(&subjects));
+        subjects
+    }
+
+    fn current_jump_entries_key(&self) -> (u64, u64, u64, DiffCountMode, bool) {
+        let doc_key = if self.jump_count_mode == DiffCountMode::Comments {
+            self.source_doc_version
+        } else {
+            0
+        };
+        (
+            self.text_version,
+            doc_key,
+            self.fold_version,
+            self.jump_count_mode,
+            self.jump_by_net_change,
+        )
+    }
+
+    fn sync_jump_entries(&mut self) {
+        if !self.source.as_ref().is_some_and(|s| s.is_diff()) {
+            self.jump_all.clear();
+            self.jump_entries_key = None;
+            return;
+        }
+        let expected = self.current_jump_entries_key();
+        if self.jump_entries_key == Some(expected) && !self.jump_all.is_empty() {
+            return;
+        }
+        if let Some((tv, dk, _fv, mode, net)) = self.jump_entries_key
+            && !self.jump_all.is_empty()
+            && (tv, dk, mode, net) == (expected.0, expected.1, expected.3, expected.4)
+        {
+            self.update_jump_collapsed_in_place();
+            self.jump_entries_key = Some(expected);
+            return;
+        }
+        self.jump_all = self.build_jump_entries();
+        self.jump_entries_key = if self.jump_all.is_empty() {
+            None
+        } else {
+            Some(expected)
+        };
+    }
+
+    fn update_jump_collapsed_in_place(&mut self) {
+        let mut idx = 0;
+        while idx < self.jump_all.len() {
+            match &mut self.jump_all[idx].kind {
+                JumpEntryKind::File {
+                    file_index,
+                    collapsed,
+                    ..
+                } => {
+                    *collapsed = self.collapsed.contains(file_index);
+                    idx += 1;
+                }
+                JumpEntryKind::Commit { .. } => {
+                    let commit_idx = idx;
+                    idx += 1;
+                    let mut saw_file = false;
+                    let mut all_collapsed = true;
+                    while idx < self.jump_all.len() {
+                        let JumpEntryKind::File {
+                            file_index,
+                            collapsed,
+                            ..
+                        } = &mut self.jump_all[idx].kind
+                        else {
+                            break;
+                        };
+                        saw_file = true;
+                        let is_col = self.collapsed.contains(file_index);
+                        *collapsed = is_col;
+                        if !is_col {
+                            all_collapsed = false;
+                        }
+                        idx += 1;
+                    }
+                    if let JumpEntryKind::Commit { collapsed, .. } =
+                        &mut self.jump_all[commit_idx].kind
+                    {
+                        *collapsed = saw_file && all_collapsed;
+                    }
+                }
+            }
+        }
+    }
+
     fn open_jump_list(&mut self) {
-        let entries = self.build_jump_entries();
-        if entries.is_empty() {
+        self.sync_jump_entries();
+        if self.jump_all.is_empty() {
             self.message = "The jump list is only available in a diff view.".to_owned();
             return;
         }
-        self.jump_all = entries;
         self.jump_filter.clear();
         self.jump_searching = false;
         self.overlay_scroll = 0;
@@ -6806,14 +7565,8 @@ impl Session {
         let counts = self.jump_diff_counts();
         let headers = self.commit_headers();
         let files = self.fold_files();
-        let texts: Vec<&str> = self
-            .current_doc
-            .lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect();
-        let subjects = commit_subjects(&texts);
-        let total_lines = texts.len();
+        let subjects = self.commit_subjects();
+        let total_lines = self.current_doc.lines.len();
 
         let counts_of = |file: &DiffFileRange| -> DiffLineCounts {
             counts
@@ -6826,7 +7579,7 @@ impl Session {
                 })
         };
 
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(files.len() + headers.len());
         let by_net_change = self.jump_by_net_change;
         let collapsed = &self.collapsed;
         let push_files = |group: Vec<&DiffFileRange>, out: &mut Vec<JumpEntry>| {
@@ -6835,55 +7588,75 @@ impl Session {
                 ordered.sort_by(|a, b| compare_net_change(counts_of(a), counts_of(b)));
             }
             for file in ordered {
+                let file_counts = counts_of(file);
+                let is_collapsed = collapsed.contains(&file.index);
                 out.push(JumpEntry {
                     line: file.header_line,
                     end_line: file.end_line,
-                    display: file_jump_line(
-                        file,
-                        collapsed.contains(&file.index),
-                        counts_of(file),
-                    ),
-                    filter_text: file.path.to_lowercase(),
+                    filter_text: if file.path.is_ascii() {
+                        file.path.to_ascii_lowercase()
+                    } else {
+                        file.path.to_lowercase()
+                    },
                     name: file.path.clone(),
                     file_index: Some(file.index),
+                    kind: JumpEntryKind::File {
+                        file_index: file.index,
+                        counts: file_counts,
+                        collapsed: is_collapsed,
+                    },
                 });
             }
         };
 
         let first_commit_line = headers.first().map_or(usize::MAX, |h| h.line);
-        let leading: Vec<&DiffFileRange> = files
-            .iter()
-            .filter(|f| f.header_line < first_commit_line)
-            .collect();
+        let first_commit_file = files.partition_point(|f| f.header_line < first_commit_line);
+        let leading: Vec<&DiffFileRange> = files[..first_commit_file].iter().collect();
         push_files(leading, &mut entries);
 
+        let mut file_cursor = first_commit_file;
         for (index, header) in headers.iter().enumerate() {
             let end_line = headers
                 .get(index + 1)
                 .map_or(total_lines, |h| h.line)
                 .saturating_sub(1);
-            let commit_files: Vec<&DiffFileRange> = files
-                .iter()
-                .filter(|f| f.header_line > header.line && f.header_line <= end_line)
-                .collect();
+            while file_cursor < files.len() && files[file_cursor].header_line <= header.line {
+                file_cursor += 1;
+            }
+            let group_start = file_cursor;
+            while file_cursor < files.len() && files[file_cursor].header_line <= end_line {
+                file_cursor += 1;
+            }
+            let commit_files: Vec<&DiffFileRange> =
+                files[group_start..file_cursor].iter().collect();
             let subject = subjects.get(&header.sha).map_or("", String::as_str);
             let short: String = header.sha.chars().take(9).collect();
-            let commit_counts: Vec<DiffLineCounts> =
-                commit_files.iter().map(|f| counts_of(f)).collect();
-            let all_collapsed = !commit_files.is_empty()
-                && commit_files.iter().all(|f| collapsed.contains(&f.index));
+            let mut commit_adds = 0usize;
+            let mut commit_dels = 0usize;
+            let mut all_collapsed = !commit_files.is_empty();
+            for f in &commit_files {
+                let c = counts_of(f);
+                commit_adds += c.adds;
+                commit_dels += c.dels;
+                if !collapsed.contains(&f.index) {
+                    all_collapsed = false;
+                }
+            }
             entries.push(JumpEntry {
                 line: header.line,
                 end_line,
-                display: commit_jump_line(
-                    &short,
-                    subject,
-                    sum_diff_line_counts(&commit_counts),
-                    all_collapsed,
-                ),
                 filter_text: format!("commit {} {subject}", header.sha).to_lowercase(),
                 name: format!("commit {short}"),
                 file_index: None,
+                kind: JumpEntryKind::Commit {
+                    short_sha: short,
+                    subject: subject.to_owned(),
+                    counts: DiffLineCounts {
+                        adds: commit_adds,
+                        dels: commit_dels,
+                    },
+                    collapsed: all_collapsed,
+                },
             });
             push_files(commit_files, &mut entries);
         }
@@ -6892,34 +7665,44 @@ impl Session {
 
     fn refresh_jump(&mut self) {
         let filter = self.jump_filter.to_lowercase();
-        self.jump_entries = if filter.is_empty() {
-            self.jump_all.clone()
+        self.jump_visible.clear();
+        if filter.is_empty() {
+            self.jump_visible.extend(0..self.jump_all.len());
         } else {
-            self.jump_all
-                .iter()
-                .filter(|e| e.filter_text.contains(&filter))
-                .cloned()
-                .collect()
-        };
+            for (idx, entry) in self.jump_all.iter().enumerate() {
+                if entry.filter_text.contains(&filter) {
+                    self.jump_visible.push(idx);
+                }
+            }
+        }
+        let counts = self.jump_diff_counts();
+        let mut adds = 0usize;
+        let mut dels = 0usize;
+        for (index, c) in counts.files.iter().enumerate() {
+            if !self.collapsed.contains(&index) {
+                adds += c.adds;
+                dels += c.dels;
+            }
+        }
+        self.jump_shown_counts = DiffLineCounts { adds, dels };
         self.jump_sel = clamp(
             self.jump_sel,
             0,
-            self.jump_entries.len().saturating_sub(1),
+            self.jump_visible.len().saturating_sub(1),
         );
         self.scroll_jump_to_selection(self.jump_sel);
     }
 
     fn jump_entry_at_viewport(&mut self) -> usize {
         let line = self.display_row_to_doc(self.top);
-        let mut best: Option<usize> = None;
-        for (i, entry) in self.jump_entries.iter().enumerate() {
-            if entry.line <= line
-                && best.is_none_or(|b| entry.line > self.jump_entries[b].line)
-            {
-                best = Some(i);
+        let mut best: Option<(usize, usize)> = None;
+        for (vis_idx, &all_idx) in self.jump_visible.iter().enumerate() {
+            let entry_line = self.jump_all[all_idx].line;
+            if entry_line <= line && best.is_none_or(|(_, best_line)| entry_line > best_line) {
+                best = Some((vis_idx, entry_line));
             }
         }
-        best.unwrap_or(0)
+        best.map_or(0, |(idx, _)| idx)
     }
 
     fn handle_jump_list(&mut self, key: &Key) {
@@ -7013,16 +7796,18 @@ impl Session {
     }
 
     fn toggle_jump_file(&mut self) {
-        let Some(entry) = self.jump_entries.get(self.jump_sel).cloned() else {
+        let Some(&all_idx) = self.jump_visible.get(self.jump_sel) else {
             return;
         };
-        match entry.file_index {
+        let (line, end_line, file_index, name) = {
+            let e = &self.jump_all[all_idx];
+            (e.line, e.end_line, e.file_index, e.name.clone())
+        };
+        match file_index {
             None => {
-                let start = entry.line;
-                let end = entry.end_line;
                 self.toggle_file_category(
-                    |file| file.header_line > start && file.header_line <= end,
-                    &entry.name,
+                    |file| file.header_line > line && file.header_line <= end_line,
+                    &name,
                 );
             }
             Some(file_idx) => {
@@ -7039,39 +7824,52 @@ impl Session {
     fn step_header(&mut self, key: &str) {
         let commits = key == "<" || key == ">";
         let forward = key == ">" || key == ".";
-        let in_list = self.mode == Mode::JumpList;
-        let positions: Vec<usize> = if in_list {
-            self.jump_entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| (entry.file_index.is_none() == commits).then_some(index))
-                .collect()
-        } else {
-            let doc_lines: Vec<usize> = if commits {
-                self.commit_headers().iter().map(|h| h.line).collect()
+        if self.mode == Mode::JumpList {
+            let target = if forward {
+                ((self.jump_sel + 1)..self.jump_visible.len())
+                    .find(|&pos| self.jump_all[self.jump_visible[pos]].file_index.is_none() == commits)
             } else {
-                self.fold_files().iter().map(|f| f.header_line).collect()
+                (0..self.jump_sel)
+                    .rev()
+                    .find(|&pos| self.jump_all[self.jump_visible[pos]].file_index.is_none() == commits)
             };
-            doc_lines
-                .into_iter()
-                .map(|line| self.doc_to_display(line, 0))
-                .collect()
-        };
-        let current = if in_list { self.jump_sel } else { self.top };
-        let target = if forward {
-            positions.into_iter().find(|&pos| pos > current)
-        } else {
-            positions.into_iter().rev().find(|&pos| pos < current)
-        };
-        let Some(target) = target else {
+            if let Some(target) = target {
+                self.jump_sel = target;
+                self.scroll_jump_to_selection(target);
+            }
             return;
-        };
-        if in_list {
-            self.jump_sel = target;
-            self.scroll_jump_to_selection(target);
+        }
+
+        let current = self.top;
+        let target_doc_line = if commits {
+            let headers = self.commit_headers();
+            self.step_to_header_line(&headers, |h| h.line, current, forward)
         } else {
-            let doc_line = self.display_row_to_doc(target);
+            let files = self.fold_files();
+            self.step_to_header_line(&files, |f| f.header_line, current, forward)
+        };
+        if let Some(doc_line) = target_doc_line {
             self.jump_to_header(doc_line);
+        }
+    }
+
+    fn step_to_header_line<T>(
+        &mut self,
+        items: &[T],
+        line_of: impl Fn(&T) -> usize,
+        current: usize,
+        forward: bool,
+    ) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        if forward {
+            let idx =
+                items.partition_point(|item| self.doc_to_display(line_of(item), 0) <= current);
+            items.get(idx).map(line_of)
+        } else {
+            let idx = items.partition_point(|item| self.doc_to_display(line_of(item), 0) < current);
+            idx.checked_sub(1).and_then(|i| items.get(i).map(line_of))
         }
     }
 
@@ -7079,19 +7877,26 @@ impl Session {
         self.scroll_list_to_selection(selection);
         let inner_height = overlay_box(self.width, self.height).inner_h;
         if inner_height > 0
-            && !self.jump_entries.is_empty()
-            && selection + 1 == self.jump_entries.len()
+            && !self.jump_visible.is_empty()
+            && selection + 1 == self.jump_visible.len()
         {
-            self.overlay_scroll = (self.jump_entries.len() + 3).saturating_sub(inner_height);
+            self.overlay_scroll = (self.jump_visible.len() + 3).saturating_sub(inner_height);
         }
     }
 
     fn rebuild_jump_entries(&mut self) {
-        let selected_line = self.jump_entries.get(self.jump_sel).map(|e| e.line);
-        self.jump_all = self.build_jump_entries();
+        let selected_line = self
+            .jump_visible
+            .get(self.jump_sel)
+            .and_then(|&idx| self.jump_all.get(idx))
+            .map(|e| e.line);
+        self.sync_jump_entries();
         self.refresh_jump();
         if let Some(sel_line) = selected_line
-            && let Some(index) = self.jump_entries.iter().position(|e| e.line == sel_line)
+            && let Some(index) = self
+                .jump_visible
+                .iter()
+                .position(|&idx| self.jump_all[idx].line == sel_line)
         {
             self.jump_sel = index;
             self.scroll_jump_to_selection(index);
@@ -7121,57 +7926,101 @@ impl Session {
         } else {
             None
         };
-        let counts = Arc::new(diff_counts(
-            &self.source_doc.text,
-            &self.source_doc.lines,
-            self.jump_count_mode,
-            contexts.as_deref(),
-        ));
+        let counts = Arc::new(if let Some(model) = self.shared_diff_model() {
+            diff_counts_with_model(
+                &self.source_doc.text,
+                &model,
+                &self.source_doc.lines,
+                self.jump_count_mode,
+                contexts.as_deref(),
+            )
+        } else {
+            diff_counts(
+                &self.source_doc.text,
+                &self.source_doc.lines,
+                self.jump_count_mode,
+                contexts.as_deref(),
+            )
+        });
         self.jump_count_cache =
             Some((self.source_doc_version, self.jump_count_mode, Arc::clone(&counts)));
         counts
     }
 
     fn activate_jump(&mut self) {
-        let Some(entry) = self.jump_entries.get(self.jump_sel).cloned() else {
+        let Some(&all_idx) = self.jump_visible.get(self.jump_sel) else {
             return;
+        };
+        let (line, name) = {
+            let e = &self.jump_all[all_idx];
+            (e.line, e.name.clone())
         };
         self.mode = Mode::Normal;
         self.overlay_scroll = 0;
-        self.jump_to_header(entry.line);
-        self.message = format!("Jumped to {}", entry.name);
+        self.jump_to_header(line);
+        self.message = format!("Jumped to {name}");
     }
 
     fn jump_to_header(&mut self, doc_line: usize) {
         self.selected_index = None;
+        self.selected_node_snapshot = None;
         self.may_pass_end = true;
         self.top = self.doc_to_display(doc_line, 0);
         self.left = 0;
     }
 
     fn jump_overlay(&mut self) -> OverlayState {
-        let mut lines: Vec<Line> = self.jump_entries.iter().map(|e| e.display.clone()).collect();
-        if lines.is_empty() {
-            let text = "(no matches)";
-            lines.push(Line::with_spans(
-                text,
-                vec![Span::simple(0, text, TokenClass::Comment)],
-            ));
-        }
         let counts = self.jump_diff_counts();
-        let shown_counts: Vec<DiffLineCounts> = counts
-            .files
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &c)| (!self.collapsed.contains(&index)).then_some(c))
-            .collect();
-        let shown = sum_diff_line_counts(&shown_counts);
-        lines.push(Line::with_spans(String::new(), Vec::new()));
-        lines.push(jump_count_mode_line(
-            self.jump_count_mode,
-            self.jump_by_net_change,
-        ));
-        lines.push(jump_count_summary_line(counts.totals, shown));
+        let files = self.fold_files();
+        let entry_rows = self.jump_visible.len().max(1);
+        let total_lines = entry_rows + 3;
+        let start = self.overlay_scroll.min(total_lines);
+        let end = (self.overlay_scroll + self.height.max(1))
+            .min(total_lines)
+            .max(start);
+
+        let mut lines = Vec::with_capacity(end - start);
+        for row_idx in start..end {
+            if self.jump_visible.is_empty() && row_idx == 0 {
+                let text = "(no matches)";
+                lines.push(Line::with_spans(
+                    text,
+                    vec![Span::simple(0, text, TokenClass::Comment)],
+                ));
+            } else if row_idx < self.jump_visible.len() {
+                let entry = &self.jump_all[self.jump_visible[row_idx]];
+                let line = match &entry.kind {
+                    JumpEntryKind::File {
+                        file_index,
+                        counts: file_counts,
+                        collapsed,
+                    } => match files.get(*file_index) {
+                        Some(file) => file_jump_line(file, *collapsed, *file_counts),
+                        None => Line::plain(entry.name.clone()),
+                    },
+                    JumpEntryKind::Commit {
+                        short_sha,
+                        subject,
+                        counts: commit_counts,
+                        collapsed,
+                    } => commit_jump_line(short_sha, subject, *commit_counts, *collapsed),
+                };
+                lines.push(line);
+            } else if row_idx == entry_rows {
+                lines.push(Line::with_spans(String::new(), Vec::new()));
+            } else if row_idx == entry_rows + 1 {
+                lines.push(jump_count_mode_line(
+                    self.jump_count_mode,
+                    self.jump_by_net_change,
+                ));
+            } else {
+                lines.push(jump_count_summary_line(
+                    counts.totals,
+                    self.jump_shown_counts,
+                ));
+            }
+        }
+
         let commit_hint = if self.commit_headers().len() > 1 {
             " <>"
         } else {
@@ -7185,70 +8034,103 @@ impl Session {
         OverlayState {
             title: "Jump to file or commit".to_owned(),
             lines,
+            lines_offset: start,
             scroll: self.overlay_scroll,
             footer,
-            selected_line: (!self.jump_entries.is_empty()).then_some(self.jump_sel),
+            selected_line: (!self.jump_visible.is_empty()).then_some(self.jump_sel),
             source_view: false,
         }
     }
 
     fn navigate_tree(&mut self, step: fn(&[StructureNode], usize) -> usize) {
+        self.ensure_flat_structure();
         if self.current_doc.flat_structure.is_empty() {
             self.message = "No structure detected".to_owned();
+            return;
+        }
+        if self.collapsed.is_empty() {
+            let Some(sel_idx) = self.selected_index else {
+                let doc = Arc::clone(&self.current_doc);
+                let vp_idx = self.viewport_node_index(&doc.flat_structure);
+                self.select_node(vp_idx);
+                return;
+            };
+            if sel_idx < self.current_doc.flat_structure.len() {
+                let next_idx = step(&self.current_doc.flat_structure, sel_idx);
+                self.select_node(next_idx);
+            } else {
+                let doc = Arc::clone(&self.current_doc);
+                let vp_idx = self.viewport_node_index(&doc.flat_structure);
+                self.select_node(vp_idx);
+            }
             return;
         }
         let nav = self.navigable_indices();
         if nav.is_empty() {
             return;
         }
+        let flat_monotonic = self.current_flat_structure_monotonic();
         let nav_nodes: Vec<StructureNode> = nav
             .iter()
             .map(|&i| self.current_doc.flat_structure[i].clone())
             .collect();
         let Some(sel_idx) = self.selected_index else {
-            let vp_idx = self.viewport_node_index(&nav_nodes);
+            let vp_idx = self.viewport_node_index_with_monotonic(&nav_nodes, Some(flat_monotonic));
             self.select_node(nav[vp_idx]);
             return;
         };
         let cur = nav
-            .iter()
-            .position(|&i| i == sel_idx)
-            .unwrap_or_else(|| self.reselect_after_collapse(&nav_nodes));
+            .binary_search(&sel_idx)
+            .unwrap_or_else(|_| self.reselect_after_collapse(&nav_nodes, flat_monotonic));
         let next_cur = step(&nav_nodes, cur);
         self.select_node(nav[next_cur]);
     }
 
     fn navigable_indices(&mut self) -> Vec<usize> {
+        self.ensure_flat_structure();
         let len = self.current_doc.flat_structure.len();
         if self.collapsed.is_empty() {
             return (0..len).collect();
         }
-        let all_files = self.fold_files();
-        let hidden: Vec<&DiffFileRange> = all_files
-            .iter()
-            .filter(|f| self.collapsed.contains(&f.index))
-            .collect();
+        let files = self.fold_files();
         let mut out = Vec::with_capacity(len);
         for (i, n) in self.current_doc.flat_structure.iter().enumerate() {
-            let file = hidden
-                .iter()
-                .find(|f| n.start_line >= f.header_line && n.start_line <= f.end_line);
-            if let Some(f) = file
-                && !(n.kind == StructureKind::Section && n.start_line == f.header_line)
-            {
-                continue;
+            let idx = files.partition_point(|f| f.header_line < n.start_line);
+            let hidden = idx.checked_sub(1).is_some_and(|fi| {
+                let f = &files[fi];
+                n.start_line <= f.end_line && self.collapsed.contains(&f.index)
+            });
+            if !hidden {
+                out.push(i);
             }
-            out.push(i);
         }
         out
     }
 
-    fn reselect_after_collapse(&mut self, nav_nodes: &[StructureNode]) -> usize {
+    fn current_flat_structure_monotonic(&mut self) -> bool {
+        if let Some(m) = self.flat_structure_monotonic {
+            return m;
+        }
+        let m = self
+            .current_doc
+            .flat_structure
+            .windows(2)
+            .all(|w| w[0].start_line <= w[1].start_line);
+        self.flat_structure_monotonic = Some(m);
+        m
+    }
+
+    fn reselect_after_collapse(&mut self, nav_nodes: &[StructureNode], monotonic: bool) -> usize {
         if let Some(sel_idx) = self.selected_index
             && let Some(sel) = self.current_doc.flat_structure.get(sel_idx)
         {
             let sel_line = sel.start_line;
-            if let Some(idx) = nav_nodes.iter().position(|n| {
+            let upper = if monotonic {
+                nav_nodes.partition_point(|n| n.start_line <= sel_line)
+            } else {
+                nav_nodes.len()
+            };
+            if let Some(idx) = nav_nodes[..upper].iter().rposition(|n| {
                 n.kind == StructureKind::Section
                     && sel_line >= n.start_line
                     && sel_line <= n.end_line
@@ -7256,14 +8138,70 @@ impl Session {
                 return idx;
             }
         }
-        self.viewport_node_index(nav_nodes)
+        self.viewport_node_index_with_monotonic(nav_nodes, Some(monotonic))
     }
 
     fn viewport_node_index(&mut self, nodes: &[StructureNode]) -> usize {
+        let known_monotonic = (std::ptr::eq(
+            nodes.as_ptr(),
+            self.current_doc.flat_structure.as_ptr(),
+        ) && nodes.len() == self.current_doc.flat_structure.len())
+        .then(|| self.current_flat_structure_monotonic());
+        self.viewport_node_index_with_monotonic(nodes, known_monotonic)
+    }
+
+    fn viewport_node_index_with_monotonic(
+        &mut self,
+        nodes: &[StructureNode],
+        known_monotonic: Option<bool>,
+    ) -> usize {
         if nodes.is_empty() {
             return 0;
         }
         let bottom = self.top + self.content_rows() - 1;
+        let top_doc = self.display_row_to_doc(self.top);
+        let bottom_doc = self.display_row_to_doc(bottom);
+        let monotonic = known_monotonic
+            .unwrap_or_else(|| nodes.windows(2).all(|w| w[0].start_line <= w[1].start_line));
+
+        if monotonic {
+            let lo = nodes.partition_point(|n| n.start_line < top_doc);
+            for (rel, node) in nodes[lo..].iter().enumerate() {
+                if node.start_line > bottom_doc {
+                    break;
+                }
+                let row = self.node_start_row(node);
+                if row >= self.top && row <= bottom {
+                    return lo + rel;
+                }
+            }
+            let hi = lo + nodes[lo..].partition_point(|n| n.start_line <= top_doc);
+            let sec_start = nodes[..hi]
+                .iter()
+                .rposition(|n| n.depth == 0 && n.kind == StructureKind::Section)
+                .unwrap_or(0);
+            let mut enclosing: Option<(usize, usize)> = None;
+            for (rel, node) in nodes[sec_start..hi].iter().enumerate() {
+                if node.end_line < top_doc {
+                    continue;
+                }
+                let start = self.node_start_row(node);
+                let end = self.node_end_row(node);
+                let span = end.saturating_sub(start);
+                if start <= self.top
+                    && end >= self.top
+                    && enclosing.is_none_or(|(_, best_span)| span <= best_span)
+                {
+                    enclosing = Some((sec_start + rel, span));
+                }
+            }
+            if let Some((idx, _)) = enclosing {
+                return idx;
+            }
+            return node_at_line(&nodes[sec_start..hi], top_doc)
+                .map_or(0, |rel| sec_start + rel);
+        }
+
         for (i, node) in nodes.iter().enumerate() {
             let row = self.node_start_row(node);
             if row >= self.top && row <= bottom {
@@ -7285,9 +8223,30 @@ impl Session {
         if let Some((idx, _)) = enclosing {
             return idx;
         }
-        let top_doc = self.display_row_to_doc(self.top);
         node_at_line(nodes, top_doc).unwrap_or(0)
     }
+}
+
+fn match_section_snapshot(
+    section_flat: &[StructureNode],
+    snap: &StructureNode,
+) -> Option<StructureNode> {
+    if let Some(exact) = section_flat.iter().find(|n| {
+        n.kind == snap.kind
+            && n.start_line == snap.start_line
+            && n.end_line == snap.end_line
+            && (snap.kind == StructureKind::Hunk || n.label == snap.label)
+    }) {
+        return Some(exact.clone());
+    }
+    if let Some(same_start) = section_flat.iter().find(|n| {
+        n.start_line == snap.start_line
+            && n.kind == snap.kind
+            && (snap.kind == StructureKind::Hunk || n.label == snap.label)
+    }) {
+        return Some(same_start.clone());
+    }
+    node_at_line(section_flat, snap.start_line).map(|idx| section_flat[idx].clone())
 }
 
 fn is_arrow_name(name: &str) -> bool {
@@ -7637,7 +8596,7 @@ diff --git a/b.rs b/b.rs
         press(&mut s, &["/"]);
         assert_eq!(s.view().input_line.as_deref(), Some("/"));
         type_chars(&mut s, "alpha");
-        assert_eq!(s.view().matches.as_ref().map(Vec::len), Some(3));
+        assert_eq!(s.view().matches.as_ref().map(|m| m.len()), Some(3));
         press(&mut s, &["enter"]);
         assert_eq!(s.view().input_line, None);
         assert_eq!(s.view().current_match, 0);
@@ -7655,13 +8614,13 @@ diff --git a/b.rs b/b.rs
         press(&mut s, &["/"]);
         type_chars(&mut s, "Alpha");
         press(&mut s, &["enter"]);
-        assert_eq!(s.view().matches.as_ref().map(Vec::len), Some(1));
+        assert_eq!(s.view().matches.as_ref().map(|m| m.len()), Some(1));
 
         // Missing pattern negative case.
         press(&mut s, &["/"]);
         type_chars(&mut s, "nonexistent");
         press(&mut s, &["enter"]);
-        assert_eq!(s.view().matches.as_ref().map(Vec::len), Some(0));
+        assert_eq!(s.view().matches.as_ref().map(|m| m.len()), Some(0));
         assert_eq!(s.view().message, "Pattern not found: nonexistent");
 
         // Esc in normal mode clears active search query and message.
@@ -8351,13 +9310,15 @@ diff --git a/a.rs b/a.rs
             None,
         );
 
-        // `f` hides the first file (src/lib.rs), shrinking display_doc; `f` again restores it.
+        // `f` hides the first file (src/lib.rs), shrinking folded display line count; `f` again restores it.
         press(&mut s, &["f"]);
-        assert_eq!(s.view().message, "Hiding src/lib.rs");
-        assert!(s.display_doc().lines.len() < full_line_count);
+        let v_hidden = s.view();
+        assert_eq!(v_hidden.message, "Hiding src/lib.rs");
+        assert!(v_hidden.display_line_count(s.doc()) < full_line_count);
         press(&mut s, &["f"]);
-        assert_eq!(s.view().message, "Showing src/lib.rs");
-        assert_eq!(s.display_doc().lines.len(), full_line_count);
+        let v_shown = s.view();
+        assert_eq!(v_shown.message, "Showing src/lib.rs");
+        assert_eq!(v_shown.display_line_count(s.doc()), full_line_count);
 
         // Category toggles: T (test), M (Markdown), C (comment-only), F (hide all), E (show all).
         press(&mut s, &["T"]);
@@ -8398,7 +9359,7 @@ diff --git a/a.rs b/a.rs
         press(&mut s, &["g", "i"]);
         let ov = s.view().overlay.expect("jump list open");
         assert_eq!(ov.title, "Jump to file or commit");
-        assert_eq!(s.jump_entries.len(), 6);
+        assert_eq!(s.jump_visible.len(), 6);
 
         // `D` cycles count modes across DIFF_COUNT_MODES; `S` sorts files within each commit by net change.
         for expected_mode in &DIFF_COUNT_MODES[1..] {
@@ -8432,7 +9393,7 @@ diff --git a/a.rs b/a.rs
         // `/` filters entries; Esc exits search back to full jump list; Enter jumps to selected entry.
         press(&mut s, &["/"]);
         type_chars(&mut s, "readme");
-        assert_eq!(s.jump_entries.len(), 1);
+        assert_eq!(s.jump_visible.len(), 1);
         assert_eq!(s.view().input_line.as_deref(), Some("jump to: readme"));
         press(&mut s, &["enter"]);
         assert!(s.view().overlay.is_none());
@@ -8514,7 +9475,7 @@ diff --git a/a.rs b/a.rs
         assert!(s.doc().text.starts_with("HELLO world"));
 
         press(&mut s, &["ctrl-r", "y"]);
-        assert_eq!(s.doc().text, "hello world\nsecond line");
+        assert_eq!(&*s.doc().text, "hello world\nsecond line");
         assert_eq!(s.view().message, "Reverted all edits.");
 
         // Ctrl-R when clean says "Nothing to revert."
@@ -8612,7 +9573,10 @@ diff --git a/a.rs b/a.rs
         let rev = s.pending_reveal.expect("pending_reveal set for non-joining expand");
         let f0 = s.reveal_frame(0).expect("frame 0");
         let full = s.reveal_frame(rev.count).expect("final frame");
-        assert_eq!(f0.doc.lines.len() + rev.count, full.doc.lines.len());
+        assert_eq!(
+            f0.view.display_line_count(&f0.doc) + rev.count,
+            full.view.display_line_count(&full.doc)
+        );
         // Pressing Ctrl-L again when lines 1-3 are already revealed hits the top of file!
         press(&mut s, &["ctrl-l"]);
         assert_eq!(s.view().message, "Top of file.");
@@ -8644,10 +9608,10 @@ diff --git a/a.rs b/a.rs
             .expect("context line 6");
         s.buffer.as_mut().unwrap().place(ctx_row, 7);
         type_chars(&mut s, "!");
-        assert_eq!(s.buffer.as_ref().unwrap().lines[ctx_row], "-line 6");
-        assert_eq!(s.buffer.as_ref().unwrap().lines[ctx_row + 1], "+line 6!");
+        assert_eq!(s.buffer.as_ref().unwrap().lines()[ctx_row], "-line 6");
+        assert_eq!(s.buffer.as_ref().unwrap().lines()[ctx_row + 1], "+line 6!");
         press(&mut s, &["backspace"]);
-        assert_eq!(s.buffer.as_ref().unwrap().lines[ctx_row], " line 6");
+        assert_eq!(s.buffer.as_ref().unwrap().lines()[ctx_row], " line 6");
         assert!(!s.buffer.as_ref().unwrap().dirty());
 
         // Place cursor on removed line (`-line 5`): typing `x` refuses, pressing `R` resurrects!
@@ -8669,7 +9633,7 @@ diff --git a/a.rs b/a.rs
         assert!(s.view().message.contains("press R to resurrect"));
         press(&mut s, &["R"]);
         assert_eq!(s.view().message, "Resurrected the removed line.");
-        assert_eq!(s.buffer.as_ref().unwrap().lines[rem_row], " line 5");
+        assert_eq!(s.buffer.as_ref().unwrap().lines()[rem_row], " line 5");
 
         // Revert hunk via Ctrl-R -> `h`!
         press(&mut s, &["ctrl-r"]);
@@ -8805,7 +9769,7 @@ diff --git a/a.rs b/a.rs
         // Select `beta.txt` (index 1 after `../`) and press Enter.
         press(&mut s, &["down", "enter"]);
         assert!(s.view().overlay.is_none());
-        assert_eq!(s.doc().text, "beta content");
+        assert_eq!(&*s.doc().text, "beta content");
         assert!(s.view().message.starts_with("Opened "));
         assert!(
             disposed.load(Ordering::SeqCst),
@@ -9080,12 +10044,12 @@ diff --git a/second.rs b/second.rs
         press(&mut s, &["/"]);
         type_chars(&mut s, "needle");
         press(&mut s, &["enter"]);
-        assert_eq!(s.view().matches.as_ref().map(Vec::len), Some(4));
+        assert_eq!(s.view().matches.as_ref().map(|m| m.len()), Some(4));
 
         // Collapse first.rs: its 3 raw matches collapse into 1 summary match -> 2 displayed matches total,
         // and a single `n` steps straight from collapsed first.rs to second.rs!
         press(&mut s, &["f"]);
-        assert_eq!(s.view().matches.as_ref().map(Vec::len), Some(2));
+        assert_eq!(s.view().matches.as_ref().map(|m| m.len()), Some(2));
         assert_eq!(s.view().current_match, 0);
         press(&mut s, &["n"]);
         assert_eq!(s.view().current_match, 1);
@@ -9151,7 +10115,7 @@ diff --git a/second.rs b/second.rs
             s.buffer
                 .as_ref()
                 .unwrap()
-                .lines
+                .lines()
                 .iter()
                 .any(|l| l.starts_with("@@ -1,2 +1,3 @@"))
         );
@@ -9160,7 +10124,7 @@ diff --git a/second.rs b/second.rs
             s.buffer
                 .as_ref()
                 .unwrap()
-                .lines
+                .lines()
                 .iter()
                 .any(|l| l.starts_with("@@ -1,2 +1,2 @@"))
         );
@@ -9207,7 +10171,7 @@ diff --git a/second.rs b/second.rs
         search_sess.handle_key(&paste("alpha\r\nbeta\n"), None);
         assert_eq!(search_sess.mode, Mode::Search);
         assert_eq!(search_sess.input, "alphabeta");
-        assert_eq!(search_sess.view().matches.as_ref().map(Vec::len), Some(1));
+        assert_eq!(search_sess.view().matches.as_ref().map(|m| m.len()), Some(1));
         search_sess.handle_key(&paste("\r\n"), None);
         assert_eq!(search_sess.mode, Mode::Search);
         assert_eq!(search_sess.input, "alphabeta");
@@ -9234,8 +10198,8 @@ diff --git a/second.rs b/second.rs
         press(&mut edit_sess, &["e", "ctrl-e"]);
         edit_sess.handle_key(&paste(" one\r\ntwo\rthree"), None);
         assert_eq!(
-            edit_sess.buffer.as_ref().expect("edit buffer").lines,
-            vec!["start one", "two", "three"]
+            edit_sess.buffer.as_ref().expect("edit buffer").lines(),
+            &["start one", "two", "three"]
         );
 
         // 3. File picker filter strips CR/LF and narrows entries without premature activation.
@@ -9300,13 +10264,13 @@ diff --git a/second_mod.rs b/second_mod.rs
         press(&mut jump_sess, &["i", "/"]);
         assert_eq!(jump_sess.mode, Mode::JumpList);
         assert!(jump_sess.jump_searching);
-        let unfiltered_len = jump_sess.jump_entries.len();
+        let unfiltered_len = jump_sess.jump_visible.len();
         assert!(unfiltered_len >= 2);
         jump_sess.handle_key(&paste("second_\r\nmod\n"), None);
         assert_eq!(jump_sess.mode, Mode::JumpList);
         assert_eq!(jump_sess.jump_filter, "second_mod");
-        assert_eq!(jump_sess.jump_entries.len(), 1);
-        assert_ne!(jump_sess.jump_entries.len(), unfiltered_len);
+        assert_eq!(jump_sess.jump_visible.len(), 1);
+        assert_ne!(jump_sess.jump_visible.len(), unfiltered_len);
     }
 
     #[test]
@@ -9393,5 +10357,1593 @@ diff --git a/second_mod.rs b/second_mod.rs
             fs::read(&lf_path).expect("read saved unix.txt"),
             b"alpha beta\ngamma\ndelta\nomega\n"
         );
+    }
+
+    #[test]
+    fn lazy_edit_buffer_stays_unmaterialized_until_editable_entry_and_rejects_readonly_headers() {
+        let dir = TempGuard(temp_dir("lazy-buffer"));
+        let path = dir.0.join("item.rs");
+        fs::write(&path, "fn alpha() -> i32 {\n    1\n}\n").expect("write item.rs");
+        let diff = "diff --git a/item.rs b/item.rs\n--- a/item.rs\n+++ b/item.rs\n@@ -1,3 +1,3 @@\n fn alpha() -> i32 {\n-    0\n+    1\n }\n";
+        let model = crate::diff::parse_diff(diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let built = crate::diffdoc::build_diff_document(diff, &model, &ws);
+        let src = crate::diffedit::diff_source(ws, built.edit, None, None, None);
+
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            80,
+            20,
+            None,
+            Some(src),
+            None,
+        );
+        assert!(s.buffer.is_none());
+        assert_eq!(s.buffer.as_ref().map(EditBuffer::revision), None);
+
+        // Saving before any edit leaves the buffer unmaterialized.
+        press(&mut s, &["f3"]);
+        assert_eq!(s.message, "Saved 0 files");
+        assert!(s.buffer.is_none());
+        assert_eq!(s.buffer.as_ref().map(EditBuffer::revision), None);
+
+        // Pressing `e` materializes the edit buffer at line 0 (`diff --git ...`), where typing on
+        // the read-only header line is rejected without dirtying the buffer or bumping its revision.
+        press(&mut s, &["e"]);
+        assert!(s.view().cursor.is_some());
+        assert!(s.buffer.is_some());
+        let rev_on_enter = s.buffer.as_ref().map(EditBuffer::revision);
+        assert!(rev_on_enter.is_some());
+        type_chars(&mut s, "x");
+        assert!(!s.is_dirty());
+        assert_eq!(s.buffer.as_ref().map(EditBuffer::revision), rev_on_enter);
+
+        // Moving onto an editable hunk line keeps `EditBuffer::revision` unchanged until text is edited.
+        press(&mut s, &["down", "down", "down", "down", "right", "left"]);
+        assert_eq!(s.buffer.as_ref().map(EditBuffer::revision), rev_on_enter);
+
+        type_chars(&mut s, "// ");
+        assert!(s.buffer.as_ref().map(EditBuffer::revision) > rev_on_enter);
+        assert!(s.is_dirty());
+    }
+
+    #[test]
+    fn apply_completed_sections_patches_in_place_defers_large_flat_structure_and_skips_dirty_session()
+    {
+        use crate::diffdoc::CompletedDiffSection;
+        use crate::model::{Span, StructureKind, StructureNode, TokenClass};
+
+        let dir = TempGuard(temp_dir("apply-sections"));
+        let mut diff = String::new();
+        for i in 0..260 {
+            let name = format!("f{i:03}.rs");
+            fs::write(dir.0.join(&name), format!("fn f{i}() {{}}\n")).expect("write file");
+            diff.push_str(&format!(
+                "diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-fn old{i}() {{}}\n+fn f{i}() {{}}\n"
+            ));
+        }
+        let model = crate::diff::parse_diff(&diff).expect("parse 260-file diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let pending = crate::diffdoc::PendingParses::new(0);
+        let built = crate::diffdoc::build_diff_document_with_options(
+            &diff,
+            &model,
+            &ws,
+            None,
+            ViewMode::Source,
+            None,
+            Some(&pending),
+        )
+        .expect("build deferred diff");
+        let src = crate::diffedit::diff_source(ws, built.edit, None, None, Some(pending));
+
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            80,
+            24,
+            None,
+            Some(src),
+            None,
+        );
+        let initial_ptr = Arc::as_ptr(&s.source_doc);
+        assert!(s.flat_structure_dirty);
+        assert!(s.doc().flat_structure.is_empty());
+        let base_flat_len = crate::model::flatten_structure(&s.doc().structure).len();
+        let file0 = &model.files[0];
+        let mut patched_lines: Vec<Line> =
+            s.doc().lines[file0.header_line..=file0.end_line].to_vec();
+        let body_idx = patched_lines.len() - 1;
+        let body_text = patched_lines[body_idx].text.clone();
+        patched_lines[body_idx] = Line::with_spans(
+            body_text.clone(),
+            vec![Span::simple(0, body_text, TokenClass::Keyword)],
+        );
+        let mut patched_node = s.doc().structure[0].clone();
+        patched_node.children.push(StructureNode {
+            kind: StructureKind::Function,
+            label: "fn f0()".to_owned(),
+            name: Some("f0".to_owned()),
+            name_offset: None,
+            start_line: file0.end_line,
+            end_line: file0.end_line,
+            start_col: 1,
+            end_col: 8,
+            start_offset: 0,
+            end_offset: 1,
+            depth: 1,
+            children: Vec::new(),
+            meta: None,
+            ast_kinds: Vec::new(),
+        });
+
+        s.apply_completed_sections(vec![CompletedDiffSection {
+            file_index: 0,
+            header_line: file0.header_line,
+            end_line: file0.end_line,
+            source_lines: patched_lines.clone(),
+            rendered_lines: None,
+            node: patched_node,
+            definitions: HashMap::new(),
+            failure: None,
+            unfinished_tracker: None,
+        }]);
+
+        assert_eq!(Arc::as_ptr(&s.source_doc), initial_ptr);
+        assert!(Arc::ptr_eq(&s.source_doc, &s.current_doc));
+        assert_eq!(s.doc_version, 1);
+        assert_eq!(s.source_doc_version, 1);
+        assert_eq!(s.text_version, 0);
+        assert!(s.flat_structure_dirty);
+        assert!(s.doc().flat_structure.is_empty());
+        assert_eq!(
+            s.doc().lines[file0.end_line].spans[0].cls,
+            TokenClass::Keyword
+        );
+
+        // Navigating the structure tree materializes flat_structure lazily and includes the patched
+        // child node.
+        press(&mut s, &["tab"]);
+        assert!(!s.flat_structure_dirty);
+        assert_eq!(s.doc().flat_structure.len(), base_flat_len + 1);
+        assert!(
+            s.doc()
+                .flat_structure
+                .iter()
+                .any(|n| n.kind == StructureKind::Function && n.name.as_deref() == Some("f0"))
+        );
+
+        // Select file 2, then apply completed sections for file 1 (shifting later flat indices)
+        // and file 2 (updating the selected section itself): flat_structure stays deferred without
+        // eager splicing while selected_node() tracks the updated snapshot and re-anchors on Tab.
+        let file1 = &model.files[1];
+        let file2 = &model.files[2];
+        let file2_idx = s
+            .doc()
+            .flat_structure
+            .iter()
+            .position(|n| n.kind == StructureKind::Section && n.start_line == file2.header_line)
+            .expect("file 2 section in flat_structure");
+        s.select_node(file2_idx);
+        assert_eq!(
+            s.selected_node().map(|n| n.start_line),
+            Some(file2.header_line)
+        );
+
+        let mut node1 = s.doc().structure[1].clone();
+        node1.children.push(StructureNode {
+            kind: StructureKind::Function,
+            label: "fn f1()".to_owned(),
+            name: Some("f1".to_owned()),
+            name_offset: None,
+            start_line: file1.end_line,
+            end_line: file1.end_line,
+            start_col: 1,
+            end_col: 8,
+            start_offset: 0,
+            end_offset: 1,
+            depth: 1,
+            children: Vec::new(),
+            meta: None,
+            ast_kinds: Vec::new(),
+        });
+        let mut node2 = s.doc().structure[2].clone();
+        node2.children.push(StructureNode {
+            kind: StructureKind::Function,
+            label: "fn f2()".to_owned(),
+            name: Some("f2".to_owned()),
+            name_offset: None,
+            start_line: file2.end_line,
+            end_line: file2.end_line,
+            start_col: 1,
+            end_col: 8,
+            start_offset: 0,
+            end_offset: 1,
+            depth: 1,
+            children: Vec::new(),
+            meta: None,
+            ast_kinds: Vec::new(),
+        });
+        let lines1 = s.doc().lines[file1.header_line..=file1.end_line].to_vec();
+        let lines2 = s.doc().lines[file2.header_line..=file2.end_line].to_vec();
+        s.apply_completed_sections(vec![
+            CompletedDiffSection {
+                file_index: 1,
+                header_line: file1.header_line,
+                end_line: file1.end_line,
+                source_lines: lines1,
+                rendered_lines: None,
+                node: node1,
+                definitions: HashMap::new(),
+                failure: None,
+                unfinished_tracker: None,
+            },
+            CompletedDiffSection {
+                file_index: 2,
+                header_line: file2.header_line,
+                end_line: file2.end_line,
+                source_lines: lines2,
+                rendered_lines: None,
+                node: node2,
+                definitions: HashMap::new(),
+                failure: None,
+                unfinished_tracker: None,
+            },
+        ]);
+        assert!(s.flat_structure_dirty);
+        assert_eq!(s.source_doc_version, 2);
+        assert_eq!(s.doc().flat_structure.len(), base_flat_len + 1);
+        assert_eq!(
+            s.selected_node().map(|n| n.start_line),
+            Some(file2.header_line)
+        );
+        s.ensure_flat_structure();
+        assert!(!s.flat_structure_dirty);
+        assert_eq!(s.doc().flat_structure.len(), base_flat_len + 3);
+        assert_eq!(s.selected_index, Some(file2_idx + 1));
+        assert_eq!(
+            s.selected_node().map(|n| n.start_line),
+            Some(file2.header_line)
+        );
+
+        // Negative case: once the edit buffer is dirty, incoming background sections are ignored.
+        press(&mut s, &["escape", "g", "e", "down", "down", "down", "down", "down"]);
+        type_chars(&mut s, "// ");
+        assert!(s.is_dirty());
+        let edited_line = s.doc().lines[file0.end_line].text.clone();
+        s.apply_completed_sections(vec![CompletedDiffSection {
+            file_index: 0,
+            header_line: file0.header_line,
+            end_line: file0.end_line,
+            source_lines: patched_lines,
+            rendered_lines: None,
+            node: s.doc().structure[0].clone(),
+            definitions: HashMap::new(),
+            failure: None,
+            unfinished_tracker: None,
+        }]);
+        assert_eq!(s.doc().lines[file0.end_line].text, edited_line);
+    }
+
+    #[test]
+    fn scrolled_viewport_windows_line_numbers_blame_and_jump_list_overlay() {
+        let dir = TempGuard(temp_dir("windowed-viewport"));
+        let mut diff = String::new();
+        for i in 0..20 {
+            let name = format!("m{i:02}.rs");
+            fs::write(dir.0.join(&name), format!("pub const V{i}: usize = {i};\n"))
+                .expect("write file");
+            diff.push_str(&format!(
+                "diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-pub const V{i}: usize = 0;\n+pub const V{i}: usize = {i};\n"
+            ));
+        }
+        let model = crate::diff::parse_diff(&diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let built = crate::diffdoc::build_diff_document(&diff, &model, &ws);
+        let src = crate::diffedit::diff_source(ws, built.edit, None, None, None);
+
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            120,
+            10,
+            None,
+            Some(src),
+            None,
+        );
+
+        // Negative baseline: line numbers and blame are omitted when disabled.
+        let initial_view = s.view();
+        assert!(initial_view.line_numbers.is_none());
+        assert_eq!(initial_view.line_numbers_offset, 0);
+        assert!(initial_view.blame.is_none());
+
+        // Scroll past row 0, enable line numbers and blame, and verify both slices start at `s.top`
+        // and cover only the visible viewport window.
+        for _ in 0..15 {
+            press(&mut s, &["j"]);
+        }
+        assert!(s.top > 0);
+        press(&mut s, &["#", "b"]);
+        assert!(s.view().blame.is_some());
+        let loads = s.take_blame_loads();
+        assert!(!loads.is_empty());
+        assert!(loads.len() < 20);
+        for load in &loads {
+            let line_text = match &load.request {
+                crate::model::BlameRequest::File(f) => fs::read_to_string(
+                    std::path::Path::new(&f.cwd).join(&f.path),
+                )
+                .ok()
+                .and_then(|t| t.lines().next().map(str::to_owned))
+                .unwrap_or_default(),
+                crate::model::BlameRequest::Commit { .. } => String::new(),
+            };
+            s.finish_blame_load(
+                load,
+                vec![crate::model::BlameLine {
+                    commit: "abcdef123456".to_owned(),
+                    author: "Alice".to_owned(),
+                    time: 1_700_000_000,
+                    text: line_text,
+                    url: None,
+                }],
+            );
+        }
+
+        let scrolled_view = s.view();
+        assert_eq!(scrolled_view.line_numbers_offset, s.top);
+        assert!(scrolled_view.gutter_max_line.is_some());
+        let nums = scrolled_view.line_numbers.as_ref().expect("line numbers");
+        assert!(nums.len() <= s.height);
+        assert!(nums.len() < s.doc().lines.len());
+
+        let blame = scrolled_view.blame.as_ref().expect("blame view");
+        assert_eq!(blame.offset, s.top);
+        assert!(blame.lines.len() <= s.height);
+
+        // Open the file index and scroll down: overlay lines are windowed to the visible slice.
+        press(&mut s, &["i"]);
+        for _ in 0..14 {
+            press(&mut s, &["down"]);
+        }
+        let jump_view = s.view();
+        let overlay = jump_view.overlay.as_ref().expect("jump list overlay");
+        assert!(overlay.lines_offset > 0);
+        assert!(overlay.lines.len() <= s.height);
+    }
+
+    #[test]
+    fn cursor_mode_defers_highlighter_until_first_edit_and_releases_state_on_escape() {
+        let dir = TempGuard(temp_dir("lazy-highlighter"));
+        fs::write(dir.0.join("lib.rs"), "pub fn answer() -> usize {\n    1\n}\n")
+            .expect("write lib.rs");
+        let diff = concat!(
+            "diff --git a/lib.rs b/lib.rs\n",
+            "--- a/lib.rs\n",
+            "+++ b/lib.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " pub fn answer() -> usize {\n",
+            "-    0\n",
+            "+    1\n",
+            " }\n",
+        );
+        let model = crate::diff::parse_diff(diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let built = crate::diffdoc::build_diff_document(diff, &model, &ws);
+        let src = crate::diffedit::diff_source(ws.clone(), built.edit, None, None, None);
+
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            80,
+            20,
+            None,
+            Some(src),
+            None,
+        );
+        assert!(s.buffer.is_none());
+        assert!(s.highlighter.is_none());
+
+        // Entering cursor mode and moving without editing avoids building the highlighter and
+        // releases the clean edit buffer on Escape.
+        press(&mut s, &["e"]);
+        assert!(s.cursor_on);
+        assert!(s.buffer.is_some());
+        assert!(s.highlighter.is_none());
+        press(&mut s, &["down", "down", "down", "down", "right", "left", "escape"]);
+        assert!(!s.cursor_on);
+        assert!(s.highlighter.is_none());
+        assert!(s.buffer.is_none());
+
+        // Entering cursor mode and typing lazily seeds the highlighter and produces the same spans
+        // as a full diff build on the edited text, then drops the highlighter on Escape.
+        press(&mut s, &["e"]);
+        assert!(s.highlighter.is_none());
+        let add_row = s
+            .doc()
+            .lines
+            .iter()
+            .position(|l| l.text == "+    1")
+            .expect("added row");
+        s.buffer.as_mut().unwrap().place(add_row, 5);
+        assert!(s.highlighter.is_none());
+        type_chars(&mut s, "let v = 4");
+        assert!(s.is_dirty());
+        assert!(s.highlighter.is_some());
+
+        let edited_text = s.doc().text.clone();
+        let expected_model = crate::diff::parse_diff(&edited_text).expect("parse edited diff");
+        let expected_doc = crate::diffdoc::build_diff_document(&edited_text, &expected_model, &ws);
+        assert_eq!(s.doc().lines[add_row].text, "+    let v = 41");
+        assert_eq!(s.doc().lines[add_row].spans, expected_doc.doc.lines[add_row].spans);
+
+        press(&mut s, &["escape"]);
+        assert!(!s.cursor_on);
+        assert!(s.highlighter.is_none());
+        assert!(s.buffer.is_some());
+    }
+
+    #[test]
+    fn incremental_slash_search_enter_reuses_matches_and_reports_missing_pattern() {
+        let mut lines = Vec::new();
+        for i in 0..36 {
+            if i == 14 || i == 19 || i == 30 {
+                lines.push(format!("row {i:02} needle here"));
+            } else {
+                lines.push(format!("row {i:02} filler"));
+            }
+        }
+        let doc = parse_plain(&lines.join("\n"));
+        let mut s = Session::new(doc, SessionOptions::default(), 60, 12, None, None, None);
+        s.top = 12;
+
+        // Positive case: incremental `/` search populates `s.matches`, and pressing Enter reuses
+        // the existing `Arc<Vec<Match>>` allocation while selecting the first match in view.
+        press(&mut s, &["/"]);
+        type_chars(&mut s, "needle");
+        assert_eq!(s.mode, Mode::Search);
+        assert_eq!(s.matches.len(), 3);
+        let inc_ptr = Arc::as_ptr(&s.matches);
+
+        s.top = 17;
+        press(&mut s, &["enter"]);
+        assert_eq!(s.mode, Mode::Normal);
+        assert_eq!(Arc::as_ptr(&s.matches), inc_ptr);
+        assert_eq!(s.current_match, 1);
+        assert_eq!(s.matches[s.current_match].line, 19);
+        assert!(s.view().message.is_empty());
+
+        // Negative case: missing pattern reuses the empty `matches` Arc and sets the status error.
+        press(&mut s, &["/"]);
+        type_chars(&mut s, "absent_token");
+        assert!(s.matches.is_empty());
+        let empty_ptr = Arc::as_ptr(&s.matches);
+        press(&mut s, &["enter"]);
+        assert_eq!(s.mode, Mode::Normal);
+        assert_eq!(Arc::as_ptr(&s.matches), empty_ptr);
+        assert_eq!(s.view().message, "Pattern not found: absent_token");
+
+        // Submitting an empty `/` prompt after a prior query clears stale matches cleanly.
+        press(&mut s, &["/"]);
+        type_chars(&mut s, "needle");
+        press(&mut s, &["enter"]);
+        assert_eq!(s.matches.len(), 3);
+        press(&mut s, &["/", "enter"]);
+        assert!(s.query.is_empty());
+        assert!(s.matches.is_empty());
+        assert!(s.view().message.is_empty());
+    }
+
+    #[test]
+    fn jump_list_caches_entries_across_reopen_and_updates_collapsed_state_on_fold_keys() {
+        let dir = TempGuard(temp_dir("jump-cache"));
+        fs::create_dir_all(dir.0.join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.0.join("tests")).expect("mkdir tests");
+        fs::write(dir.0.join("src/alpha.rs"), "pub fn a() {}\n").expect("write alpha");
+        fs::write(dir.0.join("src/beta.rs"), "pub fn b() {}\n").expect("write beta");
+        fs::write(dir.0.join("tests/alpha_test.rs"), "#[test]\nfn t() {}\n").expect("write test");
+        let diff = concat!(
+            "commit 1111111111111111111111111111111111111111\n",
+            "Author: Alice <alice@example.com>\n",
+            "Date:   Mon Jan 1 00:00:00 2024 +0000\n",
+            "\n",
+            "    Add alpha, beta, and test\n",
+            "\n",
+            "diff --git a/src/alpha.rs b/src/alpha.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/alpha.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+pub fn a() {}\n",
+            "diff --git a/src/beta.rs b/src/beta.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/src/beta.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+pub fn b() {}\n",
+            "+pub fn b2() {}\n",
+            "diff --git a/tests/alpha_test.rs b/tests/alpha_test.rs\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/tests/alpha_test.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+#[test]\n",
+            "+fn t() {}\n",
+        );
+        let model = crate::diff::parse_diff(diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let built = crate::diffdoc::build_diff_document(diff, &model, &ws);
+        let src = crate::diffedit::diff_source(ws, built.edit, None, None, None);
+
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            100,
+            20,
+            None,
+            Some(src),
+            None,
+        );
+
+        let collapsed_flags = |s: &Session| -> Vec<bool> {
+            s.jump_all
+                .iter()
+                .map(|e| match e.kind {
+                    JumpEntryKind::File { collapsed, .. }
+                    | JumpEntryKind::Commit { collapsed, .. } => collapsed,
+                })
+                .collect()
+        };
+
+        press(&mut s, &["i"]);
+        assert_eq!(s.mode, Mode::JumpList);
+        assert_eq!(collapsed_flags(&s), vec![false, false, false, false]);
+        let initial_key = s.jump_entries_key;
+        let initial_buf_ptr = s.jump_all.as_ptr();
+        assert!(initial_key.is_some());
+
+        // Closing and reopening `i` without changes reuses the cached `jump_all` vector.
+        press(&mut s, &["escape", "i"]);
+        assert_eq!(s.jump_entries_key, initial_key);
+        assert_eq!(s.jump_all.as_ptr(), initial_buf_ptr);
+
+        // Toggling `f`, `F`, and `E` inside the jump list updates `collapsed` in place without
+        // reallocating `jump_all`.
+        press(&mut s, &["down", "f"]);
+        assert_eq!(s.jump_all.as_ptr(), initial_buf_ptr);
+        assert_eq!(collapsed_flags(&s), vec![false, true, false, false]);
+
+        press(&mut s, &["F"]);
+        assert_eq!(s.jump_all.as_ptr(), initial_buf_ptr);
+        assert_eq!(collapsed_flags(&s), vec![true, true, true, true]);
+        assert_eq!(s.jump_shown_counts, DiffLineCounts { adds: 0, dels: 0 });
+
+        press(&mut s, &["E"]);
+        assert_eq!(s.jump_all.as_ptr(), initial_buf_ptr);
+        assert_eq!(collapsed_flags(&s), vec![false, false, false, false]);
+        assert_eq!(s.jump_shown_counts, DiffLineCounts { adds: 5, dels: 0 });
+
+        // Negative case: toggling net-change sort (`S`) invalidates the order and reorders files.
+        press(&mut s, &["S"]);
+        assert!(s.jump_by_net_change);
+        assert_eq!(s.jump_all[1].name, "src/beta.rs");
+    }
+
+    #[test]
+    fn rendered_view_deferred_sections_patch_both_modes_and_survive_mid_stream_toggles() {
+        let dir = TempGuard(temp_dir("rendered-bg-sections"));
+        fs::write(dir.0.join("guide.md"), "# Title\n\nSee **bold** text.\n").expect("write md");
+        fs::write(
+            dir.0.join("util.ts"),
+            "export function computeAnswer(): number {\n  return 42;\n}\n",
+        )
+        .expect("write ts");
+        let diff = concat!(
+            "diff --git a/guide.md b/guide.md\n",
+            "--- a/guide.md\n",
+            "+++ b/guide.md\n",
+            "@@ -1,3 +1,3 @@\n",
+            " # Title\n",
+            " \n",
+            "-See plain text.\n",
+            "+See **bold** text.\n",
+            "diff --git a/util.ts b/util.ts\n",
+            "--- a/util.ts\n",
+            "+++ b/util.ts\n",
+            "@@ -1,3 +1,3 @@\n",
+            " export function computeAnswer(): number {\n",
+            "-  return 41;\n",
+            "+  return 42;\n",
+            " }\n",
+        );
+        let model = crate::diff::parse_diff(diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let sync_source = crate::diffdoc::build_diff_document_with_options(
+            diff,
+            &model,
+            &ws,
+            None,
+            ViewMode::Source,
+            None,
+            None,
+        )
+        .expect("sync source");
+        let sync_rendered = crate::diffdoc::build_diff_document_with_options(
+            diff,
+            &model,
+            &ws,
+            None,
+            ViewMode::Rendered,
+            None,
+            None,
+        )
+        .expect("sync rendered");
+
+        // (a) Open directly in ViewMode::Rendered with deferred sections, deliver background
+        // CompletedDiffSections while in ViewMode::Rendered, then toggle `v` back to Source.
+        let cache_a = crate::diffdoc::WorkspaceCache::new();
+        let pending_a = crate::diffdoc::PendingParses::new(0);
+        let built_a = crate::diffdoc::build_diff_document_with_options(
+            diff,
+            &model,
+            &ws,
+            Some(&cache_a),
+            ViewMode::Source,
+            None,
+            Some(&pending_a),
+        )
+        .expect("deferred source a");
+        let src_a = crate::diffedit::diff_source(
+            ws.clone(),
+            built_a.edit,
+            Some(cache_a),
+            None,
+            Some(pending_a.clone()),
+        );
+        let hl_a = pending_a
+            .take_bound_section_highlighter()
+            .expect("highlighter a");
+        let mut sess_a = Session::new(
+            built_a.doc,
+            SessionOptions {
+                color: true,
+                view_mode: Some(ViewMode::Rendered),
+                ..SessionOptions::default()
+            },
+            80,
+            24,
+            None,
+            Some(src_a),
+            None,
+        );
+        assert_eq!(sess_a.view_mode, ViewMode::Rendered);
+        assert!(sess_a.doc().definitions.is_empty());
+        assert_ne!(sess_a.doc().lines, sync_rendered.doc.lines);
+
+        let sec0 = hl_a.highlight_section(0, None);
+        let sec1 = hl_a.highlight_section(1, None);
+        sess_a.apply_completed_sections(vec![sec0, sec1]);
+        pending_a.settle();
+
+        assert_eq!(sess_a.doc().lines, sync_rendered.doc.lines);
+        assert_eq!(sess_a.doc().structure, sync_rendered.doc.structure);
+        assert_eq!(sess_a.doc().definitions, sync_rendered.doc.definitions);
+        assert!(sess_a.doc().definitions.contains_key("computeAnswer"));
+
+        press(&mut sess_a, &["v"]);
+        assert_eq!(sess_a.view_mode, ViewMode::Source);
+        assert_eq!(sess_a.doc().lines, sync_source.doc.lines);
+        assert_eq!(sess_a.doc().structure, sync_source.doc.structure);
+        assert_eq!(sess_a.doc().definitions, sync_source.doc.definitions);
+
+        // (b) Open in ViewMode::Source, apply section 0, toggle `v` mid-stream to Rendered,
+        // apply section 1 while in Rendered, and toggle `v` back to Source.
+        let cache_b = crate::diffdoc::WorkspaceCache::new();
+        let pending_b = crate::diffdoc::PendingParses::new(0);
+        let built_b = crate::diffdoc::build_diff_document_with_options(
+            diff,
+            &model,
+            &ws,
+            Some(&cache_b),
+            ViewMode::Source,
+            None,
+            Some(&pending_b),
+        )
+        .expect("deferred source b");
+        let src_b = crate::diffedit::diff_source(
+            ws,
+            built_b.edit,
+            Some(cache_b),
+            None,
+            Some(pending_b.clone()),
+        );
+        let hl_b = pending_b
+            .take_bound_section_highlighter()
+            .expect("highlighter b");
+        let mut sess_b = Session::new(
+            built_b.doc,
+            SessionOptions {
+                color: true,
+                ..SessionOptions::default()
+            },
+            80,
+            24,
+            None,
+            Some(src_b),
+            None,
+        );
+        sess_b.apply_completed_sections(vec![hl_b.highlight_section(0, None)]);
+        press(&mut sess_b, &["v"]);
+        assert_eq!(sess_b.view_mode, ViewMode::Rendered);
+        assert!(!sess_b.doc().definitions.contains_key("computeAnswer"));
+
+        sess_b.apply_completed_sections(vec![hl_b.highlight_section(1, None)]);
+        pending_b.settle();
+        assert_eq!(sess_b.doc().lines, sync_rendered.doc.lines);
+        assert_eq!(sess_b.doc().structure, sync_rendered.doc.structure);
+        assert_eq!(sess_b.doc().definitions, sync_rendered.doc.definitions);
+
+        press(&mut sess_b, &["v"]);
+        assert_eq!(sess_b.view_mode, ViewMode::Source);
+        assert_eq!(sess_b.doc().lines, sync_source.doc.lines);
+        assert_eq!(sess_b.doc().structure, sync_source.doc.structure);
+        assert_eq!(sess_b.doc().definitions, sync_source.doc.definitions);
+    }
+
+    #[test]
+    fn file_line_number_gutter_width_ignores_large_old_count_and_stays_stable_on_edit() {
+        let dir = TempGuard(temp_dir("gutter-max-line"));
+        let mut file_body = String::new();
+        for n in 1..=1005 {
+            file_body.push_str(&format!("line {n}\n"));
+        }
+        fs::write(dir.0.join("app.rs"), &file_body).expect("write app.rs");
+
+        let diff_999 = concat!(
+            "diff --git a/app.rs b/app.rs\n",
+            "--- a/app.rs\n",
+            "+++ b/app.rs\n",
+            "@@ -1,10000 +995,5 @@\n",
+            " line 995\n",
+            " line 996\n",
+            " line 997\n",
+            "-old 998\n",
+            "+line 998\n",
+            " line 999\n",
+        );
+        let model = crate::diff::parse_diff(diff_999).expect("parse diff_999");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let built = crate::diffdoc::build_diff_document(diff_999, &model, &ws);
+        let src = crate::diffedit::diff_source(ws.clone(), built.edit, None, None, None);
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            80,
+            24,
+            None,
+            Some(src),
+            None,
+        );
+
+        // Cycle `#` twice: Off -> Input -> File.
+        press(&mut s, &["#", "#"]);
+        assert_eq!(s.view().gutter_max_line, Some(999));
+        assert_eq!(s.gutter_width(), 4);
+
+        // Editing a character inside the hunk keeps shared_diff_model active and preserves width 4.
+        press(&mut s, &["e", "down", "down", "down", "down", "down", "down", "down", "end"]);
+        type_chars(&mut s, "!");
+        assert_eq!(s.view().gutter_max_line, Some(999));
+        assert_eq!(s.gutter_width(), 4);
+
+        // Negative case: when new-side line numbers reach 1000, gutter_max_line is 1000 (width 5).
+        let diff_1000 = concat!(
+            "diff --git a/app.rs b/app.rs\n",
+            "--- a/app.rs\n",
+            "+++ b/app.rs\n",
+            "@@ -1,2 +996,5 @@\n",
+            " line 996\n",
+            " line 997\n",
+            " line 998\n",
+            " line 999\n",
+            " line 1000\n",
+        );
+        let model_1000 = crate::diff::parse_diff(diff_1000).expect("parse diff_1000");
+        let built_1000 = crate::diffdoc::build_diff_document(diff_1000, &model_1000, &ws);
+        let src_1000 = crate::diffedit::diff_source(ws, built_1000.edit, None, None, None);
+        let mut s_1000 = Session::new(
+            built_1000.doc,
+            SessionOptions::default(),
+            80,
+            24,
+            None,
+            Some(src_1000),
+            None,
+        );
+        press(&mut s_1000, &["#", "#"]);
+        assert_eq!(s_1000.view().gutter_max_line, Some(1000));
+        assert_eq!(s_1000.gutter_width(), 5);
+    }
+
+    #[test]
+    fn probe_blameable_line_finds_empty_body_commits_and_later_verified_hunks() {
+        let dir = TempGuard(temp_dir("probe-blame"));
+        git_cmd(&dir.0, &["init", "-q", "-b", "main"]);
+        git_cmd(&dir.0, &["config", "user.email", "a@b.test"]);
+        git_cmd(&dir.0, &["config", "user.name", "Alice"]);
+        fs::write(
+            dir.0.join("two_hunks.rs"),
+            "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+        )
+        .expect("write initial");
+        git_cmd(&dir.0, &["add", "two_hunks.rs"]);
+        git_cmd(&dir.0, &["commit", "-q", "-m", "initial"]);
+        let sha = git_cmd(&dir.0, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        // 1. Commit header with an empty/unindented body (so commit_message_ranges is empty)
+        // scrolled past the header onto trailing blank lines still probes commit_headers.
+        let empty_body_commit = format!(
+            "commit {sha}\nAuthor: Alice <a@b.test>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n\n\n\n\n\n"
+        );
+        let empty_model = crate::diff::DiffModel {
+            files: Vec::new(),
+            lines: empty_body_commit
+                .split('\n')
+                .map(|_| crate::diff::DiffLine::other())
+                .collect(),
+        };
+        let ws1 = crate::diffdoc::real_workspace(&dir.0);
+        let git1 = crate::commitmsg::real_git(&dir.0);
+        let built1 = crate::diffdoc::build_diff_document(&empty_body_commit, &empty_model, &ws1);
+        let src1 = crate::diffedit::diff_source(ws1, built1.edit, None, Some(git1), None);
+        let mut s_commit = Session::new(
+            built1.doc,
+            SessionOptions::default(),
+            100,
+            5,
+            None,
+            Some(src1),
+            None,
+        );
+        s_commit.top = 5;
+        assert!(s_commit.commit_message_ranges().is_empty());
+        press(&mut s_commit, &["b"]);
+        assert!(s_commit.blame_on, "unexpected message: {}", s_commit.message);
+
+        // 2. File without old_object whose first hunk diverges on disk (off-screen hunk 2 matches
+        // disk): probing all hunks finds hunk 2 blameable, whereas diverging hunk 2 as well fails.
+        fs::write(
+            dir.0.join("two_hunks.rs"),
+            "DIVERGED_HUNK_1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nNEW_10\n",
+        )
+        .expect("diverge hunk 1 only");
+        let two_hunk_diff = concat!(
+            "diff --git a/two_hunks.rs b/two_hunks.rs\n",
+            "--- a/two_hunks.rs\n",
+            "+++ b/two_hunks.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "+NEW_1\n",
+            " l2\n",
+            " \n",
+            "@@ -9,2 +9,2 @@\n",
+            " l9\n",
+            "+NEW_10\n",
+        );
+        let model2 = crate::diff::parse_diff(two_hunk_diff).expect("parse two_hunk_diff");
+        let ws2 = crate::diffdoc::real_workspace(&dir.0);
+        let git2 = crate::commitmsg::real_git(&dir.0);
+        let built2 = crate::diffdoc::build_diff_document(two_hunk_diff, &model2, &ws2);
+        let src2 =
+            crate::diffedit::diff_source(ws2, built2.edit, None, Some(Arc::clone(&git2)), None);
+        let mut s_hunk2 = Session::new(
+            built2.doc,
+            SessionOptions::default(),
+            100,
+            6,
+            None,
+            Some(src2),
+            None,
+        );
+        press(&mut s_hunk2, &["b"]);
+        assert!(s_hunk2.blame_on);
+        assert_eq!(s_hunk2.message, "Blame on; no line in view can be blamed");
+
+        // Negative case: once hunk 2 also diverges on disk, no hunk verifies and blame is refused.
+        fs::write(
+            dir.0.join("two_hunks.rs"),
+            "DIVERGED_HUNK_1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nDIVERGED_HUNK_2\n",
+        )
+        .expect("diverge both hunks");
+        let ws3 = crate::diffdoc::real_workspace(&dir.0);
+        let built3 = crate::diffdoc::build_diff_document(two_hunk_diff, &model2, &ws3);
+        let src3 = crate::diffedit::diff_source(ws3, built3.edit, None, Some(git2), None);
+        let mut s_none = Session::new(
+            built3.doc,
+            SessionOptions::default(),
+            100,
+            6,
+            None,
+            Some(src3),
+            None,
+        );
+        press(&mut s_none, &["b"]);
+        assert!(!s_none.blame_on);
+        assert_eq!(s_none.message, "No line here can be blamed");
+    }
+
+    #[test]
+    fn tab_navigation_on_deleted_lines_below_markdown_heading_stays_in_enclosing_hunk() {
+        let dir = TempGuard(temp_dir("tab-nested-section"));
+        fs::write(dir.0.join("first.rs"), "pub fn first_file() {}\n").expect("write first.rs");
+        fs::write(dir.0.join("notes.md"), "# Heading\n").expect("write notes.md");
+
+        let diff = concat!(
+            "diff --git a/first.rs b/first.rs\n",
+            "--- a/first.rs\n",
+            "+++ b/first.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn old_first() {}\n",
+            "+pub fn first_file() {}\n",
+            "diff --git a/notes.md b/notes.md\n",
+            "--- a/notes.md\n",
+            "+++ b/notes.md\n",
+            "@@ -1,6 +1,1 @@\n",
+            "+# Heading\n",
+            "-deleted 1\n",
+            "-deleted 2\n",
+            "-deleted 3\n",
+            "-deleted 4\n",
+            "-deleted 5\n",
+            "-deleted 6\n",
+        );
+        let model = crate::diff::parse_diff(diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let built = crate::diffdoc::build_diff_document(diff, &model, &ws);
+        let src = crate::diffedit::diff_source(ws, built.edit, None, None, None);
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions::default(),
+            80,
+            5,
+            None,
+            Some(src),
+            None,
+        );
+
+        let md_hunk_line = model.files[1].hunks[0].header_line;
+        let deleted_start = s
+            .doc()
+            .lines
+            .iter()
+            .position(|l| l.text == "-deleted 2")
+            .expect("deleted 2 row");
+        s.top = deleted_start;
+
+        press(&mut s, &["tab"]);
+        let selected = s.selected_node().expect("selected node");
+        assert_eq!(selected.kind, StructureKind::Hunk);
+        assert_eq!(selected.start_line, md_hunk_line);
+        assert_ne!(selected.start_line, model.files[0].header_line);
+    }
+
+    #[test]
+    fn reveal_frame_keeps_blame_column_aligned_with_reduced_fold_rows() {
+        let dir = TempGuard(temp_dir("reveal-blame-align"));
+        git_cmd(&dir.0, &["init", "-q", "-b", "main"]);
+        git_cmd(&dir.0, &["config", "user.email", "a@b.test"]);
+        git_cmd(&dir.0, &["config", "user.name", "Alice"]);
+        fs::write(
+            dir.0.join("story.txt"),
+            "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
+        )
+        .expect("write v1");
+        git_cmd(&dir.0, &["add", "story.txt"]);
+        git_cmd(&dir.0, &["commit", "-q", "-m", "v1"]);
+
+        fs::write(
+            dir.0.join("story.txt"),
+            "l1\nl2\nl3\nl4\nl5\nl6\nCHANGED_7\nl8\n",
+        )
+        .expect("write v2");
+        let diff = git_cmd(&dir.0, &["diff", "-U1", "--", "story.txt"]);
+        let model = crate::diff::parse_diff(&diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let git = crate::commitmsg::real_git(&dir.0);
+        let built = crate::diffdoc::build_diff_document(&diff, &model, &ws);
+        let src = crate::diffedit::diff_source(ws, built.edit, None, Some(git), None);
+
+        let now_ms = 1_700_000_000_000i64;
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions {
+                color: false,
+                now: Some(Arc::new(move || now_ms)),
+                ..SessionOptions::default()
+            },
+            100,
+            18,
+            None,
+            Some(src),
+            None,
+        );
+
+        press(&mut s, &["b"]);
+        assert!(s.blame_on);
+        let _ = s.view();
+        let loads = s.take_blame_loads();
+        assert!(!loads.is_empty());
+        let new_lines = ["l1", "l2", "l3", "l4", "l5", "l6", "CHANGED_7", "l8"];
+        let old_lines = ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"];
+        for load in &loads {
+            let texts = match &load.request {
+                BlameRequest::File(f) if f.rev.is_some() => &old_lines[..],
+                _ => &new_lines[..],
+            };
+            let blame_data: Vec<BlameLine> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| BlameLine {
+                    commit: format!("{:040x}", i + 1),
+                    author: format!("Author{}", i + 1),
+                    time: now_ms / 1000 - 3600,
+                    text: (*text).to_owned(),
+                    url: None,
+                })
+                .collect();
+            s.finish_blame_load(load, blame_data);
+        }
+
+        // Select the hunk and expand context upward with Ctrl-L so multiple lines are revealed
+        // with an animation walk.
+        let hunk_idx = s
+            .doc()
+            .flat_structure
+            .iter()
+            .position(|n| n.kind == StructureKind::Hunk)
+            .expect("first hunk");
+        s.select_node(hunk_idx);
+        press(&mut s, &["ctrl-l"]);
+        let rev = s.pending_reveal.expect("pending reveal");
+        assert!(rev.count >= 3, "expected at least 3 revealed lines, got {}", rev.count);
+
+        let frame = s.reveal_frame(1).expect("intermediate reveal frame");
+        let rendered = crate::render::render_frame(&frame.doc, &frame.view);
+        let l6_row = rendered
+            .iter()
+            .find(|row| row.contains(" l6 "))
+            .expect("row showing l6");
+        assert!(
+            l6_row.contains("Author6"),
+            "row l6 must carry Author6 in intermediate reveal frame, got: {l6_row:?}"
+        );
+        assert!(
+            !l6_row.contains("Author2"),
+            "unrevealed upper line's blame must not shift onto l6, got: {l6_row:?}"
+        );
+        assert!(
+            !rendered.iter().any(|row| row.contains("Author2")),
+            "hidden unrevealed line's author must not appear before its row is revealed"
+        );
+    }
+
+    #[test]
+    fn ctrl_l_expand_while_pending_parses_active_settles_and_highlights_expanded_and_off_budget_sections()
+    {
+        let dir = TempGuard(temp_dir("expand-settles-pending"));
+        let alpha_body = concat!(
+            "pub fn header_helper() -> usize {\n",
+            "    10\n",
+            "}\n",
+            "\n",
+            "pub fn middle_helper() -> usize {\n",
+            "    20\n",
+            "}\n",
+            "\n",
+            "pub fn target_fn() -> usize {\n",
+            "    let answer = 42;\n",
+            "    answer\n",
+            "}\n",
+        );
+        let beta_body = concat!(
+            "pub fn off_budget_fn(input: usize) -> usize {\n",
+            "    input + 1\n",
+            "}\n",
+        );
+        let pad_line = format!("+{}\n", "p".repeat(1023));
+        let pad_lines_count = (crate::diffdoc::IN_PLACE_PARSE_BUDGET / 1024) + 4;
+        let mut pad_file_body = String::with_capacity(pad_lines_count * 1024);
+        let mut pad_hunk_body = String::with_capacity(pad_lines_count * 1025);
+        for _ in 0..pad_lines_count {
+            pad_file_body.push_str(&pad_line[1..]);
+            pad_hunk_body.push_str(&pad_line);
+        }
+        fs::write(dir.0.join("alpha.rs"), alpha_body).expect("write alpha.rs");
+        fs::write(dir.0.join("pad.txt"), &pad_file_body).expect("write pad.txt");
+        fs::write(dir.0.join("beta.rs"), beta_body).expect("write beta.rs");
+
+        let diff = format!(
+            concat!(
+                "diff --git a/alpha.rs b/alpha.rs\n",
+                "--- a/alpha.rs\n",
+                "+++ b/alpha.rs\n",
+                "@@ -9,4 +9,4 @@\n",
+                " pub fn target_fn() -> usize {{\n",
+                "-    let answer = 41;\n",
+                "+    let answer = 42;\n",
+                "     answer\n",
+                " }}\n",
+                "diff --git a/pad.txt b/pad.txt\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/pad.txt\n",
+                "@@ -0,0 +1,{pad_count} @@\n",
+                "{pad_hunk}",
+                "diff --git a/beta.rs b/beta.rs\n",
+                "--- a/beta.rs\n",
+                "+++ b/beta.rs\n",
+                "@@ -1,3 +1,3 @@\n",
+                " pub fn off_budget_fn(input: usize) -> usize {{\n",
+                "-    input\n",
+                "+    input + 1\n",
+                " }}\n",
+            ),
+            pad_count = pad_lines_count,
+            pad_hunk = pad_hunk_body,
+        );
+        let model = crate::diff::parse_diff(&diff).expect("parse diff");
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+        let cache = crate::diffdoc::WorkspaceCache::new();
+        let pending = crate::diffdoc::PendingParses::new(0);
+        let built = crate::diffdoc::build_diff_document_with_options(
+            &diff,
+            &model,
+            &ws,
+            Some(&cache),
+            ViewMode::Source,
+            None,
+            Some(&pending),
+        )
+        .expect("build deferred diff");
+        let src = crate::diffedit::diff_source(
+            ws.clone(),
+            built.edit,
+            Some(cache),
+            None,
+            Some(pending.clone()),
+        );
+
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions {
+                color: true,
+                ..SessionOptions::default()
+            },
+            90,
+            24,
+            None,
+            Some(src),
+            None,
+        );
+
+        let has_syntax_span = |doc: &Document, needle: &str| -> bool {
+            let line = doc
+                .lines
+                .iter()
+                .find(|l| l.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing line containing {needle:?}"));
+            let body_spans: Vec<&Span> = line.spans.iter().filter(|sp| sp.col >= 1).collect();
+            !body_spans.is_empty() && body_spans.iter().any(|sp| sp.cls != TokenClass::Plain)
+        };
+
+        // Negative baseline: with budget 0 and beta.rs past IN_PLACE_PARSE_BUDGET, PendingParses
+        // is unsettled and off-budget beta.rs has no syntax spans on context, deleted, or added lines.
+        assert!(!pending.is_settled());
+        assert!(pending.is_file_unfinished(0));
+        assert!(pending.is_file_unfinished(2));
+        assert!(!has_syntax_span(s.doc(), "+    let answer = 42;"));
+        assert!(!has_syntax_span(s.doc(), "pub fn off_budget_fn"));
+        assert!(!has_syntax_span(s.doc(), "+    input + 1"));
+        assert!(s.doc().definitions.is_empty());
+
+        // Negative action: when all files are collapsed (`F`), `Ctrl-L` does not expand or settle
+        // PendingParses, leaving off-budget sections unhighlighted.
+        press(&mut s, &["F", "ctrl-l"]);
+        assert_eq!(
+            s.message,
+            "Move to a hunk's edge, then Ctrl-L to expand it."
+        );
+        assert!(!pending.is_settled());
+        assert!(!has_syntax_span(s.doc(), "pub fn off_budget_fn"));
+        press(&mut s, &["E"]);
+
+        // Positive case: selecting alpha.rs's hunk and pressing `Ctrl-L` expands upward, settles
+        // PendingParses, and syntax-highlights both the expanded hunk and off-budget beta.rs.
+        let alpha_hunk_idx = s
+            .doc()
+            .flat_structure
+            .iter()
+            .position(|n| n.kind == StructureKind::Hunk)
+            .expect("alpha.rs hunk");
+        s.select_node(alpha_hunk_idx);
+        press(&mut s, &["ctrl-l"]);
+
+        assert!(pending.is_settled());
+        assert!(!pending.is_file_unfinished(0));
+        assert!(!pending.is_file_unfinished(2));
+        assert!(
+            s.doc()
+                .lines
+                .iter()
+                .any(|l| l.text.contains("pub fn middle_helper()")),
+            "expected upward context reveal in alpha.rs"
+        );
+        assert!(has_syntax_span(s.doc(), "pub fn middle_helper()"));
+        assert!(has_syntax_span(s.doc(), "+    let answer = 42;"));
+        assert!(has_syntax_span(s.doc(), "pub fn off_budget_fn"));
+        assert!(has_syntax_span(s.doc(), "+    input + 1"));
+        assert!(s.doc().definitions.contains_key("off_budget_fn"));
+
+        let expanded_model =
+            crate::diff::parse_diff(&s.doc().text).expect("parse expanded diff text");
+        let sync_expanded =
+            crate::diffdoc::build_diff_document(&s.doc().text, &expanded_model, &ws);
+        assert_eq!(s.doc().lines, sync_expanded.doc.lines);
+        assert_eq!(s.doc().structure, sync_expanded.doc.structure);
+        assert_eq!(s.doc().definitions, sync_expanded.doc.definitions);
+    }
+
+    #[test]
+    fn large_diff_over_max_cached_sections_preserves_batch_highlights_across_rendered_toggle_and_clamps_top()
+    {
+        let dir = TempGuard(temp_dir("large-rendered-stream"));
+        let mut diff = String::new();
+
+        // File 0: Markdown in first batch.
+        fs::write(
+            dir.0.join("early.md"),
+            "# Early Guide\n\nSee **bold** early text.\n",
+        )
+        .expect("write early.md");
+        diff.push_str(concat!(
+            "diff --git a/early.md b/early.md\n",
+            "--- a/early.md\n",
+            "+++ b/early.md\n",
+            "@@ -1,3 +1,3 @@\n",
+            " # Early Guide\n",
+            " \n",
+            "-See plain early text.\n",
+            "+See **bold** early text.\n",
+        ));
+
+        // File 1: TypeScript in first batch.
+        fs::write(
+            dir.0.join("early.ts"),
+            "export function earlyTs(): number {\n  return 42;\n}\n",
+        )
+        .expect("write early.ts");
+        diff.push_str(concat!(
+            "diff --git a/early.ts b/early.ts\n",
+            "--- a/early.ts\n",
+            "+++ b/early.ts\n",
+            "@@ -1,3 +1,3 @@\n",
+            " export function earlyTs(): number {\n",
+            "-  return 41;\n",
+            "+  return 42;\n",
+            " }\n",
+        ));
+
+        // File 2: Rust in first batch.
+        fs::write(
+            dir.0.join("early.rs"),
+            "pub fn early_rs() -> usize {\n    7\n}\n",
+        )
+        .expect("write early.rs");
+        diff.push_str(concat!(
+            "diff --git a/early.rs b/early.rs\n",
+            "--- a/early.rs\n",
+            "+++ b/early.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " pub fn early_rs() -> usize {\n",
+            "-    6\n",
+            "+    7\n",
+            " }\n",
+        ));
+
+        // Files 3..513: 510 TypeScript files pushing total count to 516 (> 512 MAX_CACHED_SECTION_FILES).
+        for i in 3..513 {
+            let name = format!("pad_{i:03}.ts");
+            fs::write(dir.0.join(&name), format!("export const pad{i} = {i};\n"))
+                .expect("write pad ts");
+            diff.push_str(&format!(
+                "diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-export const pad{i} = 0;\n+export const pad{i} = {i};\n"
+            ));
+        }
+
+        // File 513: Markdown in second batch with repeated bold delimiters that wrap across
+        // multiple rows before rendering and collapse to fewer rows once `**` markers are stripped.
+        let long_md_line: String = (0..30).map(|i| format!("**b{i:02}**")).collect::<Vec<_>>().join(" ");
+        fs::write(
+            dir.0.join("late_wrap.md"),
+            format!("# Late Wrap\n\n{long_md_line}\n"),
+        )
+        .expect("write late_wrap.md");
+        diff.push_str(&format!(
+            "diff --git a/late_wrap.md b/late_wrap.md\n--- a/late_wrap.md\n+++ b/late_wrap.md\n@@ -1,3 +1,3 @@\n # Late Wrap\n \n-Open old docs.\n+{long_md_line}\n"
+        ));
+
+        // File 514: Markdown in final batch.
+        fs::write(
+            dir.0.join("late_clamp.md"),
+            "# Late Clamp\n\nCheck **final** note.\n",
+        )
+        .expect("write late_clamp.md");
+        diff.push_str(concat!(
+            "diff --git a/late_clamp.md b/late_clamp.md\n",
+            "--- a/late_clamp.md\n",
+            "+++ b/late_clamp.md\n",
+            "@@ -1,3 +1,3 @@\n",
+            " # Late Clamp\n",
+            " \n",
+            "-Check draft note.\n",
+            "+Check **final** note.\n",
+        ));
+
+        // File 515: Rust in final batch.
+        fs::write(
+            dir.0.join("late.rs"),
+            "pub fn late_rs() -> usize {\n    99\n}\n",
+        )
+        .expect("write late.rs");
+        diff.push_str(concat!(
+            "diff --git a/late.rs b/late.rs\n",
+            "--- a/late.rs\n",
+            "+++ b/late.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " pub fn late_rs() -> usize {\n",
+            "-    98\n",
+            "+    99\n",
+            " }\n",
+        ));
+
+        let model = crate::diff::parse_diff(&diff).expect("parse 516-file diff");
+        assert_eq!(model.files.len(), 516);
+        let ws = crate::diffdoc::real_workspace(&dir.0);
+
+        let sync_source = crate::diffdoc::build_diff_document_with_options(
+            &diff,
+            &model,
+            &ws,
+            None,
+            ViewMode::Source,
+            None,
+            None,
+        )
+        .expect("sync source");
+        let sync_rendered = crate::diffdoc::build_diff_document_with_options(
+            &diff,
+            &model,
+            &ws,
+            None,
+            ViewMode::Rendered,
+            None,
+            None,
+        )
+        .expect("sync rendered");
+
+        let cache = crate::diffdoc::WorkspaceCache::new();
+        let pending = crate::diffdoc::PendingParses::new(0);
+        let built = crate::diffdoc::build_diff_document_with_options(
+            &diff,
+            &model,
+            &ws,
+            Some(&cache),
+            ViewMode::Source,
+            None,
+            Some(&pending),
+        )
+        .expect("deferred source");
+        let src = crate::diffedit::diff_source(
+            ws,
+            built.edit,
+            Some(cache),
+            None,
+            Some(pending.clone()),
+        );
+        let hl = pending
+            .take_bound_section_highlighter()
+            .expect("bound highlighter");
+        let mut s = Session::new(
+            built.doc,
+            SessionOptions {
+                color: true,
+                ..SessionOptions::default()
+            },
+            60,
+            20,
+            None,
+            Some(src),
+            None,
+        );
+
+        let f0 = &model.files[0];
+        let f1 = &model.files[1];
+        let f2 = &model.files[2];
+        let f513 = &model.files[513];
+        let f514 = &model.files[514];
+        let f515 = &model.files[515];
+
+        // Negative baseline: all 516 files start unfinished with no syntax definitions.
+        assert!(!pending.is_settled());
+        assert!(pending.is_file_unfinished(0));
+        assert!(pending.is_file_unfinished(1));
+        assert!(pending.is_file_unfinished(2));
+        assert!(pending.is_file_unfinished(513));
+        assert!(pending.is_file_unfinished(514));
+        assert!(pending.is_file_unfinished(515));
+        assert!(s.doc().definitions.is_empty());
+
+        // 1. Apply first batch (files 0..258) in ViewMode::Source.
+        let doc_ver_before = s.doc_version;
+        let batch1: Vec<_> = (0..258).map(|i| hl.highlight_section(i, None)).collect();
+        s.apply_completed_sections(batch1);
+        assert_eq!(s.doc_version, doc_ver_before + 1);
+        assert!(!pending.is_file_unfinished(0));
+        assert!(!pending.is_file_unfinished(1));
+        assert!(!pending.is_file_unfinished(2));
+        assert!(pending.is_file_unfinished(513));
+        assert!(pending.is_file_unfinished(514));
+        assert!(pending.is_file_unfinished(515));
+        assert_eq!(
+            &s.doc().lines[f1.header_line..=f1.end_line],
+            &sync_source.doc.lines[f1.header_line..=f1.end_line]
+        );
+        assert_eq!(
+            &s.doc().lines[f2.header_line..=f2.end_line],
+            &sync_source.doc.lines[f2.header_line..=f2.end_line]
+        );
+
+        // 2. Toggle `v` to ViewMode::Rendered mid-stream while files 258..516 remain unfinished:
+        // batch 1's TypeScript and Rust sections keep their syntax highlighting even though the
+        // diff has > 512 files, batch 1's Markdown section renders immediately, and unfinished
+        // late Markdown/Rust sections remain unrendered/unhighlighted.
+        press(&mut s, &["v"]);
+        assert_eq!(s.view_mode, ViewMode::Rendered);
+        assert_eq!(
+            &s.doc().lines[f0.header_line..=f0.end_line],
+            &sync_rendered.doc.lines[f0.header_line..=f0.end_line]
+        );
+        assert_eq!(
+            &s.doc().lines[f1.header_line..=f1.end_line],
+            &sync_rendered.doc.lines[f1.header_line..=f1.end_line]
+        );
+        assert_eq!(
+            &s.doc().lines[f2.header_line..=f2.end_line],
+            &sync_rendered.doc.lines[f2.header_line..=f2.end_line]
+        );
+        assert!(s.doc().definitions.contains_key("earlyTs"));
+        assert!(s.doc().definitions.contains_key("early_rs"));
+        assert_ne!(
+            &s.doc().lines[f513.header_line..=f513.end_line],
+            &sync_rendered.doc.lines[f513.header_line..=f513.end_line]
+        );
+        assert_ne!(
+            &s.doc().lines[f514.header_line..=f514.end_line],
+            &sync_rendered.doc.lines[f514.header_line..=f514.end_line]
+        );
+        assert_ne!(
+            &s.doc().lines[f515.header_line..=f515.end_line],
+            &sync_rendered.doc.lines[f515.header_line..=f515.end_line]
+        );
+        assert!(!s.doc().definitions.contains_key("late_rs"));
+
+        // 3. Turn on line wrapping (`\`) and scroll to bottom (`G`). When batch 2a (files 258..514)
+        // renders late_wrap.md's long URL into a short line, wrapped row count shrinks and
+        // apply_completed_sections restores/clamps `self.top` within the new `last_top()`.
+        press(&mut s, &["\\", "G"]);
+        assert!(s.wrap_lines());
+        let wrapped_top_before = s.top;
+        assert_eq!(wrapped_top_before, s.last_top());
+        let batch2a: Vec<_> = (258..514).map(|i| hl.highlight_section(i, None)).collect();
+        s.apply_completed_sections(batch2a);
+        let wrapped_last_top_after = s.last_top();
+        assert!(
+            wrapped_last_top_after < wrapped_top_before,
+            "rendering late_wrap.md must shrink wrapped row count"
+        );
+        assert!(
+            s.top <= wrapped_last_top_after,
+            "wrapped top {} must be clamped to new last_top {}",
+            s.top,
+            wrapped_last_top_after
+        );
+
+        // 4. Turn wrapping off (`\\` twice), set an out-of-range `self.top`, and apply batch 2b
+        // (files 514..516): `clamp_scroll()` clamps `self.top`, updates both `current_doc` and
+        // `source_doc`, and marks those files finished in `unfinished_tracker`.
+        press(&mut s, &["\\", "\\"]);
+        assert!(!s.wrap_lines());
+        s.top = s.doc().lines.len() + 100;
+        let batch2b: Vec<_> = (514..516).map(|i| hl.highlight_section(i, None)).collect();
+        s.apply_completed_sections(batch2b);
+        let unwrapped_last_top = s.last_top();
+        assert_eq!(s.top, unwrapped_last_top);
+        assert!(!pending.is_file_unfinished(513));
+        assert!(!pending.is_file_unfinished(514));
+        assert!(!pending.is_file_unfinished(515));
+
+        assert_eq!(s.doc().lines, sync_rendered.doc.lines);
+        assert_eq!(s.doc().structure, sync_rendered.doc.structure);
+        assert_eq!(s.doc().definitions, sync_rendered.doc.definitions);
+        assert!(s.doc().definitions.contains_key("late_rs"));
+
+        // Toggling `v` back to Source and back to Rendered again (even before `pending.settle()`)
+        // matches both synchronous documents because `source_doc` and `unfinished_tracker` were
+        // updated for sections completed while in ViewMode::Rendered.
+        press(&mut s, &["v"]);
+        assert_eq!(s.view_mode, ViewMode::Source);
+        assert_eq!(s.doc().lines, sync_source.doc.lines);
+        assert_eq!(s.doc().structure, sync_source.doc.structure);
+        assert_eq!(s.doc().definitions, sync_source.doc.definitions);
+
+        press(&mut s, &["v"]);
+        assert_eq!(s.view_mode, ViewMode::Rendered);
+        assert_eq!(s.doc().lines, sync_rendered.doc.lines);
+    }
+
+    #[test]
+    fn non_printable_detection_and_edit_notice_use_document_lines_when_text_diverges() {
+        // 1. Positive: `lines` contains a tab/control char while `text` is clean ASCII.
+        let mut lines_have_ctrl = Document::plain("clean ascii");
+        lines_have_ctrl.lines = vec![Line::plain("col1\tcol2")];
+        let dir = TempGuard(temp_dir("diverged-nonprint"));
+        let path = dir.0.join("sample.txt");
+        fs::write(&path, "col1\tcol2").expect("write sample.txt");
+        let src1 = file_source(
+            path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut s1 = Session::new(
+            lines_have_ctrl,
+            SessionOptions::default(),
+            80,
+            20,
+            None,
+            Some(src1),
+            None,
+        );
+        assert!(s1.has_non_printables());
+        press(&mut s1, &["e"]);
+        assert!(
+            s1.message
+                .contains("Non-printables shown as control pictures for editing."),
+            "got message: {:?}",
+            s1.message
+        );
+
+        // 2. Negative: `lines` are clean ASCII while `text` contains control characters.
+        let mut lines_clean = Document::plain("dirty\t\x07raw");
+        lines_clean.lines = vec![Line::plain("clean line")];
+        let clean_path = dir.0.join("clean.txt");
+        fs::write(&clean_path, "clean line").expect("write clean.txt");
+        let src2 = file_source(
+            clean_path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let mut s2 = Session::new(
+            lines_clean,
+            SessionOptions::default(),
+            80,
+            20,
+            None,
+            Some(src2),
+            None,
+        );
+        assert!(!s2.has_non_printables());
+        press(&mut s2, &["e"]);
+        assert_eq!(s2.message, "");
     }
 }

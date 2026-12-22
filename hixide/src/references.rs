@@ -49,7 +49,7 @@ pub fn find_references(
         for span in &doc_line.spans {
             if span.text != name
                 || !span.cls.is_identifier_occurrence()
-                || span.exact_definition_name.is_some()
+                || span.exact_definition_name().is_some()
             {
                 continue;
             }
@@ -94,7 +94,7 @@ pub fn find_dependencies(doc: &Document, node: &StructureNode) -> Vec<Dependency
             if line == node.end_line && span.col >= node.end_col {
                 continue;
             }
-            if !span.cls.is_identifier_occurrence() || span.exact_definition_name.is_some() {
+            if !span.cls.is_identifier_occurrence() || span.exact_definition_name().is_some() {
                 continue;
             }
             let text = &span.text;
@@ -155,17 +155,15 @@ pub fn collect_ident_uses_bounded(
             if line == node.end_line && span.col >= node.end_col {
                 continue;
             }
-            if !span.cls.is_identifier_occurrence() && span.exact_definition_name.is_none() {
+            if !span.cls.is_identifier_occurrence() && span.exact_definition_name().is_none() {
                 continue;
             }
-            let exact_definition_only = span.exact_definition_name.is_some();
+            let exact_definition_only = span.exact_definition_name().is_some();
             let text = span
-                .exact_definition_name
-                .as_deref()
+                .exact_definition_name()
                 .unwrap_or(&span.text);
             let display_name = span
-                .exact_definition_display_name
-                .as_deref()
+                .exact_definition_display_name()
                 .unwrap_or(text);
             let dedupe_by_name = !exact_definition_only;
             if Some(span_offset) == node.name_offset || (dedupe_by_name && seen.contains(text)) {
@@ -228,6 +226,7 @@ pub fn ancestors_of(flat: &[StructureNode], node: &StructureNode) -> Vec<Structu
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Arc;
     use crate::model::{Definition, Line, Span};
 
     fn ident(col: usize, text: &str, cls: TokenClass) -> Span {
@@ -262,7 +261,7 @@ mod tests {
     #[test]
     fn find_references_respects_boundary_columns_and_token_classes() {
         let doc = Document {
-            text: "bar  bar\nbar  bar".to_owned(),
+            text: Arc::from("bar  bar\nbar  bar"),
             lines: vec![
                 Line::with_spans(
                     "bar  bar",
@@ -316,11 +315,11 @@ mod tests {
             }],
         );
         let mut exact_call = Span::simple(40, "call", TokenClass::PropertyName);
-        exact_call.exact_definition_name = Some("call".to_owned());
-        exact_call.exact_definition_display_name = Some("worker.call".to_owned());
+        exact_call.set_exact_definition_name(Some("call".to_owned()));
+        exact_call.set_exact_definition_display_name(Some("worker.call".to_owned()));
 
         let doc = Document {
-            text: text.to_owned(),
+            text: Arc::from(text),
             lines: vec![
                 Line::with_spans(
                     "const helper = 1;",

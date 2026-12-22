@@ -726,7 +726,7 @@ pub fn parse_document(grammar: &TreeSitterGrammar, text: &str) -> Document {
     let flat_structure = flatten_structure(&structure);
     let lines = color_lines(grammar, compiled, &parse, text, None, None);
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines,
         structure,
         flat_structure,

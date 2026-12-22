@@ -3,7 +3,7 @@ use crate::model::{Line, Span, TokenClass};
 use crate::theme::{bracket_style, dialog_style_for, line_bg, style_for};
 
 pub fn span_style(span: &Span) -> Style {
-    let base = match (span.cls, span.bracket_depth) {
+    let base = match (span.cls, span.bracket_depth()) {
         (TokenClass::Bracket, Some(depth)) => bracket_style(depth),
         _ => style_for(span.cls),
     };
@@ -15,16 +15,16 @@ pub fn overlay_span_style(span: &Span) -> Style {
 }
 
 fn with_rich_modifiers(mut style: Style, span: &Span) -> Style {
-    if span.bold {
+    if span.bold() {
         style.bold = true;
     }
-    if span.italic {
+    if span.italic() {
         style.italic = true;
     }
-    if span.underline {
+    if span.underline() {
         style.underline = true;
     }
-    if span.strikethrough {
+    if span.strikethrough() {
         style.strikethrough = true;
     }
     style
@@ -72,10 +72,10 @@ mod tests {
         assert_ne!(span_style(&b0), span_style(&plain_bracket));
 
         let mut rich = Span::simple(0, "note", TokenClass::Comment);
-        rich.bold = true;
-        rich.italic = true;
-        rich.underline = true;
-        rich.strikethrough = true;
+        rich.set_bold(true);
+        rich.set_italic(true);
+        rich.set_underline(true);
+        rich.set_strikethrough(true);
 
         let s = span_style(&rich);
         assert!(s.bold && s.italic && s.underline && s.strikethrough);

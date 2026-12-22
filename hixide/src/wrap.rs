@@ -87,6 +87,16 @@ pub struct WordWrapLine {
     pub prefix_width: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecoratedLineWidths {
+    first_source_width: usize,
+    continuation_stride: usize,
+    first_continuation_stride: usize,
+    first_suffix_width: usize,
+    first_continuation_suffix_width: usize,
+    continuation_suffix_width: usize,
+}
+
 /// Complete row layout for a slice of logical lines at a fixed content width.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrapPlan {
@@ -95,14 +105,30 @@ pub struct WrapPlan {
     pub row_stride: usize,
     pub first_row: Vec<usize>,
     pub last_row: Vec<usize>,
-    pub first_source_width: Vec<usize>,
-    pub continuation_stride: Vec<usize>,
-    pub first_continuation_stride: Vec<usize>,
-    pub first_suffix_width: Vec<usize>,
-    pub first_continuation_suffix_width: Vec<usize>,
-    pub continuation_suffix_width: Vec<usize>,
     pub line_width: Vec<usize>,
-    pub word_rows: Vec<Option<WordWrapLine>>,
+    decorated: HashMap<usize, DecoratedLineWidths>,
+    pub word_rows: HashMap<usize, WordWrapLine>,
+}
+
+impl WrapPlan {
+    #[inline]
+    fn widths_at(&self, line: usize, single_row: bool) -> DecoratedLineWidths {
+        if let Some(&dec) = self.decorated.get(&line) {
+            return dec;
+        }
+        DecoratedLineWidths {
+            first_source_width: if single_row {
+                self.row_width
+            } else {
+                self.row_stride
+            },
+            continuation_stride: self.row_stride,
+            first_continuation_stride: self.row_stride,
+            first_suffix_width: 0,
+            first_continuation_suffix_width: 0,
+            continuation_suffix_width: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,10 +204,11 @@ pub fn wrapped_row_at(plan: &WrapPlan, row: usize) -> Option<WrappedRow> {
     }
     let within = row - plan.first_row[lo];
     let last_within = plan.last_row[lo] - plan.first_row[lo];
-    let first_source = plan.first_source_width[lo];
-    let first_cont_stride = plan.first_continuation_stride[lo];
-    let stride = plan.continuation_stride[lo];
-    let word_rows = plan.word_rows[lo].as_ref();
+    let widths = plan.widths_at(lo, last_within == 0);
+    let first_source = widths.first_source_width;
+    let first_cont_stride = widths.first_continuation_stride;
+    let stride = widths.continuation_stride;
+    let word_rows = plan.word_rows.get(&lo);
 
     let offset = if let Some(wr) = word_rows {
         wr.offsets[within]
@@ -204,11 +231,11 @@ pub fn wrapped_row_at(plan: &WrapPlan, row: usize) -> Option<WrappedRow> {
     };
 
     let suffix_width = if within == 0 {
-        plan.first_suffix_width[lo]
+        widths.first_suffix_width
     } else if within == 1 {
-        plan.first_continuation_suffix_width[lo]
+        widths.first_continuation_suffix_width
     } else {
-        plan.continuation_suffix_width[lo]
+        widths.continuation_suffix_width
     };
     let continues = within < last_within;
     let available = plan.row_width - suffix_width;
@@ -262,7 +289,7 @@ pub fn wrapped_row_for_position(
     let first = plan.first_row[line];
     let last = plan.last_row[line];
     let col = display_col;
-    if let Some(wr) = plan.word_rows[line].as_ref() {
+    if let Some(wr) = plan.word_rows.get(&line) {
         let mut lo = 0usize;
         let mut hi = wr.offsets.len() - 1;
         while lo < hi {
@@ -276,13 +303,14 @@ pub fn wrapped_row_for_position(
         return wrapped_row_at(plan, first + lo);
     }
     let mut row = first;
-    let first_source = plan.first_source_width[line];
+    let widths = plan.widths_at(line, first == last);
+    let first_source = widths.first_source_width;
     if first < last && col >= first_source {
-        let first_cont_stride = plan.first_continuation_stride[line];
+        let first_cont_stride = widths.first_continuation_stride;
         let after_first = col - first_source;
         row = first + 1;
         if first + 1 < last && after_first >= first_cont_stride {
-            row = first + 2 + (after_first - first_cont_stride) / plan.continuation_stride[line];
+            row = first + 2 + (after_first - first_cont_stride) / widths.continuation_stride;
         }
     }
     wrapped_row_at(plan, row.min(last))
@@ -296,25 +324,44 @@ pub fn build_wrap_plan(
     decorations: &HashMap<usize, WrapDecoration>,
     wrap_mode: ActiveWrapMode,
 ) -> WrapPlan {
+    build_wrap_plan_from(
+        lines.len(),
+        |i| &lines[i],
+        mode,
+        width,
+        decorations,
+        wrap_mode,
+    )
+}
+
+/// Lay `line_count` logical lines fetched via `line_at` out into fixed-width screen rows.
+pub fn build_wrap_plan_from<'a>(
+    line_count: usize,
+    line_at: impl Fn(usize) -> &'a Line,
+    display_mode: DisplayMode,
+    width: usize,
+    decorations: &HashMap<usize, WrapDecoration>,
+    mode: ActiveWrapMode,
+) -> WrapPlan {
     let row_width = width.max(1);
     let row_stride = row_width.saturating_sub(1).max(1);
-    let len = lines.len();
     let mut row_count = 0usize;
-    let mut first_row = Vec::with_capacity(len);
-    let mut last_row = Vec::with_capacity(len);
-    let mut first_source_width = Vec::with_capacity(len);
-    let mut continuation_stride = Vec::with_capacity(len);
-    let mut first_continuation_stride = Vec::with_capacity(len);
-    let mut first_suffix_width = Vec::with_capacity(len);
-    let mut first_continuation_suffix_width = Vec::with_capacity(len);
-    let mut continuation_suffix_width = Vec::with_capacity(len);
-    let mut line_width = Vec::with_capacity(len);
-    let mut word_rows = Vec::with_capacity(len);
+    let mut first_row = Vec::with_capacity(line_count);
+    let mut last_row = Vec::with_capacity(line_count);
+    let mut line_width = Vec::with_capacity(line_count);
+    let mut decorated = HashMap::with_capacity(decorations.len());
+    let mut word_rows = HashMap::new();
+    let has_decorations = !decorations.is_empty();
 
     let max_suffix = row_width - 1;
-    for (line_idx, line) in lines.iter().enumerate() {
+    for line_idx in 0..line_count {
+        let line = line_at(line_idx);
         first_row.push(row_count);
-        let decoration = decorations.get(&line_idx);
+        let decoration = if has_decorations {
+            decorations.get(&line_idx)
+        } else {
+            None
+        };
         let first_suffix = decoration.map_or(0, |d| d.first_width).min(max_suffix);
         let cont_suffix = decoration
             .map_or(0, |d| d.continuation_width)
@@ -344,19 +391,19 @@ pub fn build_wrap_plan(
             cont_available
         };
 
-        let disp_width = display_width(line, mode);
+        let disp_width = display_width(line, display_mode);
         line_width.push(disp_width);
         let mut count = 1usize;
         let mut wr_entry: Option<WordWrapLine> = None;
 
         if row_width > 1 && disp_width > first_available {
-            let narrow = !has_wide_character(&line.text, mode);
-            let words = wrap_mode == ActiveWrapMode::Word
+            let narrow = !has_wide_character(&line.text, display_mode);
+            let words = mode == ActiveWrapMode::Word
                 && needs_variable_word_layout(&line.text)
                 && (!narrow
                     || word_wrap_differs_from_hard(
                         &line.text,
-                        mode,
+                        display_mode,
                         disp_width,
                         row_width,
                         first_suffix,
@@ -366,7 +413,7 @@ pub fn build_wrap_plan(
             if words || !narrow {
                 wr_entry = build_word_wrap_line(
                     line,
-                    mode,
+                    display_mode,
                     row_width,
                     first_suffix,
                     first_cont_suffix,
@@ -396,17 +443,26 @@ pub fn build_wrap_plan(
 
         row_count += count;
         last_row.push(row_count - 1);
-        first_source_width.push(if count == 1 {
-            first_available
-        } else {
-            first_stride
-        });
-        first_continuation_stride.push(next_stride);
-        continuation_stride.push(later_stride);
-        first_suffix_width.push(first_suffix);
-        first_continuation_suffix_width.push(first_cont_suffix);
-        continuation_suffix_width.push(cont_suffix);
-        word_rows.push(wr_entry);
+        if decoration.is_some() {
+            decorated.insert(
+                line_idx,
+                DecoratedLineWidths {
+                    first_source_width: if count == 1 {
+                        first_available
+                    } else {
+                        first_stride
+                    },
+                    first_continuation_stride: next_stride,
+                    continuation_stride: later_stride,
+                    first_suffix_width: first_suffix,
+                    first_continuation_suffix_width: first_cont_suffix,
+                    continuation_suffix_width: cont_suffix,
+                },
+            );
+        }
+        if let Some(wr) = wr_entry {
+            word_rows.insert(line_idx, wr);
+        }
     }
 
     WrapPlan {
@@ -415,13 +471,8 @@ pub fn build_wrap_plan(
         row_stride,
         first_row,
         last_row,
-        first_source_width,
-        continuation_stride,
-        first_continuation_stride,
-        first_suffix_width,
-        first_continuation_suffix_width,
-        continuation_suffix_width,
         line_width,
+        decorated,
         word_rows,
     }
 }
@@ -929,7 +980,7 @@ mod tests {
                 &HashMap::new(),
                 ActiveWrapMode::Word,
             );
-            assert_eq!(plan.word_rows[0], None);
+            assert_eq!(plan.word_rows.get(&0), None);
         }
 
         let cases = [
@@ -1001,7 +1052,7 @@ mod tests {
                 mode,
             );
             assert_eq!(
-                wide_plan.word_rows[0].as_ref().unwrap().offsets,
+                wide_plan.word_rows.get(&0).unwrap().offsets,
                 vec![0, 2, 4]
             );
         }
@@ -1013,7 +1064,7 @@ mod tests {
             &HashMap::new(),
             ActiveWrapMode::Hard,
         );
-        assert_eq!(fixed_wide.word_rows[0], None);
+        assert_eq!(fixed_wide.word_rows.get(&0), None);
         assert_eq!(fixed_wide.row_count, 3);
 
         let solo_wide = build_wrap_plan(
@@ -1023,6 +1074,49 @@ mod tests {
             &HashMap::new(),
             ActiveWrapMode::Hard,
         );
-        assert_eq!(solo_wide.word_rows[0].as_ref().unwrap().offsets, vec![0, 2]);
+        assert_eq!(solo_wide.word_rows.get(&0).unwrap().offsets, vec![0, 2]);
+    }
+
+    #[test]
+    fn build_wrap_plan_from_matches_slice_and_skips_unselected_lines() {
+        let backing = lines_of("  #  alpha beta\nSKIPPED VERY LONG LINE THAT MUST NOT BE READ\n漢字xy");
+        let selected_indices = [0usize, 2usize];
+        let materialized = vec![backing[0].clone(), backing[2].clone()];
+        let from_accessor = build_wrap_plan_from(
+            selected_indices.len(),
+            |idx| &backing[selected_indices[idx]],
+            DisplayMode::Pictures,
+            9,
+            &HashMap::new(),
+            ActiveWrapMode::Word,
+        );
+        let from_slice = build_wrap_plan(
+            &materialized,
+            DisplayMode::Pictures,
+            9,
+            &HashMap::new(),
+            ActiveWrapMode::Word,
+        );
+        assert_eq!(from_accessor, from_slice);
+
+        let full_plan = build_wrap_plan(
+            &backing,
+            DisplayMode::Pictures,
+            9,
+            &HashMap::new(),
+            ActiveWrapMode::Word,
+        );
+        assert_ne!(from_accessor.row_count, full_plan.row_count);
+
+        let empty_plan = build_wrap_plan_from(
+            0,
+            |_| panic!("empty plan must not invoke line_at"),
+            DisplayMode::Pictures,
+            9,
+            &HashMap::new(),
+            ActiveWrapMode::Hard,
+        );
+        assert_eq!(empty_plan.row_count, 0);
+        assert_eq!(wrapped_row_at(&empty_plan, 0), None);
     }
 }

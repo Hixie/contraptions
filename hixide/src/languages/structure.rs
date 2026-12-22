@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::languages::classes::lines_from_classes_with_starts;
 use crate::lines::{CodePointColumns, compute_line_starts, line_index_of};
@@ -72,7 +73,7 @@ pub struct LocatedEntry {
     pub start_offset: usize,
     pub end_offset: usize,
     pub ast_kind: String,
-    pub meta: Option<NodeMeta>,
+    pub meta: Option<Arc<NodeMeta>>,
 }
 
 #[derive(Debug)]
@@ -150,7 +151,7 @@ pub fn scanned_document(
     let flat_structure = flatten_structure(&structure);
     let lines = lines_from_classes_with_starts(text, classes, &source.line_starts);
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines,
         structure,
         flat_structure,

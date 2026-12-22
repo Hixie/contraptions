@@ -127,7 +127,7 @@ pub fn yaml_highlight_lines(text: &str) -> Vec<Line> {
 
 pub fn yaml_document(text: &str) -> Document {
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines: yaml_highlight_lines(text),
         structure: Vec::new(),
         flat_structure: Vec::new(),
@@ -219,7 +219,7 @@ fn push_span(
     }
     let segment = &line[start..end];
     let mut span = Span::simple(*col, segment, cls);
-    span.bracket_depth = bracket_depth;
+    span.set_bracket_depth(bracket_depth);
     *col += segment.chars().count();
     spans.push(span);
 }

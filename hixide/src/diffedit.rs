@@ -7,22 +7,26 @@ use regex::Regex;
 use crate::ansi::cp_len;
 use crate::commitmsg::{
     CommitHeader, CommitMessage, GitRunner, MESSAGE_INDENT, extract_message,
-    find_commit_header_candidates, find_commit_headers, find_commit_messages, message_at,
-    same_commit, without_transport_cr,
+    find_commit_header_candidates_for_diff, find_commit_headers, find_commit_headers_for_diff,
+    find_commit_messages, find_commit_messages_for_diff, message_at, same_commit,
+    without_transport_cr,
 };
 use crate::diff::{
-    DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel, parse_diff, side_start, strip_first_char,
+    DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel, parse_diff, parse_index_line,
+    side_start, strip_first_char,
 };
 use crate::diffcounts::DiffCountFileContext;
 use crate::diffdoc::{
     DiffEdit, DiffFileLanguages, DiffWorkspace, PendingParses, WorkspaceCache,
-    build_diff_document_with_options, diff_languages,
+    build_diff_document_with_options, compute_old_file_lines, diff_languages,
+    render_diff_document_from_source,
 };
 use crate::editsource::{
     EditPolicy, EditRegionKind, EditableSource, ExpandResult, HunkRoom, ParsedHunk, PendingAmend,
     RevealedRange, RevertResult, RevertScope, SaveOptions, short_name,
 };
 use crate::languages::{Highlighter, Language, can_render_diff_lines, plain_text_language};
+use crate::lines::{LineSlice, compute_line_starts, lines_equal_text, same_str};
 use crate::model::{
     BlameRequest, BlameTarget, Document, FileBlameRequest, Line, LineBg, LineEnding,
     LineEndingProvenance, Span, TokenClass, ViewMode,
@@ -31,8 +35,23 @@ use crate::model::{
 const DEFAULT_EXPAND_AMOUNT: usize = 10;
 const MAX_COMPARED_LINE_PAIRS: usize = 1 << 22;
 
+static EMPTY_DIFF_MODEL: DiffModel = DiffModel {
+    files: Vec::new(),
+    lines: Vec::new(),
+};
+
 fn first_char(s: &str) -> Option<char> {
     s.chars().next()
+}
+
+fn compute_hunk_offsets(model: &DiffModel) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(model.files.len());
+    let mut total = 0usize;
+    for file in &model.files {
+        offsets.push(total);
+        total += file.hunks.len();
+    }
+    offsets
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +119,7 @@ fn mutable_hunks(edit: &DiffEdit, commit_owners: &[Option<String>]) -> Vec<Mutab
             let file = hunk
                 .abs_path
                 .as_ref()
-                .and_then(|p| edit.file_text.get(p).map(String::as_str));
+                .and_then(|p| edit.file_text.get(p).map(Arc::as_ref));
             let anchored = hunk.verified
                 && hunk.abs_path.is_some()
                 && (hunk.new_count > 0
@@ -121,18 +140,13 @@ fn mutable_hunks(edit: &DiffEdit, commit_owners: &[Option<String>]) -> Vec<Mutab
         .collect()
 }
 
-fn hunk_commit_owners(text: &str, git: Option<&dyn GitRunner>) -> Vec<Option<String>> {
-    let Some(model) = parse_diff(text) else {
-        return Vec::new();
-    };
-    let lines: Vec<&str> = text.split('\n').collect();
-    let headers = find_commit_headers(&lines);
-    let candidates = find_commit_header_candidates(&lines);
-    static INDEX_LINE_RE: OnceLock<Regex> = OnceLock::new();
-    let index_re = INDEX_LINE_RE.get_or_init(|| {
-        Regex::new(r"^index ([0-9a-f]{4,64})\.\.([0-9a-f]{4,64})(?:\s|$)").expect("index re")
-    });
-
+fn hunk_commit_owners_with_scan(
+    slice: &LineSlice<'_>,
+    model: &DiffModel,
+    headers: &[CommitHeader],
+    candidates: &[CommitHeader],
+    git: Option<&dyn GitRunner>,
+) -> Vec<Option<String>> {
     let mut owners = Vec::new();
     for file in &model.files {
         let mut owner: Option<String> = None;
@@ -144,10 +158,10 @@ fn hunk_commit_owners(text: &str, git: Option<&dyn GitRunner>) -> Vec<Option<Str
                 .hunks
                 .first()
                 .map_or(file.end_line + 1, |h| h.header_line);
-            let objects = lines[file.header_line..first_hunk.min(lines.len())]
-                .iter()
-                .find_map(|line| index_re.captures(without_transport_cr(line)));
-            if let Some(caps) = objects {
+            let limit = first_hunk.min(slice.len());
+            let objects = (file.header_line..limit)
+                .find_map(|idx| parse_index_line(without_transport_cr(slice.line(idx))));
+            if let Some((old_obj, new_obj)) = objects {
                 for candidate in candidates.iter().rev() {
                     if candidate.line >= file.header_line {
                         continue;
@@ -156,8 +170,8 @@ fn hunk_commit_owners(text: &str, git: Option<&dyn GitRunner>) -> Vec<Option<Str
                         &candidate.sha,
                         file.old_path.as_deref(),
                         file.new_path.as_deref(),
-                        &caps[1],
-                        &caps[2],
+                        old_obj,
+                        new_obj,
                     ) {
                         owner = Some(candidate.sha.clone());
                         break;
@@ -165,10 +179,8 @@ fn hunk_commit_owners(text: &str, git: Option<&dyn GitRunner>) -> Vec<Option<Str
                 }
             }
         } else {
-            for header in &headers {
-                if header.line >= file.header_line {
-                    break;
-                }
+            let ci = headers.partition_point(|h| h.line < file.header_line);
+            if let Some(header) = ci.checked_sub(1).and_then(|i| headers.get(i)) {
                 owner = Some(header.sha.clone());
             }
         }
@@ -260,17 +272,40 @@ fn nearby_provenance_ending(
     fallback
 }
 
+fn file_line_endings(text: &str) -> Vec<LineEnding> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut endings = Vec::new();
+    let mut line_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i > line_start && bytes[i - 1] == b'\r' {
+                endings.push(LineEnding::Crlf);
+            } else {
+                endings.push(LineEnding::Lf);
+            }
+            line_start = i + 1;
+        }
+    }
+    if line_start < bytes.len() {
+        endings.push(LineEnding::None);
+    }
+    endings
+}
+
 fn baseline_line_provenance(
-    body: &str,
-    original: Option<&FileContentLine>,
+    body_ends_with_cr: bool,
+    original_ending: Option<LineEnding>,
     diff_uses_crlf_transport: bool,
 ) -> Option<LineEndingProvenance> {
-    let orig = original?;
+    let ending = original_ending?;
     Some(LineEndingProvenance {
-        ending: orig.ending,
+        ending,
         body_carries_crlf_ending: !diff_uses_crlf_transport
-            && orig.ending == LineEnding::Crlf
-            && body.ends_with('\r'),
+            && ending == LineEnding::Crlf
+            && body_ends_with_cr,
     })
 }
 
@@ -303,8 +338,8 @@ struct HunkNewSide {
     fallback_ending: LineEnding,
 }
 
-fn hunk_new_side<S: AsRef<str>>(
-    raw_lines: &[S],
+fn hunk_new_side(
+    slice: &LineSlice<'_>,
     model: &DiffModel,
     hunk: &DiffHunk,
     info: &MutableHunk,
@@ -312,9 +347,9 @@ fn hunk_new_side<S: AsRef<str>>(
     let mut lines = Vec::new();
     let mut source_rows = Vec::new();
     let mut no_trailing_newline = false;
-    let crlf_transport = raw_lines
+    let crlf_transport = slice
         .get(hunk.header_line)
-        .is_some_and(|h| h.as_ref().ends_with('\r'));
+        .is_some_and(|h| h.ends_with('\r'));
     let mut final_new_side_line: Option<usize> = None;
 
     for line in (hunk.header_line + 1)..=hunk.end_line {
@@ -329,7 +364,7 @@ fn hunk_new_side<S: AsRef<str>>(
     for line in (hunk.header_line + 1)..=hunk.end_line {
         let kind = model.lines.get(line).map(|l| l.kind);
         if matches!(kind, Some(DiffLineKind::Ctx | DiffLineKind::Add)) {
-            let raw = raw_lines.get(line).map_or("", |s| s.as_ref());
+            let raw = slice.line(line);
             let mut body = strip_first_char(raw);
             if crlf_transport && let Some(s) = body.strip_suffix('\r') {
                 body = s;
@@ -346,9 +381,9 @@ fn hunk_new_side<S: AsRef<str>>(
         if kind == Some(DiffLineKind::Meta)
             && Some(line.saturating_sub(1)) == final_new_side_line
             && (info.old_no_trailing_newline || info.new_no_trailing_newline)
-            && raw_lines
+            && slice
                 .get(line)
-                .is_some_and(|s| without_transport_cr(s.as_ref()) == "\\ No newline at end of file")
+                .is_some_and(|s| without_transport_cr(s) == "\\ No newline at end of file")
         {
             no_trailing_newline = true;
         }
@@ -366,15 +401,79 @@ fn hunk_new_side<S: AsRef<str>>(
     }
 }
 
+enum CachedFileEndings {
+    PureLf {
+        lf_lines: usize,
+        has_unterminated_tail: bool,
+    },
+    Mixed(Vec<LineEnding>),
+}
+
+impl CachedFileEndings {
+    fn from_text(text: &str) -> Self {
+        if text.is_empty() {
+            return Self::PureLf {
+                lf_lines: 0,
+                has_unterminated_tail: false,
+            };
+        }
+        if !text.as_bytes().contains(&b'\r') {
+            let lf_lines = text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+            return Self::PureLf {
+                lf_lines,
+                has_unterminated_tail: !text.ends_with('\n'),
+            };
+        }
+        Self::Mixed(file_line_endings(text))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::PureLf {
+                lf_lines,
+                has_unterminated_tail,
+            } => *lf_lines + usize::from(*has_unterminated_tail),
+            Self::Mixed(endings) => endings.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<LineEnding> {
+        match self {
+            Self::PureLf {
+                lf_lines,
+                has_unterminated_tail,
+            } => {
+                if index < *lf_lines {
+                    Some(LineEnding::Lf)
+                } else if *has_unterminated_tail && index == *lf_lines {
+                    Some(LineEnding::None)
+                } else {
+                    None
+                }
+            }
+            Self::Mixed(endings) => endings.get(index).copied(),
+        }
+    }
+}
+
 fn diff_line_ending_provenance(
     text: &str,
-    file_text: &HashMap<String, String>,
+    file_text: &HashMap<String, Arc<str>>,
     hunks: &[MutableHunk],
     changed_hunks: Option<&HashSet<usize>>,
     parsed_model: Option<&DiffModel>,
+    line_starts: Option<&[usize]>,
 ) -> Vec<Option<LineEndingProvenance>> {
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let mut provenance = vec![None; raw_lines.len()];
+    let owned_starts;
+    let starts = match line_starts {
+        Some(s) => s,
+        None => {
+            owned_starts = compute_line_starts(text);
+            &owned_starts
+        }
+    };
+    let slice = LineSlice::new(text, starts);
+    let mut provenance = vec![None; slice.len()];
     let owned_model;
     let model = match parsed_model {
         Some(m) => m,
@@ -387,6 +486,8 @@ fn diff_line_ending_provenance(
         }
     };
 
+    let text_has_cr = text.as_bytes().contains(&b'\r');
+    let mut endings_by_path: HashMap<&str, CachedFileEndings> = HashMap::new();
     let mut hunk_index = 0usize;
     for file in &model.files {
         for hunk in &file.hunks {
@@ -404,23 +505,40 @@ fn diff_line_ending_provenance(
             let Some(base) = file_text.get(abs_path) else {
                 continue;
             };
-            let mut file_lines = file_content_lines(base);
-            if splice_start(info) + info.new_count == file_lines.len() + 1
-                && (base.is_empty() || base.ends_with('\n'))
+            let base_endings = endings_by_path
+                .entry(abs_path.as_str())
+                .or_insert_with(|| CachedFileEndings::from_text(base));
+            let base_endings_len = base_endings.len();
+            let has_virtual_trailing = splice_start(info) + info.new_count == base_endings_len + 1
+                && (base.is_empty() || base.ends_with('\n'));
+            let crlf_diff = text_has_cr
+                && slice
+                    .get(hunk.header_line)
+                    .is_some_and(|h| h.ends_with('\r'));
+            let start = splice_start(info);
+            let mut row_offset = 0usize;
+            for (line, slot) in provenance
+                .iter_mut()
+                .enumerate()
+                .take(hunk.end_line + 1)
+                .skip(hunk.header_line + 1)
             {
-                file_lines.push(FileContentLine {
-                    text: String::new(),
-                    ending: LineEnding::None,
+                if !matches!(
+                    model.lines.get(line).map(|l| l.kind),
+                    Some(DiffLineKind::Ctx | DiffLineKind::Add)
+                ) {
+                    continue;
+                }
+                let file_idx = start + row_offset;
+                row_offset += 1;
+                let orig_ending = base_endings.get(file_idx).or_else(|| {
+                    (has_virtual_trailing && file_idx == base_endings_len)
+                        .then_some(LineEnding::None)
                 });
-            }
-            let side = hunk_new_side(&raw_lines, model, hunk, info);
-            let crlf_diff = side.fallback_ending == LineEnding::Crlf;
-            for (row_offset, &source_row) in side.source_rows.iter().enumerate() {
-                provenance[source_row] = baseline_line_provenance(
-                    &side.lines[row_offset],
-                    file_lines.get(splice_start(info) + row_offset),
-                    crlf_diff,
-                );
+                let body_ends_cr = text_has_cr
+                    && !crlf_diff
+                    && strip_first_char(slice.line(line)).ends_with('\r');
+                *slot = baseline_line_provenance(body_ends_cr, orig_ending, crlf_diff);
             }
         }
     }
@@ -438,13 +556,22 @@ struct FileSplice {
 
 fn collect_file_outputs(
     text: &str,
-    file_text: &HashMap<String, String>,
+    file_text: &HashMap<String, Arc<str>>,
     hunks: &[MutableHunk],
     line_endings: &[Option<LineEndingProvenance>],
     changed_hunks: Option<&HashSet<usize>>,
     parsed_model: Option<&DiffModel>,
+    line_starts: Option<&[usize]>,
 ) -> (Vec<String>, HashMap<String, String>) {
-    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let owned_starts;
+    let starts = match line_starts {
+        Some(s) => s,
+        None => {
+            owned_starts = compute_line_starts(text);
+            &owned_starts
+        }
+    };
+    let slice = LineSlice::new(text, starts);
     let owned_model;
     let model = match parsed_model {
         Some(m) => m,
@@ -474,7 +601,7 @@ fn collect_file_outputs(
             let Some(ref abs_path) = info.abs_path else {
                 continue;
             };
-            let current = hunk_new_side(&raw_lines, model, hunk, info);
+            let current = hunk_new_side(&slice, model, hunk, info);
             let row_endings = current
                 .source_rows
                 .iter()
@@ -889,13 +1016,13 @@ fn new_side_text(
     ws: &dyn DiffWorkspace,
     cache: Option<&WorkspaceCache>,
     file: &DiffFile,
-) -> Option<String> {
+) -> Option<Arc<str>> {
     let new_path = file.new_path.as_deref()?;
     let abs_path = ws.resolve(new_path)?;
     cache
         .and_then(|c| c.file(&abs_path))
         .and_then(|wf| wf.file_text)
-        .or_else(|| ws.read(&abs_path))
+        .or_else(|| ws.read(&abs_path).map(Arc::from))
 }
 
 fn file_line_count(content: &str) -> usize {
@@ -948,61 +1075,31 @@ struct LocatedHunk<'a> {
     index: usize,
 }
 
-fn locate_hunk_at(model: &DiffModel, line: usize) -> Option<LocatedHunk<'_>> {
-    let mut found = None;
-    let mut gi = 0usize;
-    for f in &model.files {
-        for h in &f.hunks {
-            if line >= h.header_line && line <= h.end_line {
-                found = Some(LocatedHunk {
-                    hunk: h,
-                    file: f,
-                    index: gi,
-                });
-            }
-            gi += 1;
-        }
+fn locate_hunk_with_offsets<'a>(
+    model: &'a DiffModel,
+    hunk_offsets: &[usize],
+    line: usize,
+) -> Option<LocatedHunk<'a>> {
+    let file_idx = diff_file_index_at(model, line)?;
+    let file = &model.files[file_idx];
+    let hi = file.hunks.partition_point(|h| h.end_line < line);
+    let hunk = file.hunks.get(hi)?;
+    if line < hunk.header_line || line > hunk.end_line {
+        return None;
     }
-    found
+    let base = hunk_offsets
+        .get(file_idx)
+        .copied()
+        .unwrap_or_else(|| model.files[..file_idx].iter().map(|f| f.hunks.len()).sum());
+    Some(LocatedHunk {
+        hunk,
+        file,
+        index: base + hi,
+    })
 }
 
-fn expand_room(
-    ws: &dyn DiffWorkspace,
-    cache: Option<&WorkspaceCache>,
-    hunks: &[MutableHunk],
-    current: &str,
-) -> HashMap<usize, HunkRoom> {
-    let mut out = HashMap::new();
-    let Some(model) = parse_diff(current) else {
-        return out;
-    };
-    let mut by_file: HashMap<Option<String>, Vec<(usize, &MutableHunk)>> = HashMap::new();
-    for (idx, h) in hunks.iter().enumerate() {
-        by_file.entry(h.abs_path.clone()).or_default().push((idx, h));
-    }
-    let mut line_counts: HashMap<Option<String>, Option<usize>> = HashMap::new();
-    let mut gi = 0usize;
-    for f in &model.files {
-        for h in &f.hunks {
-            let cur_idx = gi;
-            gi += 1;
-            let Some(range) = hunks.get(cur_idx) else {
-                continue;
-            };
-            let file_len = *line_counts
-                .entry(f.new_path.clone())
-                .or_insert_with(|| new_side_text(ws, cache, f).map(|c| file_line_count(&c)));
-            if let Some(len) = file_len {
-                let peers = by_file
-                    .get(&range.abs_path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let (_, room) = hunk_room(cur_idx, range, peers, len);
-                out.insert(h.header_line, room);
-            }
-        }
-    }
-    out
+fn locate_hunk_at(model: &DiffModel, line: usize) -> Option<LocatedHunk<'_>> {
+    locate_hunk_with_offsets(model, &[], line)
 }
 
 fn expansion_body_lines(
@@ -1448,10 +1545,9 @@ fn diff_file_side(file: &DiffFile, is_old: bool, langs: &DiffFileLanguages) -> D
 }
 
 fn diff_file_index_at(model: &DiffModel, line: usize) -> Option<usize> {
-    model
-        .files
-        .iter()
-        .position(|file| line >= file.header_line && line <= file.end_line)
+    let idx = model.files.partition_point(|file| file.end_line < line);
+    let file = model.files.get(idx)?;
+    (line >= file.header_line).then_some(idx)
 }
 
 fn diff_side_at(
@@ -1546,12 +1642,9 @@ fn diff_line_render(line_text: &str, file_side: &DiffSide, old_spans: Option<&[S
         '-' => Some(LineBg::Del),
         _ => None,
     };
-    Line {
-        text: line_text.to_owned(),
-        spans,
-        bg,
-        ..Line::default()
-    }
+    let mut line = Line::with_spans(line_text, spans);
+    line.bg = bg;
+    line
 }
 
 fn local_diff_line_edit(
@@ -1611,7 +1704,7 @@ fn local_diff_line_edit(
 
 #[derive(Clone)]
 struct CompleteHighlightSnapshot {
-    file_text: HashMap<String, String>,
+    file_text: HashMap<String, Arc<str>>,
     hunks: Vec<MutableHunk>,
 }
 
@@ -1838,6 +1931,7 @@ fn rehighlight_touched_hunks(
                                 &cf.hunks,
                                 None,
                                 Some(model),
+                                None,
                             );
                             &computed_endings
                         }
@@ -1849,6 +1943,7 @@ fn rehighlight_touched_hunks(
                         endings,
                         None,
                         Some(model),
+                        None,
                     )
                     .1
                 });
@@ -2113,17 +2208,19 @@ fn commit_regions(commits: &[CommitHeader], model: &DiffModel) -> Vec<(String, u
         .collect()
 }
 
-fn compute_commit_lines(text: &str) -> CommitLines {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let Some(model) = parse_diff(text) else {
+fn compute_commit_lines_with_headers(
+    slice: &LineSlice<'_>,
+    model: Option<&DiffModel>,
+    commits: &[CommitHeader],
+) -> CommitLines {
+    let Some(model) = model else {
         return HashMap::new();
     };
-    let regions = commit_regions(&find_commit_headers(&lines), &model);
+    let regions = commit_regions(commits, model);
     let mut out: CommitLines = HashMap::new();
     for (sha, start, end) in regions {
-        let region_lines: Vec<String> = lines[start..end]
-            .iter()
-            .map(|&l| without_transport_cr(l).to_owned())
+        let region_lines: Vec<String> = (start..end)
+            .map(|idx| without_transport_cr(slice.line(idx)).to_owned())
             .collect();
         out.entry(sha).or_default().push(region_lines);
     }
@@ -2177,149 +2274,6 @@ fn unchanged_lines(current: &[&str], before: &[String]) -> Vec<bool> {
     unchanged
 }
 
-fn diff_blame_targets(
-    text: &str,
-    saved: &CommitLines,
-    ws: &dyn DiffWorkspace,
-    mut root_fn: impl FnMut() -> Option<String>,
-) -> Vec<Option<BlameTarget>> {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut targets = vec![None; lines.len()];
-    let Some(model) = parse_diff(text) else {
-        return targets;
-    };
-    let commits = find_commit_headers(&lines);
-    let cwd = if commits.is_empty() {
-        None
-    } else {
-        root_fn()
-    };
-    if let Some(ref repo_cwd) = cwd {
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        for (sha, start, end) in commit_regions(&commits, &model) {
-            let request = BlameRequest::Commit {
-                cwd: repo_cwd.clone(),
-                rev: sha.clone(),
-            };
-            let nth = *seen.get(&sha).unwrap_or(&0);
-            seen.insert(sha.clone(), nth + 1);
-            let current: Vec<&str> = lines[start..end]
-                .iter()
-                .map(|&l| without_transport_cr(l))
-                .collect();
-            let before = saved
-                .get(&sha)
-                .and_then(|list| list.get(nth))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for (i, is_unchanged) in unchanged_lines(&current, before).into_iter().enumerate() {
-                if is_unchanged {
-                    targets[start + i] = Some(BlameTarget {
-                        request: request.clone(),
-                        line: 0,
-                        text: None,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut file_at = |path: Option<&str>,
-                       rev: Option<String>,
-                       object: Option<String>|
-     -> Option<FileBlameRequest> {
-        let p = path?;
-        if let Some(abs) = ws.resolve(p) {
-            let ap = Path::new(&abs);
-            let dir = ap
-                .parent()
-                .map_or_else(|| ".".to_owned(), |d| d.to_string_lossy().into_owned());
-            let base = ap
-                .file_name()
-                .map_or_else(|| abs.clone(), |n| n.to_string_lossy().into_owned());
-            return Some(FileBlameRequest {
-                cwd: dir,
-                path: base,
-                rev,
-                contents: None,
-                object,
-            });
-        }
-        let top = rev.as_ref().and_then(|_| root_fn())?;
-        Some(FileBlameRequest {
-            cwd: top,
-            path: p.to_owned(),
-            rev,
-            contents: None,
-            object,
-        })
-    };
-
-    for file in &model.files {
-        let commit = commits.iter().rfind(|c| c.line < file.header_line);
-        let new_side = file_at(
-            file.new_path.as_deref(),
-            commit.map(|c| c.sha.clone()),
-            None,
-        );
-        let old_side = file.old_object.as_ref().and_then(|obj| {
-            let rev = match commit {
-                Some(c) => c
-                    .parent
-                    .clone()
-                    .unwrap_or_else(|| format!("{}^", c.sha)),
-                None => "HEAD".to_owned(),
-            };
-            file_at(file.old_path.as_deref(), Some(rev), Some(obj.clone()))
-        });
-        let on_disk: Option<Vec<String>> = if commit.is_some() {
-            None
-        } else {
-            new_side.as_ref().and_then(|ns| {
-                let joined = Path::new(&ns.cwd).join(&ns.path);
-                ws.read(&joined.to_string_lossy())
-                    .map(|s| s.split('\n').map(str::to_owned).collect())
-            })
-        };
-
-        for hunk in &file.hunks {
-            let mut added: Vec<(usize, usize, String)> = Vec::new();
-            for row in (hunk.header_line + 1)..=hunk.end_line {
-                let Some(dl) = model.lines.get(row) else {
-                    continue;
-                };
-                let text = strip_first_char(lines[row]).to_owned();
-                if let Some(nl) = dl.new_line {
-                    added.push((row, nl, text));
-                } else if let (Some(ol), Some(os)) = (dl.old_line, old_side.as_ref()) {
-                    targets[row] = Some(BlameTarget {
-                        request: BlameRequest::File(os.clone()),
-                        line: ol,
-                        text: Some(text),
-                    });
-                }
-            }
-            let verified_on_disk = commit.is_some()
-                || added.iter().all(|(_, line, text)| {
-                    on_disk.as_ref().is_some_and(|disk| {
-                        disk.get(*line)
-                            .is_some_and(|d| without_transport_cr(d) == without_transport_cr(text))
-                    })
-                });
-            if verified_on_disk && let Some(ref ns) = new_side {
-                for (row, line, text) in added {
-                    targets[row] = Some(BlameTarget {
-                        request: BlameRequest::File(ns.clone()),
-                        line,
-                        text: Some(text),
-                    });
-                }
-            }
-        }
-    }
-    targets
-}
-
 //
 // Diff count contexts reconstruction
 //
@@ -2327,7 +2281,7 @@ fn diff_blame_targets(
 fn hunk_side_has_no_newline(
     hunk: &DiffHunk,
     is_old: bool,
-    raw: &[&str],
+    raw: &LineSlice<'_>,
     diff_lines: &[DiffLine],
 ) -> bool {
     for i in (hunk.header_line + 1)..=hunk.end_line {
@@ -2349,7 +2303,7 @@ fn hunk_side_has_no_newline(
 fn reconstruct_new_side(
     file: &DiffFile,
     old_lines: &[Line],
-    raw: &[&str],
+    raw: &LineSlice<'_>,
     diff_lines: &[DiffLine],
 ) -> String {
     let mut lines: Vec<String> = old_lines.iter().map(|l| l.text.clone()).collect();
@@ -2376,7 +2330,7 @@ fn reconstruct_new_side(
                 diff_lines.get(i).map(|l| l.kind),
                 Some(DiffLineKind::Ctx | DiffLineKind::Add)
             ) {
-                let mut t = strip_first_char(raw.get(i).copied().unwrap_or(""));
+                let mut t = strip_first_char(raw.line(i));
                 if header_crlf && let Some(s) = t.strip_suffix('\r') {
                     t = s;
                 }
@@ -2411,30 +2365,28 @@ fn reconstruct_new_side(
 
 fn editable_hunk_info<'a>(
     model: Option<&DiffModel>,
+    hunk_offsets: &[usize],
     save_hunks: &'a [MutableHunk],
     row: usize,
 ) -> Option<&'a MutableHunk> {
     let model = model?;
-    let mut gi = 0usize;
-    for f in &model.files {
-        for h in &f.hunks {
-            let idx = gi;
-            gi += 1;
-            if row > h.header_line && row <= h.end_line {
-                return save_hunks.get(idx).filter(|info| is_writable(info));
-            }
-        }
+    let located = locate_hunk_with_offsets(model, hunk_offsets, row)?;
+    if row <= located.hunk.header_line {
+        return None;
     }
-    None
+    save_hunks
+        .get(located.index)
+        .filter(|info| is_writable(info))
 }
 
 fn editable_hunk_region(
     model: Option<&DiffModel>,
+    hunk_offsets: &[usize],
     save_hunks: &[MutableHunk],
     line_text: &str,
     row: usize,
 ) -> Option<EditRegionKind> {
-    let info = editable_hunk_info(model, save_hunks, row)?;
+    let info = editable_hunk_info(model, hunk_offsets, save_hunks, row)?;
     match first_char(line_text) {
         Some('+' | ' ') => Some(EditRegionKind::Hunk),
         Some('-') if can_resurrect(info) => Some(EditRegionKind::Removed),
@@ -2444,11 +2396,12 @@ fn editable_hunk_region(
 
 fn editable_start(
     model: Option<&DiffModel>,
+    hunk_offsets: &[usize],
     save_hunks: &[MutableHunk],
     line_text: &str,
     row: usize,
 ) -> Option<usize> {
-    let info = editable_hunk_info(model, save_hunks, row)?;
+    let info = editable_hunk_info(model, hunk_offsets, save_hunks, row)?;
     if !matches!(first_char(line_text), Some('+' | ' ')) {
         return None;
     }
@@ -2458,13 +2411,19 @@ fn editable_start(
     Some(if has_bom_prefix { 2 } else { 1 })
 }
 
-fn diff_logical_end(model: Option<&DiffModel>, lines: &[String], row: usize) -> usize {
+fn diff_logical_end(
+    model: Option<&DiffModel>,
+    hunk_offsets: &[usize],
+    lines: &[String],
+    row: usize,
+) -> usize {
     let line = lines.get(row).map_or("", String::as_str);
     let length = cp_len(line);
     if !line.ends_with('\r') {
         return length;
     }
-    let hunk = model.and_then(|m| locate_hunk_at(m, row).map(|lh| lh.hunk));
+    let hunk = model
+        .and_then(|m| locate_hunk_with_offsets(m, hunk_offsets, row).map(|lh| lh.hunk));
     let no_trailing_nl = lines
         .get(row + 1)
         .is_some_and(|next| without_transport_cr(next) == "\\ No newline at end of file");
@@ -2529,37 +2488,84 @@ impl DiffWorkspace for EditedWorkspace<'_> {
         self.base.blob_has_utf8_bom(object)
     }
 
-    fn read_blobs(&self, objects: &[String]) -> Option<HashMap<String, String>> {
+    fn read_blobs(&self, objects: &[String]) -> Option<HashMap<String, Arc<str>>> {
         self.base.read_blobs(objects)
     }
 }
 
-#[derive(Default)]
-struct ClassifyMemo {
-    text: String,
-    model: Option<DiffModel>,
-    commits: Vec<CommitHeader>,
-    messages: Vec<CommitMessage>,
-    initialized: bool,
+#[derive(Clone)]
+struct CachedParse {
+    text: Arc<str>,
+    line_starts: Arc<Vec<usize>>,
+    model: Option<Arc<DiffModel>>,
+    hunk_offsets: Arc<Vec<usize>>,
+    revision: Option<u64>,
+    commits: Arc<OnceLock<Arc<Vec<CommitHeader>>>>,
+    messages: Arc<OnceLock<Arc<Vec<CommitMessage>>>>,
+}
+
+impl CachedParse {
+    fn from_arc(text: Arc<str>, revision: Option<u64>) -> Self {
+        let line_starts = Arc::new(compute_line_starts(&text));
+        let model = parse_diff(&text).map(Arc::new);
+        let hunk_offsets = Arc::new(
+            model
+                .as_deref()
+                .map_or_else(Vec::new, compute_hunk_offsets),
+        );
+        Self {
+            text,
+            line_starts,
+            model,
+            hunk_offsets,
+            revision,
+            commits: Arc::new(OnceLock::new()),
+            messages: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn commits(&self) -> &Arc<Vec<CommitHeader>> {
+        self.commits.get_or_init(|| {
+            let model = self.model.as_deref().unwrap_or(&EMPTY_DIFF_MODEL);
+            Arc::new(find_commit_headers_for_diff(
+                &self.text,
+                Some(&self.line_starts),
+                model,
+            ))
+        })
+    }
+
+    fn messages(&self) -> &Arc<Vec<CommitMessage>> {
+        self.messages.get_or_init(|| {
+            let model = self.model.as_deref().unwrap_or(&EMPTY_DIFF_MODEL);
+            Arc::new(find_commit_messages_for_diff(
+                &self.text,
+                Some(&self.line_starts),
+                model,
+            ))
+        })
+    }
 }
 
 struct DiffEditState {
-    expected_files: HashMap<String, String>,
+    expected_files: HashMap<String, Arc<str>>,
     expected_boms: HashMap<String, bool>,
     unrestored_writes: HashMap<String, String>,
     save_hunks: Vec<MutableHunk>,
+    hunks_by_path: Option<HashMap<Option<String>, Vec<usize>>>,
+    file_line_counts: HashMap<String, Option<usize>>,
     expected_head: Option<String>,
-    unedited_text: Option<String>,
+    unedited_text: Option<Arc<str>>,
     resolved_commits: HashMap<String, Option<String>>,
     blame_root: Option<Option<String>>,
-    saved_blame: Option<(String, CommitLines)>,
-    last_parse: Option<(String, Option<DiffModel>)>,
-    classify_memo: ClassifyMemo,
+    saved_blame: Option<(Arc<str>, CommitLines)>,
+    last_parse: Option<CachedParse>,
 }
 
 struct DiffSourceCore {
     ws: Arc<dyn DiffWorkspace>,
     edit: DiffEdit,
+    initial_parse: Option<CachedParse>,
     cache: Option<WorkspaceCache>,
     git: Option<Arc<dyn GitRunner>>,
     pending: Option<PendingParses>,
@@ -2570,6 +2576,25 @@ struct DiffSourceCore {
 }
 
 impl DiffSourceCore {
+    fn parsed_for_text(&self, text: &str) -> CachedParse {
+        if let Some(ref init) = self.initial_parse
+            && same_str(&init.text, text)
+        {
+            return init.clone();
+        }
+        {
+            let state = self.state.lock().expect("diff edit state mutex");
+            if let Some(ref cached) = state.last_parse
+                && same_str(&cached.text, text)
+            {
+                return cached.clone();
+            }
+        }
+        let built = CachedParse::from_arc(Arc::from(text), None);
+        self.state.lock().expect("diff edit state mutex").last_parse = Some(built.clone());
+        built
+    }
+
     fn matches_shown_head(&self, sha: &str) -> bool {
         let Some(ref shown) = self.shown_head else {
             return false;
@@ -2609,29 +2634,40 @@ impl DiffSourceCore {
             .map(|c| c.sha)
     }
 
-    fn classify(
-        &self,
-        lines: &[String],
-    ) -> (Option<DiffModel>, Vec<CommitHeader>, Vec<CommitMessage>) {
-        let text = lines.join("\n");
-        let mut state = self.state.lock().expect("diff edit state mutex");
-        if !state.classify_memo.initialized || state.classify_memo.text != text {
-            let model = parse_diff(&text);
-            let commits = find_commit_headers(lines);
-            let messages = find_commit_messages(lines);
-            state.classify_memo = ClassifyMemo {
-                text,
-                model,
-                commits,
-                messages,
-                initialized: true,
-            };
+    fn classify(&self, lines: &[String], revision: Option<u64>) -> CachedParse {
+        {
+            let mut state = self.state.lock().expect("diff edit state mutex");
+            if let Some(ref mut cached) = state.last_parse {
+                if revision.is_some()
+                    && cached.revision == revision
+                    && cached.line_starts.len() == lines.len()
+                {
+                    return cached.clone();
+                }
+                if (revision.is_none() || cached.revision.is_none())
+                    && cached.line_starts.len() == lines.len()
+                    && lines_equal_text(lines, &cached.text)
+                {
+                    if revision.is_some() {
+                        cached.revision = revision;
+                    }
+                    return cached.clone();
+                }
+            }
         }
-        (
-            state.classify_memo.model.clone(),
-            state.classify_memo.commits.clone(),
-            state.classify_memo.messages.clone(),
-        )
+
+        let built = if let Some(ref init) = self.initial_parse
+            && init.line_starts.len() == lines.len()
+            && lines_equal_text(lines, &init.text)
+        {
+            let mut c = init.clone();
+            c.revision = revision;
+            c
+        } else {
+            CachedParse::from_arc(Arc::from(lines.join("\n")), revision)
+        };
+        self.state.lock().expect("diff edit state mutex").last_parse = Some(built.clone());
+        built
     }
 
     fn edited_languages(&self, text: &str, model: &DiffModel) -> Vec<DiffFileLanguages> {
@@ -2642,25 +2678,77 @@ impl DiffSourceCore {
         }
     }
 
-    fn parse_diff_remembered(&self, text: &str) -> Option<DiffModel> {
-        {
+    fn old_file_lines_resolver(
+        &self,
+        model: &Arc<DiffModel>,
+        text: &Arc<str>,
+        line_starts: &Arc<Vec<usize>>,
+        languages: &[DiffFileLanguages],
+    ) -> OldFileLinesFn {
+        let base_fn = self.edit.old_file_lines_fn();
+        let ws = Arc::clone(&self.ws);
+        let model_ref = Arc::clone(model);
+        let text_ref = Arc::clone(text);
+        let starts_ref = Arc::clone(line_starts);
+        let langs_arc = Arc::new(languages.to_vec());
+        let (expected_files, expected_boms, hunk_paths) = {
             let state = self.state.lock().expect("diff edit state mutex");
-            if let Some((ref last_t, ref last_m)) = state.last_parse
-                && last_t == text
-            {
-                return last_m.clone();
+            let mut by_file = vec![None; model_ref.files.len()];
+            let mut gi = 0usize;
+            for (fi, f) in model_ref.files.iter().enumerate() {
+                for _ in &f.hunks {
+                    if by_file[fi].is_none()
+                        && let Some(Some(p)) = state.save_hunks.get(gi).map(|h| &h.abs_path)
+                    {
+                        by_file[fi] = Some(p.clone());
+                    }
+                    gi += 1;
+                }
             }
-        }
-        let parsed = parse_diff(text);
-        self.state.lock().expect("diff edit state mutex").last_parse =
-            Some((text.to_owned(), parsed.clone()));
-        parsed
+            (
+                state.expected_files.clone(),
+                state.expected_boms.clone(),
+                Arc::new(by_file),
+            )
+        };
+        let cached: Mutex<Option<(usize, Vec<Line>)>> = Mutex::new(None);
+        Arc::new(move |file_index| {
+            if let Some(lines) = base_fn(file_index) {
+                return Some(lines);
+            }
+            if let Some((idx, ref lines)) = *cached.lock().expect("lazy old_file_lines mutex")
+                && idx == file_index
+            {
+                return Some(lines.clone());
+            }
+            let file = model_ref.files.get(file_index)?;
+            let old_lang = langs_arc.get(file_index)?.old_language.as_ref();
+            let new_file = hunk_paths
+                .get(file_index)
+                .and_then(|p| p.as_deref())
+                .and_then(|abs| {
+                    let ft = expected_files.get(abs)?;
+                    Some((ft.as_ref(), expected_boms.get(abs).copied()))
+                });
+            let built = compute_old_file_lines(
+                file,
+                old_lang,
+                &text_ref,
+                &starts_ref,
+                &model_ref.lines,
+                ws.as_ref(),
+                new_file,
+            )?;
+            *cached.lock().expect("lazy old_file_lines mutex") = Some((file_index, built.clone()));
+            Some(built)
+        })
     }
 
     fn compute_stateful_edits(
         &self,
         text: &str,
         model: &DiffModel,
+        line_starts: &[usize],
         languages: &[DiffFileLanguages],
         line_endings: Option<&[Option<LineEndingProvenance>]>,
     ) -> HashMap<String, String> {
@@ -2669,7 +2757,10 @@ impl DiffSourceCore {
             (
                 state.expected_files.clone(),
                 state.save_hunks.clone(),
-                state.unedited_text.as_deref() == Some(text),
+                state
+                    .unedited_text
+                    .as_deref()
+                    .is_some_and(|u| same_str(u, text)),
             )
         };
         if is_unedited {
@@ -2714,6 +2805,7 @@ impl DiffSourceCore {
                     &save_hunks,
                     Some(&stateful_hunks),
                     Some(model),
+                    Some(line_starts),
                 );
                 &computed_endings
             }
@@ -2725,43 +2817,68 @@ impl DiffSourceCore {
             endings,
             Some(&stateful_hunks),
             Some(model),
+            Some(line_starts),
         );
         outputs
             .into_iter()
             .filter(|(path, edited)| {
-                stateful_paths.contains(path) && expected_files.get(path) != Some(edited)
+                stateful_paths.contains(path)
+                    && expected_files.get(path).map(Arc::as_ref) != Some(edited.as_str())
             })
             .collect()
     }
 
-    fn reparse(
+    fn with_diff_build_env<T>(
         &self,
         text: &str,
-        view_mode: ViewMode,
+        settle_when_unedited: bool,
         line_endings: Option<&[Option<LineEndingProvenance>]>,
         include_stateful_edits: bool,
-    ) -> Document {
-        let Some(model) = self.parse_diff_remembered(text) else {
-            return plain_text_language().parse_document(text, None, false);
+        plain_fallback: impl FnOnce() -> T,
+        build: impl FnOnce(
+            &DiffModel,
+            &dyn DiffWorkspace,
+            Option<&WorkspaceCache>,
+            &[DiffFileLanguages],
+            Option<&PendingParses>,
+        ) -> T,
+    ) -> T {
+        let is_unedited = self
+            .state
+            .lock()
+            .expect("diff edit state mutex")
+            .unedited_text
+            .as_deref()
+            .is_some_and(|u| same_str(u, text));
+        if (settle_when_unedited || !is_unedited)
+            && let Some(ref pend) = self.pending
+        {
+            pend.settle();
+        }
+        let parsed = self.parsed_for_text(text);
+        let Some(ref model) = parsed.model else {
+            return plain_fallback();
         };
-        let languages = self.edited_languages(text, &model);
-        let stateful_edits = if include_stateful_edits {
-            self.compute_stateful_edits(text, &model, &languages, line_endings)
+        let languages = self.edited_languages(text, model);
+        let stateful_edits = if include_stateful_edits && !is_unedited {
+            self.compute_stateful_edits(
+                text,
+                model,
+                &parsed.line_starts,
+                &languages,
+                line_endings,
+            )
         } else {
             HashMap::new()
         };
         if stateful_edits.is_empty() {
-            return build_diff_document_with_options(
-                text,
-                &model,
+            return build(
+                model,
                 self.ws.as_ref(),
                 self.cache.as_ref(),
-                view_mode,
-                Some(&languages),
+                &languages,
                 self.pending.as_ref(),
-            )
-            .map(|b| b.doc)
-            .unwrap_or_else(|_| plain_text_language().parse_document(text, None, false));
+            );
         }
         let edited_ws = EditedWorkspace {
             base: self.ws.as_ref(),
@@ -2771,74 +2888,467 @@ impl DiffSourceCore {
             .cache
             .as_ref()
             .map(|c| c.editing(stateful_edits.keys().cloned()));
-        build_diff_document_with_options(
-            text,
-            &model,
+        build(
+            model,
             &edited_ws,
             editing_cache.as_ref(),
-            view_mode,
-            Some(&languages),
+            &languages,
             self.pending.as_ref(),
         )
-        .map(|b| b.doc)
-        .unwrap_or_else(|_| plain_text_language().parse_document(text, None, false))
+    }
+
+    fn reparse(
+        &self,
+        text: &str,
+        view_mode: ViewMode,
+        line_endings: Option<&[Option<LineEndingProvenance>]>,
+        include_stateful_edits: bool,
+    ) -> Document {
+        self.with_diff_build_env(
+            text,
+            view_mode == ViewMode::Source,
+            line_endings,
+            include_stateful_edits,
+            || plain_text_language().parse_document(text, None, false),
+            |model, ws, cache, languages, pending| {
+                build_diff_document_with_options(
+                    text,
+                    model,
+                    ws,
+                    cache,
+                    view_mode,
+                    Some(languages),
+                    pending,
+                )
+                .map(|b| b.doc)
+                .unwrap_or_else(|_| plain_text_language().parse_document(text, None, false))
+            },
+        )
+    }
+
+    fn render_from_source(
+        &self,
+        source: &Document,
+        include_stateful_edits: bool,
+    ) -> Result<Document, String> {
+        let text: &str = &source.text;
+        self.with_diff_build_env(
+            text,
+            false,
+            None,
+            include_stateful_edits,
+            || Ok(plain_text_language().parse_document(text, None, false)),
+            |model, ws, cache, languages, pending| {
+                render_diff_document_from_source(source, model, ws, cache, languages, pending)
+            },
+        )
+    }
+
+    fn compute_expand_room_at(&self, current: &str, hunk_header_line: usize) -> Option<HunkRoom> {
+        let parsed = self.parsed_for_text(current);
+        let model = parsed.model.as_ref()?;
+        let file_idx = diff_file_index_at(model, hunk_header_line)?;
+        let file = &model.files[file_idx];
+        let hi = file
+            .hunks
+            .binary_search_by_key(&hunk_header_line, |h| h.header_line)
+            .ok()?;
+        let cur_idx = parsed.hunk_offsets[file_idx] + hi;
+
+        let new_path = file.new_path.as_deref()?;
+        let cached_len = {
+            let state = self.state.lock().expect("diff edit state mutex");
+            state.save_hunks.get(cur_idx)?;
+            state.file_line_counts.get(new_path).copied()
+        };
+        let file_len = match cached_len {
+            Some(opt_len) => opt_len,
+            None => {
+                let computed =
+                    new_side_text(self.ws.as_ref(), self.cache.as_ref(), file)
+                        .map(|c| file_line_count(&c));
+                self.state
+                    .lock()
+                    .expect("diff edit state mutex")
+                    .file_line_counts
+                    .insert(new_path.to_owned(), computed);
+                computed
+            }
+        }?;
+
+        let mut state = self.state.lock().expect("diff edit state mutex");
+        if state.hunks_by_path.is_none() {
+            let mut map: HashMap<Option<String>, Vec<usize>> = HashMap::new();
+            for (idx, h) in state.save_hunks.iter().enumerate() {
+                map.entry(h.abs_path.clone()).or_default().push(idx);
+            }
+            state.hunks_by_path = Some(map);
+        }
+        let range = state.save_hunks.get(cur_idx)?.clone();
+        let peer_indices = state
+            .hunks_by_path
+            .as_ref()
+            .and_then(|m| m.get(&range.abs_path))
+            .cloned()
+            .unwrap_or_default();
+        let peers: Vec<(usize, &MutableHunk)> = peer_indices
+            .iter()
+            .filter_map(|&idx| state.save_hunks.get(idx).map(|h| (idx, h)))
+            .collect();
+        let (_, room) = hunk_room(cur_idx, &range, &peers, file_len);
+        Some(room)
     }
 
     fn build_diff_count_contexts(&self, text: &str) -> Vec<DiffCountFileContext> {
-        let Some(model) = parse_diff(text) else {
+        let parsed = self.parsed_for_text(text);
+        let Some(ref model) = parsed.model else {
             return Vec::new();
         };
-        let raw_arc: Arc<Vec<String>> = Arc::new(text.split('\n').map(str::to_owned).collect());
-        let diff_lines_arc: Arc<Vec<DiffLine>> = Arc::new(model.lines.clone());
-        let decided = self.edited_languages(text, &model);
-        let old_fn = self.edit.old_file_lines_fn();
+        let decided = self.edited_languages(text, model);
+        let old_fn =
+            self.old_file_lines_resolver(model, &parsed.text, &parsed.line_starts, &decided);
 
-        model
-            .files
-            .into_iter()
-            .enumerate()
-            .map(|(file_index, file)| {
+        (0..model.files.len())
+            .map(|file_index| {
                 let langs = decided[file_index].clone();
                 let old_fn_1 = Arc::clone(&old_fn);
                 let old_fn_2 = Arc::clone(&old_fn);
                 let new_lang = Arc::clone(&langs.new_language);
-                let raw_ref = Arc::clone(&raw_arc);
-                let dl_ref = Arc::clone(&diff_lines_arc);
-                let file_name = file.new_path.clone().or_else(|| file.old_path.clone());
+                let text_ref = Arc::clone(&parsed.text);
+                let starts_ref = Arc::clone(&parsed.line_starts);
+                let model_ref = Arc::clone(model);
+                let file_name = model.files[file_index]
+                    .new_path
+                    .clone()
+                    .or_else(|| model.files[file_index].old_path.clone());
 
                 DiffCountFileContext::new(langs)
                     .with_old_lines(move || old_fn_1(file_index))
                     .with_new_lines(move || {
                         let old = old_fn_2(file_index)?;
-                        let raw_slices: Vec<&str> = raw_ref.iter().map(String::as_str).collect();
-                        let rebuilt = reconstruct_new_side(&file, &old, &raw_slices, &dl_ref);
+                        let slice = LineSlice::new(&text_ref, &starts_ref);
+                        let rebuilt = reconstruct_new_side(
+                            &model_ref.files[file_index],
+                            &old,
+                            &slice,
+                            &model_ref.lines,
+                        );
                         Some(new_lang.highlight_lines(&rebuilt, file_name.as_deref(), false))
                     })
             })
             .collect()
     }
 
-    fn compute_blame_targets(&self, text: &str, baseline: &str) -> Vec<Option<BlameTarget>> {
-        let commits = {
-            let mut state = self.state.lock().expect("diff edit state mutex");
-            if state
-                .saved_blame
-                .as_ref()
-                .is_none_or(|(b, _)| b != baseline)
+    fn ensure_blame_root(&self) -> Option<String> {
+        let existing = self
+            .state
+            .lock()
+            .expect("diff edit state mutex")
+            .blame_root
+            .clone();
+        if let Some(root) = existing {
+            return root;
+        }
+        let root = self.git.as_ref().and_then(|g| g.repo_root());
+        self.state.lock().expect("diff edit state mutex").blame_root = Some(root.clone());
+        root
+    }
+
+    fn ensure_saved_blame(&self, baseline: &str) -> CommitLines {
+        {
+            let state = self.state.lock().expect("diff edit state mutex");
+            if let Some((ref base_t, ref commits)) = state.saved_blame
+                && same_str(base_t, baseline)
             {
-                state.saved_blame = Some((baseline.to_owned(), compute_commit_lines(baseline)));
+                return commits.clone();
             }
-            state.saved_blame.as_ref().expect("saved_blame").1.clone()
-        };
-        diff_blame_targets(text, &commits, self.ws.as_ref(), || {
-            let existing = self.state.lock().expect("diff edit state mutex").blame_root.clone();
-            if let Some(root) = existing {
-                return root;
-            }
-            let root = self.git.as_ref().and_then(|g| g.repo_root());
-            self.state.lock().expect("diff edit state mutex").blame_root = Some(root.clone());
-            root
+        }
+        let parsed = self.parsed_for_text(baseline);
+        let slice = LineSlice::new(&parsed.text, &parsed.line_starts);
+        let commits = compute_commit_lines_with_headers(
+            &slice,
+            parsed.model.as_deref(),
+            parsed.commits(),
+        );
+        let mut state = self.state.lock().expect("diff edit state mutex");
+        state.saved_blame = Some((Arc::clone(&parsed.text), commits.clone()));
+        commits
+    }
+
+    fn blame_file_request(
+        &self,
+        path: Option<&str>,
+        rev: Option<String>,
+        object: Option<String>,
+    ) -> Option<FileBlameRequest> {
+        let p = path?;
+        if let Some(abs) = self.ws.resolve(p) {
+            let ap = Path::new(&abs);
+            let dir = ap
+                .parent()
+                .map_or_else(|| ".".to_owned(), |d| d.to_string_lossy().into_owned());
+            let base = ap
+                .file_name()
+                .map_or_else(|| abs.clone(), |n| n.to_string_lossy().into_owned());
+            return Some(FileBlameRequest {
+                cwd: dir,
+                path: base,
+                rev,
+                contents: None,
+                object,
+            });
+        }
+        let top = rev.as_ref().and_then(|_| self.ensure_blame_root())?;
+        Some(FileBlameRequest {
+            cwd: top,
+            path: p.to_owned(),
+            rev,
+            contents: None,
+            object,
         })
+    }
+
+    fn compute_blame_targets_for_lines(
+        &self,
+        text: &str,
+        baseline: &str,
+        doc_lines: &[usize],
+    ) -> Vec<Option<BlameTarget>> {
+        if doc_lines.is_empty() {
+            return Vec::new();
+        }
+        let parsed = self.parsed_for_text(text);
+        let Some(model) = parsed.model.as_deref() else {
+            return vec![None; doc_lines.len()];
+        };
+        let baseline_unchanged = same_str(text, baseline);
+        let slice = LineSlice::new(&parsed.text, &parsed.line_starts);
+        let commits = parsed.commits();
+
+        let mut new_requests: HashMap<usize, Option<FileBlameRequest>> = HashMap::new();
+        let mut old_requests: HashMap<usize, Option<FileBlameRequest>> = HashMap::new();
+        let mut disk_files: HashMap<String, Option<(String, Vec<usize>, bool)>> = HashMap::new();
+        let mut verified_hunks: HashMap<(usize, usize), bool> = HashMap::new();
+        let mut saved_blame: Option<CommitLines> = None;
+        let mut commit_unchanged: HashMap<usize, Vec<bool>> = HashMap::new();
+        let mut out = Vec::with_capacity(doc_lines.len());
+
+        for &doc_line in doc_lines {
+            if doc_line >= parsed.line_starts.len() {
+                out.push(None);
+                continue;
+            }
+            if let Some(file_idx) = diff_file_index_at(model, doc_line) {
+                let file = &model.files[file_idx];
+                let hi = file.hunks.partition_point(|h| h.end_line < doc_line);
+                let Some(hunk) = file
+                    .hunks
+                    .get(hi)
+                    .filter(|h| doc_line > h.header_line && doc_line <= h.end_line)
+                else {
+                    out.push(None);
+                    continue;
+                };
+                let Some(dl) = model.lines.get(doc_line) else {
+                    out.push(None);
+                    continue;
+                };
+                if dl.new_line.is_none() && dl.old_line.is_none() {
+                    out.push(None);
+                    continue;
+                }
+                let ci = commits.partition_point(|c| c.line < file.header_line);
+                let commit = ci.checked_sub(1).and_then(|i| commits.get(i));
+                let line_body = strip_first_char(slice.line(doc_line)).to_owned();
+
+                if let Some(nl) = dl.new_line {
+                    let ns_opt = new_requests
+                        .entry(file_idx)
+                        .or_insert_with(|| {
+                            self.blame_file_request(
+                                file.new_path.as_deref(),
+                                commit.map(|c| c.sha.clone()),
+                                None,
+                            )
+                        })
+                        .clone();
+                    let Some(ns) = ns_opt else {
+                        out.push(None);
+                        continue;
+                    };
+                    if commit.is_none() {
+                        let hunk_ok = *verified_hunks.entry((file_idx, hi)).or_insert_with(|| {
+                            let joined = Path::new(&ns.cwd)
+                                .join(&ns.path)
+                                .to_string_lossy()
+                                .into_owned();
+                            let disk_entry = disk_files.entry(joined).or_insert_with_key(|p| {
+                                let (disk_text, disk_has_bom) = self.ws.read_current(p)?;
+                                let disk_starts = compute_line_starts(&disk_text);
+                                Some((disk_text, disk_starts, disk_has_bom))
+                            });
+                            let Some((disk_text, disk_starts, disk_has_bom)) = disk_entry.as_ref()
+                            else {
+                                return false;
+                            };
+                            let total_lines = if disk_text.is_empty() {
+                                usize::from(*disk_has_bom)
+                            } else if disk_text.ends_with('\n') {
+                                disk_starts.len() - 1
+                            } else {
+                                disk_starts.len()
+                            };
+                            let disk_slice = LineSlice::new(disk_text, disk_starts);
+                            for row in (hunk.header_line + 1)..=hunk.end_line {
+                                let Some(entry) = model.lines.get(row) else {
+                                    continue;
+                                };
+                                let Some(row_nl) = entry.new_line else {
+                                    continue;
+                                };
+                                if row_nl >= total_lines {
+                                    return false;
+                                }
+                                if row_nl + 1 == total_lines {
+                                    let no_newline_at_eof = row < hunk.end_line
+                                        && model.lines.get(row + 1).map(|l| l.kind)
+                                            == Some(DiffLineKind::Meta)
+                                        && without_transport_cr(slice.line(row + 1))
+                                            == "\\ No newline at end of file";
+                                    if no_newline_at_eof == disk_text.ends_with('\n') {
+                                        return false;
+                                    }
+                                }
+                                let row_body = strip_first_char(slice.line(row));
+                                let Some(expected_body) = (if row_nl == 0 && *disk_has_bom {
+                                    row_body.strip_prefix('\u{FEFF}')
+                                } else {
+                                    Some(row_body)
+                                }) else {
+                                    return false;
+                                };
+                                let matches = if disk_text.is_empty() {
+                                    without_transport_cr(expected_body).is_empty()
+                                } else {
+                                    disk_slice.get(row_nl).is_some_and(|d| {
+                                        without_transport_cr(d)
+                                            == without_transport_cr(expected_body)
+                                    })
+                                };
+                                if !matches {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        if !hunk_ok {
+                            out.push(None);
+                            continue;
+                        }
+                    }
+                    out.push(Some(BlameTarget {
+                        request: BlameRequest::File(ns),
+                        line: nl,
+                        text: Some(line_body),
+                    }));
+                    continue;
+                }
+
+                let Some(ol) = dl.old_line else {
+                    out.push(None);
+                    continue;
+                };
+                let os_opt = old_requests
+                    .entry(file_idx)
+                    .or_insert_with(|| {
+                        let obj = file.old_object.as_ref()?;
+                        let rev = match commit {
+                            Some(c) => c
+                                .parent
+                                .clone()
+                                .unwrap_or_else(|| format!("{}^", c.sha)),
+                            None => "HEAD".to_owned(),
+                        };
+                        self.blame_file_request(
+                            file.old_path.as_deref(),
+                            Some(rev),
+                            Some(obj.clone()),
+                        )
+                    })
+                    .clone();
+                out.push(os_opt.map(|os| BlameTarget {
+                    request: BlameRequest::File(os),
+                    line: ol,
+                    text: Some(line_body),
+                }));
+                continue;
+            }
+
+            if commits.is_empty() {
+                out.push(None);
+                continue;
+            }
+            let Some(ci) = commits.partition_point(|c| c.line <= doc_line).checked_sub(1) else {
+                out.push(None);
+                continue;
+            };
+            let commit = &commits[ci];
+            let limit = commits.get(ci + 1).map_or(model.lines.len(), |c| c.line);
+            let mut end = commit.line + 1;
+            while end < limit
+                && model.lines.get(end).map(|l| l.kind) == Some(DiffLineKind::Other)
+            {
+                end += 1;
+            }
+            if doc_line >= end {
+                out.push(None);
+                continue;
+            }
+            let Some(repo_cwd) = self.ensure_blame_root() else {
+                out.push(None);
+                continue;
+            };
+            let line_unchanged = if baseline_unchanged {
+                true
+            } else {
+                let saved = saved_blame.get_or_insert_with(|| self.ensure_saved_blame(baseline));
+                let unchanged = commit_unchanged.entry(ci).or_insert_with(|| {
+                    let nth = commits[..ci]
+                        .iter()
+                        .filter(|c| c.sha == commit.sha)
+                        .count();
+                    let current_region: Vec<&str> = (commit.line..end)
+                        .map(|idx| without_transport_cr(slice.line(idx)))
+                        .collect();
+                    let before = saved
+                        .get(&commit.sha)
+                        .and_then(|list| list.get(nth))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    unchanged_lines(&current_region, before)
+                });
+                unchanged.get(doc_line - commit.line).copied().unwrap_or(false)
+            };
+            if line_unchanged {
+                out.push(Some(BlameTarget {
+                    request: BlameRequest::Commit {
+                        cwd: repo_cwd,
+                        rev: commit.sha.clone(),
+                    },
+                    line: 0,
+                    text: None,
+                }));
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    fn compute_blame_targets(&self, text: &str, baseline: &str) -> Vec<Option<BlameTarget>> {
+        let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+        let doc_lines: Vec<usize> = (0..line_count).collect();
+        self.compute_blame_targets_for_lines(text, baseline, &doc_lines)
     }
 
     fn compute_pending_amend(
@@ -2896,12 +3406,27 @@ struct DiffEditPolicy {
 
 impl EditPolicy for DiffEditPolicy {
     fn edit_start(&self, lines: &[String], row: usize) -> Option<usize> {
-        match self.region_kind(lines, row)? {
+        self.edit_start_at_revision(lines, row, None)
+    }
+
+    fn edit_start_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        revision: Option<u64>,
+    ) -> Option<usize> {
+        match self.region_kind_at_revision(lines, row, revision)? {
             EditRegionKind::Hunk => {
-                let (model, _, _) = self.core.classify(lines);
+                let parsed = self.core.classify(lines, revision);
                 let state = self.core.state.lock().expect("diff edit state mutex");
                 let line_text = lines.get(row).map_or("", String::as_str);
-                editable_start(model.as_ref(), &state.save_hunks, line_text, row)
+                editable_start(
+                    parsed.model.as_deref(),
+                    &parsed.hunk_offsets,
+                    &state.save_hunks,
+                    line_text,
+                    row,
+                )
             }
             EditRegionKind::Message => Some(MESSAGE_INDENT.len()),
             EditRegionKind::Removed => None,
@@ -2909,9 +3434,18 @@ impl EditPolicy for DiffEditPolicy {
     }
 
     fn not_editable_message(&self, lines: &[String], row: usize) -> Option<String> {
+        self.not_editable_message_at_revision(lines, row, None)
+    }
+
+    fn not_editable_message_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        revision: Option<u64>,
+    ) -> Option<String> {
         self.core.shown_head.as_ref()?;
-        let (_, commits, _) = self.core.classify(lines);
-        let commit = commits.iter().take_while(|c| c.line <= row).last()?;
+        let parsed = self.core.classify(lines, revision);
+        let commit = parsed.commits().iter().take_while(|c| c.line <= row).last()?;
         if !self.core.matches_shown_head(&commit.sha) {
             Some("This line belongs to a commit other than HEAD and cannot be edited.".to_owned())
         } else {
@@ -2920,18 +3454,31 @@ impl EditPolicy for DiffEditPolicy {
     }
 
     fn region_kind(&self, lines: &[String], row: usize) -> Option<EditRegionKind> {
-        let (model, _, messages) = self.core.classify(lines);
+        self.region_kind_at_revision(lines, row, None)
+    }
+
+    fn region_kind_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        revision: Option<u64>,
+    ) -> Option<EditRegionKind> {
+        let parsed = self.core.classify(lines, revision);
         let line_text = lines.get(row).map_or("", String::as_str);
         {
             let state = self.core.state.lock().expect("diff edit state mutex");
-            if let Some(kind) =
-                editable_hunk_region(model.as_ref(), &state.save_hunks, line_text, row)
-            {
+            if let Some(kind) = editable_hunk_region(
+                parsed.model.as_deref(),
+                &parsed.hunk_offsets,
+                &state.save_hunks,
+                line_text,
+                row,
+            ) {
                 return Some(kind);
             }
         }
         if self.core.shown_head.is_some()
-            && let Some(m) = message_at(&messages, row)
+            && let Some(m) = message_at(parsed.messages(), row)
             && self.core.matches_shown_head(&m.sha)
         {
             return Some(EditRegionKind::Message);
@@ -2940,17 +3487,36 @@ impl EditPolicy for DiffEditPolicy {
     }
 
     fn hunk_at(&self, lines: &[String], row: usize) -> Option<ParsedHunk> {
-        let (model, _, _) = self.core.classify(lines);
-        let model = model?;
-        let hunk = locate_hunk_at(&model, row)?.hunk.clone();
-        (row > hunk.header_line).then_some(ParsedHunk { model, hunk })
+        let parsed = self.core.classify(lines, None);
+        let model = parsed.model.as_deref()?;
+        let hunk = locate_hunk_with_offsets(model, &parsed.hunk_offsets, row)?
+            .hunk
+            .clone();
+        (row > hunk.header_line).then(|| ParsedHunk {
+            model: model.clone(),
+            hunk,
+        })
     }
 
     fn has_utf8_bom(&self, lines: &[String], row: usize) -> Option<bool> {
-        let (model, _, _) = self.core.classify(lines);
+        self.has_utf8_bom_at_revision(lines, row, None)
+    }
+
+    fn has_utf8_bom_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        revision: Option<u64>,
+    ) -> Option<bool> {
+        let parsed = self.core.classify(lines, revision);
         let state = self.core.state.lock().expect("diff edit state mutex");
-        editable_hunk_info(model.as_ref(), &state.save_hunks, row)
-            .and_then(|info| info.new_file_has_utf8_bom)
+        editable_hunk_info(
+            parsed.model.as_deref(),
+            &parsed.hunk_offsets,
+            &state.save_hunks,
+            row,
+        )
+        .and_then(|info| info.new_file_has_utf8_bom)
     }
 
     fn insert_prefix(&self) -> &str {
@@ -2974,6 +3540,10 @@ impl EditableSource for ReadOnlyDiffSource {
 
     fn is_diff(&self) -> bool {
         true
+    }
+
+    fn diff_model(&self, text: &str) -> Option<Arc<DiffModel>> {
+        self.core.parsed_for_text(text).model
     }
 
     fn diff_count_contexts(&self, text: &str) -> Option<Vec<DiffCountFileContext>> {
@@ -3008,10 +3578,7 @@ impl EditableSource for ReadOnlyDiffSource {
         if !self.core.has_rendered_view {
             return Ok(None);
         }
-        Ok(Some(
-            self.core
-                .reparse(&source.text, ViewMode::Rendered, None, false),
-        ))
+        self.core.render_from_source(source, false).map(Some)
     }
 
     fn save(
@@ -3026,6 +3593,16 @@ impl EditableSource for ReadOnlyDiffSource {
 
     fn blame_targets(&self, text: &str, baseline: &str) -> Option<Vec<Option<BlameTarget>>> {
         Some(self.core.compute_blame_targets(text, baseline))
+    }
+
+    fn blame_targets_for_lines(
+        &self,
+        text: &str,
+        baseline: &str,
+        doc_lines: &[usize],
+    ) -> Vec<Option<BlameTarget>> {
+        self.core
+            .compute_blame_targets_for_lines(text, baseline, doc_lines)
     }
 }
 
@@ -3042,6 +3619,10 @@ impl EditableSource for WritableDiffSource {
 
     fn is_diff(&self) -> bool {
         true
+    }
+
+    fn diff_model(&self, text: &str) -> Option<Arc<DiffModel>> {
+        self.core.parsed_for_text(text).model
     }
 
     fn diff_count_contexts(&self, text: &str) -> Option<Vec<DiffCountFileContext>> {
@@ -3072,12 +3653,7 @@ impl EditableSource for WritableDiffSource {
         if !self.core.has_rendered_view {
             return Ok(None);
         }
-        Ok(Some(self.core.reparse(
-            &source.text,
-            ViewMode::Rendered,
-            None,
-            true,
-        )))
+        self.core.render_from_source(source, true).map(Some)
     }
 
     fn create_highlighter(
@@ -3093,13 +3669,22 @@ impl EditableSource for WritableDiffSource {
                 hunks: state.save_hunks.clone(),
             }
         };
+        let parsed = self.core.parsed_for_text(text);
+        let old_fn = match parsed.model.as_ref() {
+            Some(model) => {
+                let langs = self.core.edited_languages(text, model);
+                self.core
+                    .old_file_lines_resolver(model, &parsed.text, &parsed.line_starts, &langs)
+            }
+            None => self.core.edit.old_file_lines_fn(),
+        };
         let core_ref = Arc::clone(&self.core);
         let langs_for: DiffLanguagesFn =
             Arc::new(move |t: &str, m: &DiffModel| core_ref.edited_languages(t, m));
         Some(Box::new(create_diff_highlighter(
             text,
             seed_lines,
-            Some(self.core.edit.old_file_lines_fn()),
+            Some(old_fn),
             Some(langs_for),
             Some(snapshot),
             line_endings,
@@ -3107,23 +3692,32 @@ impl EditableSource for WritableDiffSource {
     }
 
     fn line_ending_provenance(&self, text: &str) -> Option<Vec<Option<LineEndingProvenance>>> {
+        let parsed = self.core.parsed_for_text(text);
         let state = self.core.state.lock().expect("diff edit state mutex");
         Some(diff_line_ending_provenance(
             text,
             &state.expected_files,
             &state.save_hunks,
             None,
-            None,
+            parsed.model.as_deref(),
+            Some(&parsed.line_starts),
         ))
     }
 
     fn dirty_labels(&self, original: &str, current: &str) -> Option<Vec<String>> {
+        let parsed = self.core.parsed_for_text(current);
         let (expected_files, save_hunks) = {
             let state = self.core.state.lock().expect("diff edit state mutex");
             (state.expected_files.clone(), state.save_hunks.clone())
         };
-        let endings =
-            diff_line_ending_provenance(current, &expected_files, &save_hunks, None, None);
+        let endings = diff_line_ending_provenance(
+            current,
+            &expected_files,
+            &save_hunks,
+            None,
+            parsed.model.as_deref(),
+            Some(&parsed.line_starts),
+        );
         let changed = changed_hunk_indices(original, current);
         let (ordered_paths, _) = collect_file_outputs(
             current,
@@ -3131,7 +3725,8 @@ impl EditableSource for WritableDiffSource {
             &save_hunks,
             &endings,
             Some(&changed),
-            None,
+            parsed.model.as_deref(),
+            Some(&parsed.line_starts),
         );
         Some(
             ordered_paths
@@ -3149,6 +3744,7 @@ impl EditableSource for WritableDiffSource {
         scope: RevertScope,
         line_endings: Option<&[Option<LineEndingProvenance>]>,
     ) -> Option<RevertResult> {
+        let parsed_orig = self.core.parsed_for_text(original);
         let baseline_endings = {
             let state = self.core.state.lock().expect("diff edit state mutex");
             diff_line_ending_provenance(
@@ -3156,7 +3752,8 @@ impl EditableSource for WritableDiffSource {
                 &state.expected_files,
                 &state.save_hunks,
                 None,
-                None,
+                parsed_orig.model.as_deref(),
+                Some(&parsed_orig.line_starts),
             )
         };
         revert_diff(
@@ -3169,6 +3766,10 @@ impl EditableSource for WritableDiffSource {
         )
     }
 
+    fn supports_expand(&self) -> bool {
+        true
+    }
+
     fn expand_context(
         &self,
         current: &str,
@@ -3178,6 +3779,7 @@ impl EditableSource for WritableDiffSource {
     ) -> Option<ExpandResult> {
         let mut state = self.core.state.lock().expect("diff edit state mutex");
         state.unedited_text = None;
+        state.hunks_by_path = None;
         expand_context_inner(
             self.core.ws.as_ref(),
             self.core.cache.as_ref(),
@@ -3192,20 +3794,8 @@ impl EditableSource for WritableDiffSource {
         )
     }
 
-    fn expand_room(&self, current: &str) -> Option<HashMap<usize, HunkRoom>> {
-        let hunks = self
-            .core
-            .state
-            .lock()
-            .expect("diff edit state mutex")
-            .save_hunks
-            .clone();
-        Some(expand_room(
-            self.core.ws.as_ref(),
-            self.core.cache.as_ref(),
-            &hunks,
-            current,
-        ))
+    fn expand_room_at(&self, current: &str, hunk_header_line: usize) -> Option<HunkRoom> {
+        self.core.compute_expand_room_at(current, hunk_header_line)
     }
 
     fn policy(&self) -> Option<&dyn EditPolicy> {
@@ -3213,8 +3803,22 @@ impl EditableSource for WritableDiffSource {
     }
 
     fn logical_end(&self, lines: &[String], row: usize) -> Option<usize> {
-        let (model, _, _) = self.core.classify(lines);
-        Some(diff_logical_end(model.as_ref(), lines, row))
+        self.logical_end_at_revision(lines, row, None)
+    }
+
+    fn logical_end_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        revision: Option<u64>,
+    ) -> Option<usize> {
+        let parsed = self.core.classify(lines, revision);
+        Some(diff_logical_end(
+            parsed.model.as_deref(),
+            &parsed.hunk_offsets,
+            lines,
+            row,
+        ))
     }
 
     fn pending_amend(&self, baseline: &str, current: &str) -> Option<PendingAmend> {
@@ -3255,6 +3859,16 @@ impl EditableSource for WritableDiffSource {
         Some(self.core.compute_blame_targets(text, baseline))
     }
 
+    fn blame_targets_for_lines(
+        &self,
+        text: &str,
+        baseline: &str,
+        doc_lines: &[usize],
+    ) -> Vec<Option<BlameTarget>> {
+        self.core
+            .compute_blame_targets_for_lines(text, baseline, doc_lines)
+    }
+
     fn save(
         &self,
         text: &str,
@@ -3269,7 +3883,8 @@ impl EditableSource for WritableDiffSource {
                 .expect("diff edit state mutex")
                 .unedited_text = None;
         }
-        if line_endings.len() != text.split('\n').count() {
+        let parsed = self.core.parsed_for_text(text);
+        if line_endings.len() != parsed.line_starts.len() {
             return Err("Edited diff row provenance is incomplete.".to_owned());
         }
 
@@ -3303,7 +3918,8 @@ impl EditableSource for WritableDiffSource {
             &save_hunks,
             line_endings,
             changed_hunks.as_ref(),
-            None,
+            parsed.model.as_deref(),
+            Some(&parsed.line_starts),
         );
         let advanced_hunks = if changes.is_empty() {
             Vec::new()
@@ -3394,7 +4010,8 @@ impl EditableSource for WritableDiffSource {
                 &save_hunks,
                 line_endings,
                 Some(&amended_hunks),
-                None,
+                parsed.model.as_deref(),
+                Some(&parsed.line_starts),
             );
             for path in &amended_paths {
                 let (Some(committed), Some(before), Some(after)) = (
@@ -3429,7 +4046,8 @@ impl EditableSource for WritableDiffSource {
             };
             let expected = expected_files.get(path);
             let expected_bom = expected_boms.get(path).copied().unwrap_or(false);
-            let matches_expected = Some(&before) == expected && before_bom == expected_bom;
+            let matches_expected =
+                expected.map(Arc::as_ref) == Some(before.as_str()) && before_bom == expected_bom;
             let matches_target = &before == contents && before_bom == expected_bom;
             let matches_unrestored = unrestored_writes.get(path) == Some(&before);
             if !matches_expected && !matches_target && !matches_unrestored {
@@ -3483,12 +4101,13 @@ impl EditableSource for WritableDiffSource {
                 if let Some(nh) = new_head {
                     state.expected_head = Some(nh);
                 }
+                state.file_line_counts.clear();
                 for (path, contents) in changes {
                     if let Some(ref cache) = self.core.cache {
                         cache.forget(&path);
                     }
                     state.unrestored_writes.remove(&path);
-                    state.expected_files.insert(path, contents);
+                    state.expected_files.insert(path, Arc::from(contents));
                 }
                 for (hunk_idx, new_start, new_count) in advanced_hunks {
                     state.save_hunks[hunk_idx].new_start = new_start;
@@ -3545,12 +4164,16 @@ impl EditableSource for WritableDiffSource {
 /// Build an [`EditableSource`] for a unified diff or `git show` / `git log -p` buffer.
 pub fn diff_source(
     ws: impl DiffWorkspace + 'static,
-    edit: DiffEdit,
+    mut edit: DiffEdit,
     cache: Option<WorkspaceCache>,
     git: Option<Arc<dyn GitRunner>>,
     pending: Option<PendingParses>,
 ) -> Box<dyn EditableSource> {
     let ws_arc: Arc<dyn DiffWorkspace> = Arc::new(ws);
+    if let Some(ref pend) = pending {
+        pend.set_workspace(Arc::clone(&ws_arc));
+    }
+
     let mut files: Vec<String> = Vec::new();
     let mut seen_files = HashSet::new();
     for h in &edit.hunks {
@@ -3567,14 +4190,76 @@ pub fn diff_source(
         }
     }
 
+    if edit.model.is_none()
+        && let Some(ref src) = edit.source_text
+    {
+        edit.model = parse_diff(src).map(Arc::new);
+    }
+    let initial_line_starts = edit.line_starts.clone().or_else(|| {
+        let src = edit.source_text.as_ref()?;
+        if let Some(ref c) = cache {
+            Some(c.lines_of_arc(src).line_starts)
+        } else {
+            Some(Arc::new(compute_line_starts(src)))
+        }
+    });
+    let initial_hunk_offsets = Arc::new(
+        edit.model
+            .as_deref()
+            .map_or_else(Vec::new, compute_hunk_offsets),
+    );
+
     let shown_head = git.as_ref().and_then(|g| g.head_sha());
     let shown_ref = git.as_ref().and_then(|g| g.head_ref());
     let has_rendered_view = edit.languages.iter().any(|l| {
         can_render_diff_lines(l.old_language.as_ref())
             || can_render_diff_lines(l.new_language.as_ref())
     });
-    let commit_owners =
-        hunk_commit_owners(edit.source_text.as_deref().unwrap_or(""), git.as_deref());
+
+    let need_candidates = git
+        .as_ref()
+        .is_some_and(|g| g.supports_commit_matches_diff());
+    let (commit_owners, initial_parse, initial_messages) =
+        match (edit.source_text.as_ref(), initial_line_starts) {
+            (Some(src), Some(starts)) => {
+                let model_ref = edit.model.as_deref().unwrap_or(&EMPTY_DIFF_MODEL);
+                let headers = find_commit_headers_for_diff(src, Some(&starts), model_ref);
+                let messages = find_commit_messages_for_diff(src, Some(&starts), model_ref);
+                let candidates = if need_candidates {
+                    find_commit_header_candidates_for_diff(src, Some(&starts), model_ref)
+                } else {
+                    Vec::new()
+                };
+                let slice = LineSlice::new(src, &starts);
+                let owners = match edit.model.as_deref() {
+                    Some(model) => hunk_commit_owners_with_scan(
+                        &slice,
+                        model,
+                        &headers,
+                        &candidates,
+                        git.as_deref(),
+                    ),
+                    None => Vec::new(),
+                };
+                let msgs_for_check = messages.clone();
+                let commits_lock = OnceLock::new();
+                let _ = commits_lock.set(Arc::new(headers));
+                let messages_lock = OnceLock::new();
+                let _ = messages_lock.set(Arc::new(messages));
+                let parsed = CachedParse {
+                    text: Arc::clone(src),
+                    line_starts: starts,
+                    model: edit.model.clone(),
+                    hunk_offsets: initial_hunk_offsets,
+                    revision: None,
+                    commits: Arc::new(commits_lock),
+                    messages: Arc::new(messages_lock),
+                };
+                (owners, Some(parsed), msgs_for_check)
+            }
+            _ => (Vec::new(), None, Vec::new()),
+        };
+
     let save_hunks = mutable_hunks(&edit, &commit_owners);
     let has_resurrectable = save_hunks.iter().any(can_resurrect);
     let expected_files = edit.file_text.clone();
@@ -3589,10 +4274,12 @@ pub fn diff_source(
         expected_boms.insert(path.clone(), has_bom);
     }
     let unedited_text = edit.source_text.clone();
+    let last_parse = initial_parse.clone();
 
     let core = Arc::new(DiffSourceCore {
         ws: ws_arc,
         edit,
+        initial_parse,
         cache,
         git,
         pending,
@@ -3604,27 +4291,23 @@ pub fn diff_source(
             expected_boms,
             unrestored_writes: HashMap::new(),
             save_hunks,
+            hunks_by_path: None,
+            file_line_counts: HashMap::new(),
             expected_head: shown_head,
             unedited_text,
             resolved_commits: HashMap::new(),
             blame_root: None,
             saved_blame: None,
-            last_parse: None,
-            classify_memo: ClassifyMemo::default(),
+            last_parse,
         }),
     });
 
-    let source_lines: Vec<&str> = core
-        .edit
-        .source_text
-        .as_deref()
-        .unwrap_or("")
-        .split('\n')
-        .collect();
-    if core.edit.lines.is_empty()
-        && !has_resurrectable
-        && core.editable_message(&source_lines).is_none()
-    {
+    let has_editable_msg = core.shown_head.is_some()
+        && initial_messages
+            .iter()
+            .any(|m| core.matches_shown_head(&m.sha));
+    let has_verified = core.edit.has_verified_lines;
+    if !has_verified && !has_resurrectable && !has_editable_msg {
         return Box::new(ReadOnlyDiffSource {
             core,
             reason: "This diff doesn't match any file on disk, so there is nothing to edit."
@@ -3819,8 +4502,8 @@ diff --git a/m.txt b/m.txt
         move_cursor(&mut session, 7, 7);
         type_str(&mut session, "!");
         let buf = session.buffer.as_ref().unwrap();
-        assert_eq!(buf.lines[7], "-line 3\r");
-        assert_eq!(buf.lines[8], "+line 3!\r");
+        assert_eq!(buf.lines()[7], "-line 3\r");
+        assert_eq!(buf.lines()[8], "+line 3!\r");
         assert_eq!(buf.row, 8);
 
         session.handle_key(&Key::named("backspace"), None);
@@ -3835,9 +4518,9 @@ diff --git a/m.txt b/m.txt
         type_str(&mut session, "X");
         assert!(session.message.contains("press R to resurrect"));
         session.handle_key(&Key::typed("R"), None);
-        assert_eq!(session.buffer.as_ref().unwrap().lines[5], " old 2\r");
+        assert_eq!(session.buffer.as_ref().unwrap().lines()[5], " old 2\r");
         assert!(
-            session.buffer.as_ref().unwrap().lines[3].starts_with("@@ -1,3 +1,4 @@")
+            session.buffer.as_ref().unwrap().lines()[3].starts_with("@@ -1,3 +1,4 @@")
         );
 
         session.handle_key(&ctrl_key("r"), None);
@@ -3879,16 +4562,16 @@ diff --git a/f.txt b/f.txt
         let built = build_diff_document(diff, &model, &ws);
         let source = diff_source(ws, built.edit, None, None, None);
 
-        let rooms = source.expand_room(diff).expect("expand_room");
         assert_eq!(
-            rooms.get(&3),
-            Some(&HunkRoom {
+            source.expand_room_at(diff, 3),
+            Some(HunkRoom {
                 up: 1,
                 down: 2,
                 at_file_top: false,
                 at_file_bottom: false,
             })
         );
+        assert_eq!(source.expand_room_at(diff, 4), None);
 
         let expanded = source
             .expand_context(diff, diff, 5, Some(false))
@@ -3976,11 +4659,11 @@ diff --git a/f.txt b/f.txt
             .buffer
             .as_ref()
             .unwrap()
-            .lines
+            .lines()
             .iter()
             .position(|l| l == "    Original subject")
             .expect("subject row");
-        let subj_len = session.buffer.as_ref().unwrap().lines[subj_row].len();
+        let subj_len = session.buffer.as_ref().unwrap().lines()[subj_row].len();
         move_cursor(&mut session, subj_row, subj_len);
         type_str(&mut session, " v2");
 
@@ -3988,7 +4671,7 @@ diff --git a/f.txt b/f.txt
             .buffer
             .as_ref()
             .unwrap()
-            .lines
+            .lines()
             .iter()
             .position(|l| l == "+BETA")
             .expect("+BETA row");
@@ -4100,7 +4783,7 @@ diff --git a/f.txt b/f.txt
             .buffer
             .as_ref()
             .unwrap()
-            .lines
+            .lines()
             .iter()
             .position(|l| l == "+LINE 2")
             .expect("+LINE 2 row");
@@ -4167,7 +4850,7 @@ diff --git a/f.txt b/f.txt
             .buffer
             .as_ref()
             .unwrap()
-            .lines
+            .lines()
             .iter()
             .position(|l| l == "+BETA")
             .expect("+BETA row");
@@ -4232,7 +4915,7 @@ diff --git a/f.txt b/f.txt
             .buffer
             .as_ref()
             .unwrap()
-            .lines
+            .lines()
             .iter()
             .position(|l| l == "+BETAC")
             .expect("+BETAC row");
@@ -4250,5 +4933,582 @@ diff --git a/f.txt b/f.txt
             fs::read(&single_path).expect("external bom-stripped bytes untouched"),
             b"alpha\nBETAC\n"
         );
+    }
+
+    #[test]
+    fn lazy_expand_room_at_diff_model_and_revision_classify_avoid_unrelated_file_reads() {
+        #[derive(Default)]
+        struct CountingState {
+            files: HashMap<String, String>,
+            reads: Vec<String>,
+            resolves: Vec<String>,
+        }
+
+        #[derive(Clone)]
+        struct CountingWs(Arc<Mutex<CountingState>>);
+
+        impl DiffWorkspace for CountingWs {
+            fn resolve(&self, path: &str) -> Option<String> {
+                let mut st = self.0.lock().unwrap();
+                st.resolves.push(path.to_owned());
+                let abs = format!("/ws/{path}");
+                st.files.contains_key(&abs).then_some(abs)
+            }
+
+            fn read(&self, abs_path: &str) -> Option<String> {
+                let mut st = self.0.lock().unwrap();
+                st.reads.push(abs_path.to_owned());
+                st.files.get(abs_path).cloned()
+            }
+        }
+
+        let mut files = HashMap::new();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            let text: String = (1..=10).map(|i| format!("// {name} line {i}\n")).collect();
+            files.insert(format!("/ws/{name}"), text);
+        }
+        let ws = CountingWs(Arc::new(Mutex::new(CountingState {
+            files,
+            reads: Vec::new(),
+            resolves: Vec::new(),
+        })));
+
+        let diff = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -3,1 +3,1 @@
+-// a.rs old 3
++// a.rs line 3
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -4,1 +4,1 @@
+-// b.rs old 4
++// b.rs line 4
+@@ -8,1 +8,1 @@
+-// b.rs old 8
++// b.rs line 8
+diff --git a/c.rs b/c.rs
+--- a/c.rs
++++ b/c.rs
+@@ -2,1 +2,1 @@
+-// c.rs old 2
++// c.rs line 2
+";
+        let model = parse_diff(diff).expect("parse diff");
+        let built = build_diff_document(diff, &model, &ws);
+        {
+            let mut st = ws.0.lock().unwrap();
+            st.reads.clear();
+            st.resolves.clear();
+        }
+
+        let source = diff_source(ws.clone(), built.edit, None, None, None);
+        assert!(source.supports_expand());
+        assert_eq!(source.diff_model(diff).as_deref(), Some(&model));
+        assert!(ws.0.lock().unwrap().reads.is_empty());
+
+        let b_hunk_0 = model.files[1].hunks[0].header_line;
+        let b_hunk_1 = model.files[1].hunks[1].header_line;
+        let room_0 = source
+            .expand_room_at(diff, b_hunk_0)
+            .expect("room for b.rs hunk 0");
+        assert_eq!(
+            room_0,
+            HunkRoom {
+                up: 3,
+                down: 3,
+                at_file_top: false,
+                at_file_bottom: false,
+            }
+        );
+        // Only b.rs was read; a.rs and c.rs were untouched, and the second hunk in b.rs hits the
+        // cached line count with zero additional disk reads.
+        assert_eq!(ws.0.lock().unwrap().reads, vec!["/ws/b.rs".to_owned()]);
+        let room_1 = source
+            .expand_room_at(diff, b_hunk_1)
+            .expect("room for b.rs hunk 1");
+        assert_eq!(
+            room_1,
+            HunkRoom {
+                up: 3,
+                down: 2,
+                at_file_top: false,
+                at_file_bottom: false,
+            }
+        );
+        assert_eq!(ws.0.lock().unwrap().reads, vec!["/ws/b.rs".to_owned()]);
+
+        // Negative cases: non-hunk lines and out-of-bounds indices return None.
+        assert_eq!(source.expand_room_at(diff, b_hunk_0 + 1), None);
+        assert_eq!(source.expand_room_at(diff, 0), None);
+        assert_eq!(source.expand_room_at(diff, 999), None);
+
+        assert_eq!(
+            source.expand_room_at(diff, model.files[0].hunks[0].header_line),
+            Some(HunkRoom {
+                up: 2,
+                down: 7,
+                at_file_top: false,
+                at_file_bottom: false,
+            })
+        );
+        assert_eq!(
+            source.expand_room_at(diff, model.files[2].hunks[0].header_line),
+            Some(HunkRoom {
+                up: 1,
+                down: 8,
+                at_file_top: false,
+                at_file_bottom: false,
+            })
+        );
+
+        // Verify revision-keyed policy queries and updated diff_model after expansion.
+        let policy = source.policy().expect("writable policy");
+        let lines: Vec<String> = diff.split('\n').map(str::to_owned).collect();
+        assert_eq!(
+            policy.region_kind_at_revision(&lines, b_hunk_0 + 1, Some(1)),
+            Some(EditRegionKind::Removed)
+        );
+        assert_eq!(
+            policy.region_kind_at_revision(&lines, b_hunk_0 + 2, Some(1)),
+            Some(EditRegionKind::Hunk)
+        );
+        assert_eq!(
+            policy.edit_start_at_revision(&lines, b_hunk_0 + 2, Some(1)),
+            Some(1)
+        );
+
+        let expanded = source
+            .expand_context(diff, diff, b_hunk_0 + 2, Some(true))
+            .expect("expand up");
+        assert_eq!(
+            source
+                .diff_model(&expanded.text)
+                .as_ref()
+                .map(|m| m.files[1].hunks[0].new_count),
+            Some(4)
+        );
+        assert!(source.diff_model("not a diff\n").is_none());
+
+        // Read-only diff source does not advertise context expansion.
+        ws.0.lock().unwrap().files.clear();
+        let ro_built = build_diff_document(diff, &model, &ws);
+        let ro_source = diff_source(ws, ro_built.edit, None, None, None);
+        assert!(!ro_source.editable());
+        assert!(!ro_source.supports_expand());
+        assert_eq!(ro_source.diff_model(diff).as_deref(), Some(&model));
+    }
+
+    #[test]
+    fn blame_targets_for_lines_and_diff_count_contexts_match_batch_across_commits_and_unverified_files() {
+        use crate::diffcounts::{DiffCountMode, diff_counts_with_model};
+
+        let root = TempGuard(temp_dir("blameat"));
+        git_cmd(&root.0, &["init", "-q", "-b", "main"]);
+        git_cmd(&root.0, &["config", "user.email", "a@b.test"]);
+        git_cmd(&root.0, &["config", "user.name", "Author"]);
+
+        fs::write(root.0.join("one.rs"), "fn one() {\n    let a = 1;\n}\n").expect("write one v1");
+        fs::write(root.0.join("two.rs"), "fn two() {\n    let b = 2;\n}\n").expect("write two v1");
+        git_cmd(&root.0, &["add", "one.rs", "two.rs"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "initial"]);
+
+        fs::write(
+            root.0.join("one.rs"),
+            "// added comment\nfn one() {\n    let a = 1;\n}\n",
+        )
+        .expect("write one v2");
+        fs::write(
+            root.0.join("two.rs"),
+            "fn two() {\n    let b = 20;\n}\n",
+        )
+        .expect("write two v2");
+        git_cmd(&root.0, &["add", "one.rs", "two.rs"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "Subject line\n\nSecond paragraph."]);
+
+        let show = git_cmd(&root.0, &["show", "HEAD"]);
+        let ws = real_workspace(&root.0);
+        let git = real_git(&root.0);
+        let model = parse_diff(&show).expect("parse show");
+        let built = build_diff_document(&show, &model, &ws);
+        let edit_source_text = built.edit.source_text.clone();
+        let source = diff_source(ws, built.edit, None, Some(Arc::clone(&git)), None);
+
+        // Edited text modifies one middle character of a commit-message line (preserving byte
+        // length, first byte, and last byte) so unchanged_lines exercises both positive and
+        // negative commit-region blame rows without false positives from boundary heuristics.
+        let edited_show = show.replacen("    Second paragraph.", "    Sec0nd paragraph.", 1);
+        assert_eq!(edited_show.len(), show.len());
+        assert_eq!(edited_show.as_bytes().first(), show.as_bytes().first());
+        assert_eq!(edited_show.as_bytes().last(), show.as_bytes().last());
+        let expected_targets = source
+            .blame_targets(&edited_show, &built.doc.text)
+            .expect("full blame_targets");
+        let modified_msg_line = show
+            .lines()
+            .position(|l| l == "    Second paragraph.")
+            .expect("message line");
+        assert_eq!(expected_targets[modified_msg_line], None);
+        for (idx, expected) in expected_targets.iter().enumerate() {
+            assert_eq!(
+                source.blame_targets_for_lines(&edited_show, &built.doc.text, &[idx]),
+                vec![expected.clone()],
+                "blame_targets_for_lines mismatch at line {idx}"
+            );
+        }
+        assert_eq!(
+            source.blame_targets_for_lines(
+                &edited_show,
+                &built.doc.text,
+                &[expected_targets.len() + 5],
+            ),
+            vec![None]
+        );
+
+        // Comment discounting via diff_count_contexts discounts one.rs's comment-only addition
+        // while keeping two.rs's code change.
+        let contexts = source
+            .diff_count_contexts(&show)
+            .expect("diff_count_contexts");
+        let counts = diff_counts_with_model(
+            &show,
+            &model,
+            &built.doc.lines,
+            DiffCountMode::Comments,
+            Some(&contexts),
+        );
+        assert_eq!(counts.files[0].adds, 0);
+        assert_eq!(counts.files[0].dels, 0);
+        assert_eq!(counts.files[1].adds, 1);
+        assert_eq!(counts.files[1].dels, 1);
+
+        // Working-tree diff (no commit header): diverge two.rs on disk and verify single-row
+        // blame_targets_for_lines rejects unverified new-side rows in two.rs while still resolving
+        // one.rs and deleted rows.
+        let wt_diff = git_cmd(&root.0, &["diff", "HEAD~1", "HEAD"]);
+        fs::write(root.0.join("two.rs"), "completely diverged on disk\n").expect("diverge two.rs");
+        let wt_ws = real_workspace(&root.0);
+        let wt_model = parse_diff(&wt_diff).expect("parse wt diff");
+        let wt_built = build_diff_document(&wt_diff, &wt_model, &wt_ws);
+        let wt_source = diff_source(wt_ws, wt_built.edit, None, Some(git), None);
+        let wt_expected = wt_source
+            .blame_targets(&wt_diff, &wt_diff)
+            .expect("wt blame_targets");
+        for (idx, expected) in wt_expected.iter().enumerate() {
+            assert_eq!(
+                wt_source.blame_targets_for_lines(&wt_diff, &wt_diff, &[idx]),
+                vec![expected.clone()],
+                "working-tree blame_targets_for_lines mismatch at line {idx}"
+            );
+        }
+
+        // Batch viewport blame queries match full blame_targets on both unedited and edited
+        // commit diffs, working-tree diffs, and read-only diff sources.
+        let shared_show: &str = &built.doc.text;
+        assert!(Arc::ptr_eq(
+            &built.doc.text,
+            edit_source_text.as_ref().unwrap()
+        ));
+        assert_eq!(
+            source.blame_targets_for_lines(shared_show, shared_show, &[]),
+            Vec::new()
+        );
+        let unedited_expected = source
+            .blame_targets(shared_show, shared_show)
+            .expect("unedited blame_targets");
+        assert!(unedited_expected[modified_msg_line].is_some());
+        let mut show_indices: Vec<usize> = (0..unedited_expected.len()).collect();
+        show_indices.push(unedited_expected.len() + 3);
+        let mut expected_with_oob = unedited_expected;
+        expected_with_oob.push(None);
+        assert_eq!(
+            source.blame_targets_for_lines(shared_show, shared_show, &show_indices),
+            expected_with_oob
+        );
+
+        let edited_indices: Vec<usize> = (0..expected_targets.len()).collect();
+        assert_eq!(
+            source.blame_targets_for_lines(&edited_show, shared_show, &edited_indices),
+            expected_targets
+        );
+
+        let wt_indices: Vec<usize> = (0..wt_expected.len()).collect();
+        assert_eq!(
+            wt_source.blame_targets_for_lines(
+                &wt_built.doc.text,
+                &wt_built.doc.text,
+                &wt_indices,
+            ),
+            wt_expected
+        );
+
+        fs::write(root.0.join("one.rs"), "also diverged on disk\n").expect("diverge one.rs");
+        let ro_ws = real_workspace(&root.0);
+        let ro_built = build_diff_document(&wt_diff, &wt_model, &ro_ws);
+        let ro_source = diff_source(ro_ws, ro_built.edit, None, None, None);
+        assert!(!ro_source.editable());
+        let ro_expected = ro_source
+            .blame_targets(&wt_diff, &wt_diff)
+            .expect("readonly blame_targets");
+        assert_eq!(
+            ro_source.blame_targets_for_lines(
+                &ro_built.doc.text,
+                &ro_built.doc.text,
+                &wt_indices,
+            ),
+            ro_expected
+        );
+    }
+
+    #[test]
+    fn shared_text_provenance_matches_owned_text_and_updates_across_expand() {
+        let root = TempGuard(temp_dir("unedited-prov"));
+        git_cmd(&root.0, &["init", "-q", "-b", "main"]);
+        git_cmd(&root.0, &["config", "user.email", "a@b.test"]);
+        git_cmd(&root.0, &["config", "user.name", "Author"]);
+
+        fs::write(root.0.join("empty.txt"), "before\n").expect("write empty v1");
+        fs::write(root.0.join("lf.txt"), "one\ntwo\nthree\nfour\n").expect("write lf v1");
+        fs::write(root.0.join("no_nl.txt"), "head\nold tail").expect("write no_nl v1");
+        fs::write(root.0.join("crlf.txt"), "first\r\nsecond\r\n").expect("write crlf v1");
+        git_cmd(&root.0, &["add", "empty.txt", "lf.txt", "no_nl.txt", "crlf.txt"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "v1"]);
+
+        fs::write(root.0.join("empty.txt"), "").expect("write empty v2");
+        fs::write(root.0.join("lf.txt"), "one\ntwo\nTHREE\nfour\n").expect("write lf v2");
+        fs::write(root.0.join("no_nl.txt"), "head\nnew tail").expect("write no_nl v2");
+        fs::write(root.0.join("crlf.txt"), "first\r\nSECOND\r\n").expect("write crlf v2");
+
+        // Pure-LF diff across empty, trailing-newline, and unterminated-tail files shares the
+        // exact Arc<str> pointer between Document and DiffEdit.
+        let lf_diff = git_cmd(&root.0, &["diff", "--", "empty.txt", "lf.txt", "no_nl.txt"]);
+        let lf_ws = real_workspace(&root.0);
+        let lf_model = parse_diff(&lf_diff).expect("parse lf diff");
+        let lf_built = build_diff_document(&lf_diff, &lf_model, &lf_ws);
+        assert!(Arc::ptr_eq(
+            &lf_built.doc.text,
+            lf_built.edit.source_text.as_ref().unwrap()
+        ));
+        let lf_src = diff_source(lf_ws, lf_built.edit, None, None, None);
+        assert_eq!(
+            lf_src.line_ending_provenance(&lf_built.doc.text),
+            lf_src.line_ending_provenance(&lf_diff)
+        );
+
+        // Mixed LF + CRLF diff provenance before and after context expansion.
+        let mixed_diff = git_cmd(&root.0, &["diff", "-U0", "--", "lf.txt", "crlf.txt"]);
+        let mixed_ws = real_workspace(&root.0);
+        let mixed_model = parse_diff(&mixed_diff).expect("parse mixed diff");
+        let mixed_built = build_diff_document(&mixed_diff, &mixed_model, &mixed_ws);
+        let mixed_src = diff_source(mixed_ws, mixed_built.edit, None, None, None);
+        let before_expand = mixed_src.line_ending_provenance(&mixed_built.doc.text);
+        assert_eq!(before_expand, mixed_src.line_ending_provenance(&mixed_diff));
+
+        let hunk_body_line = mixed_model.files[1].hunks[0].header_line + 1;
+        let expanded = mixed_src
+            .expand_context(&mixed_diff, &mixed_diff, hunk_body_line, Some(true))
+            .expect("expand context up");
+        let after_expand = mixed_src.line_ending_provenance(&expanded.text);
+        assert!(after_expand.is_some());
+        assert_ne!(after_expand, before_expand);
+    }
+
+    #[test]
+    fn uncommitted_utf8_bom_diff_resolves_line_zero_blame_target_and_rejects_diverged_disk() {
+        use crate::blame::blame_runner;
+
+        let root = TempGuard(temp_dir("bom-blame"));
+        git_cmd(&root.0, &["init", "-q", "-b", "main"]);
+        git_cmd(&root.0, &["config", "user.email", "alice@example.test"]);
+        git_cmd(&root.0, &["config", "user.name", "Alice"]);
+
+        let bom_path = root.0.join("bom.txt");
+        fs::write(&bom_path, b"\xef\xbb\xbffirst line\nsecond line\n").expect("write v1");
+        git_cmd(&root.0, &["add", "bom.txt"]);
+        git_cmd(&root.0, &["commit", "-q", "-m", "initial bom file"]);
+
+        fs::write(&bom_path, b"\xef\xbb\xbffirst line\nSECOND LINE\n").expect("write uncommitted");
+        let diff = git_cmd(&root.0, &["diff"]);
+        let line0_row = diff
+            .split('\n')
+            .position(|l| l == " \u{FEFF}first line")
+            .expect("BOM-prefixed context row");
+        let del_row = diff
+            .split('\n')
+            .position(|l| l == "-second line")
+            .expect("deleted row");
+        let add_row = diff
+            .split('\n')
+            .position(|l| l == "+SECOND LINE")
+            .expect("added row");
+
+        // Positive case: disk matches diff (with UTF-8 BOM stripped by ws.read), resolving
+        // Some(BlameTarget) on line 0 whose text matches real `git blame --porcelain` output.
+        let ws = real_workspace(&root.0);
+        let git = real_git(&root.0);
+        let model = parse_diff(&diff).expect("parse diff");
+        let built = build_diff_document(&diff, &model, &ws);
+        let source = diff_source(ws, built.edit, None, Some(Arc::clone(&git)), None);
+
+        let targets =
+            source.blame_targets_for_lines(&diff, &diff, &[line0_row, del_row, add_row]);
+        assert_eq!(targets.len(), 3);
+        let t0 = targets[0].as_ref().expect("line 0 blame target");
+        assert_eq!(t0.line, 0);
+        assert_eq!(t0.text.as_deref(), Some("\u{FEFF}first line"));
+        assert!(targets[1].is_some(), "deleted line blames HEAD");
+        let t_add = targets[2].as_ref().expect("added line blame target");
+        assert_eq!(t_add.line, 1);
+        assert_eq!(t_add.text.as_deref(), Some("SECOND LINE"));
+
+        let blame_lines = blame_runner()
+            .run(&t0.request)
+            .expect("real git blame on BOM file");
+        assert_eq!(blame_lines[0].author, "Alice");
+        assert_eq!(Some(blame_lines[0].text.as_str()), t0.text.as_deref());
+
+        // Negative case 1: line 1 text on disk diverges from the diff hunk.
+        fs::write(&bom_path, b"\xef\xbb\xbfdiverged first\nSECOND LINE\n")
+            .expect("diverge line 1 text");
+        let div_ws = real_workspace(&root.0);
+        let div_built = build_diff_document(&diff, &model, &div_ws);
+        let div_source = diff_source(div_ws, div_built.edit, None, Some(Arc::clone(&git)), None);
+        let div_targets =
+            div_source.blame_targets_for_lines(&diff, &diff, &[line0_row, del_row, add_row]);
+        assert_eq!(div_targets[0], None);
+        assert!(div_targets[1].is_some(), "deleted old-side row still blames HEAD");
+        assert_eq!(div_targets[2], None);
+
+        // Negative case 2: UTF-8 BOM stripped on disk while line text stays identical.
+        fs::write(&bom_path, b"first line\nSECOND LINE\n").expect("strip BOM on disk");
+        let nobom_ws = real_workspace(&root.0);
+        let nobom_built = build_diff_document(&diff, &model, &nobom_ws);
+        let nobom_source =
+            diff_source(nobom_ws, nobom_built.edit, None, Some(Arc::clone(&git)), None);
+        let nobom_targets =
+            nobom_source.blame_targets_for_lines(&diff, &diff, &[line0_row, del_row, add_row]);
+        assert_eq!(nobom_targets[0], None);
+        assert!(nobom_targets[1].is_some());
+        assert_eq!(nobom_targets[2], None);
+
+        // Negative case 3: extra trailing empty `+` line in diff past disk EOF is rejected.
+        fs::write(&bom_path, b"\xef\xbb\xbffirst line\nSECOND LINE\n")
+            .expect("restore matching 2-line BOM file");
+        let extra_empty_diff = diff
+            .replacen("@@ -1,2 +1,2 @@", "@@ -1,2 +1,3 @@", 1)
+            .replacen("+SECOND LINE\n", "+SECOND LINE\n+\n", 1);
+        let extra_line_row = extra_empty_diff
+            .split('\n')
+            .position(|l| l == "+")
+            .expect("extra trailing empty + row");
+        let extra_ws = real_workspace(&root.0);
+        let extra_model = parse_diff(&extra_empty_diff).expect("parse extra-line diff");
+        let extra_built = build_diff_document(&extra_empty_diff, &extra_model, &extra_ws);
+        let extra_source =
+            diff_source(extra_ws, extra_built.edit, None, Some(Arc::clone(&git)), None);
+        let extra_targets = extra_source.blame_targets_for_lines(
+            &extra_empty_diff,
+            &extra_empty_diff,
+            &[line0_row, del_row, add_row, extra_line_row],
+        );
+        assert_eq!(extra_targets[0], None);
+        assert!(extra_targets[1].is_some(), "deleted old-side row still blames HEAD");
+        assert_eq!(extra_targets[2], None);
+        assert_eq!(extra_targets[3], None);
+
+        // Negative case 4: disk loses trailing EOF newline while diff hunk expects trailing `\n`.
+        fs::write(&bom_path, b"\xef\xbb\xbffirst line\nSECOND LINE")
+            .expect("strip trailing newline on disk");
+        let eof_ws = real_workspace(&root.0);
+        let eof_built = build_diff_document(&diff, &model, &eof_ws);
+        let eof_source = diff_source(eof_ws, eof_built.edit, None, Some(git), None);
+        let eof_targets =
+            eof_source.blame_targets_for_lines(&diff, &diff, &[line0_row, del_row, add_row]);
+        assert_eq!(eof_targets[0], None);
+        assert!(eof_targets[1].is_some());
+        assert_eq!(eof_targets[2], None);
+    }
+
+    #[test]
+    fn reparse_settles_pending_parses_on_expand_and_edit_while_unedited_render_preserves_pending() {
+        let root = TempGuard(temp_dir("settle-reparse"));
+        fs::write(root.0.join("guide.md"), "# Heading\n\nSome **bold** text.\n")
+            .expect("write guide.md");
+        fs::write(
+            root.0.join("lib.rs"),
+            "// header\npub fn compute() -> i32 {\n    1\n}\n// footer\n",
+        )
+        .expect("write lib.rs");
+
+        let diff = "\
+diff --git a/guide.md b/guide.md
+--- a/guide.md
++++ b/guide.md
+@@ -1,3 +1,3 @@
+ # Heading
+ 
+-Some *old* text.
++Some **bold** text.
+diff --git a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -2,3 +2,3 @@
+ pub fn compute() -> i32 {
+-    0
++    1
+ }
+";
+        let ws = real_workspace(&root.0);
+        let model = parse_diff(diff).expect("parse diff");
+        let cache = WorkspaceCache::new();
+        let pending = PendingParses::new(0);
+        let built = build_diff_document_with_options(
+            diff,
+            &model,
+            &ws,
+            Some(&cache),
+            ViewMode::Source,
+            None,
+            Some(&pending),
+        )
+        .expect("deferred startup build");
+        assert!(!built.doc.definitions.contains_key("compute"));
+        assert!(!pending.is_settled());
+
+        let source = diff_source(
+            ws,
+            built.edit,
+            Some(cache),
+            None,
+            Some(pending.clone()),
+        );
+        assert!(source.has_renderer());
+
+        // Negative: rendering an unedited source while sections are still pending does NOT settle
+        // PendingParses and skips unfinished renderable sections in O(1).
+        let unedited_rendered = source
+            .render(&built.doc)
+            .expect("render ok")
+            .expect("has renderer");
+        assert!(!pending.is_settled());
+        assert_eq!(unedited_rendered, built.doc);
+
+        // Positive: expanding context via Ctrl-L (`expand_context` + `source.parse`) settles
+        // PendingParses so off-budget code sections receive full AST structure and definitions.
+        let lib_hunk_body = model.files[1].hunks[0].header_line + 1;
+        let expanded = source
+            .expand_context(diff, diff, lib_hunk_body, Some(true))
+            .expect("expand lib.rs context up");
+        let reparsed = source.parse(&expanded.text, None);
+        assert!(pending.is_settled());
+        assert!(reparsed.definitions.contains_key("compute"));
+        let rendered_after_expand = source
+            .render(&reparsed)
+            .expect("render after expand")
+            .expect("rendered doc");
+        assert!(rendered_after_expand.definitions.contains_key("compute"));
+        assert_ne!(rendered_after_expand.lines, reparsed.lines);
     }
 }

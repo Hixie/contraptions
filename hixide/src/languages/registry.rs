@@ -811,11 +811,12 @@ impl DiffOffsetMap for ScopedDiffOffsetMap {
 
 /// Select and scope a `Semantics` implementation for a multi-file diff view.
 pub fn diff_semantics_for(
-    diff_text: &str,
+    diff_text: impl Into<Arc<str>>,
     maps: Arc<dyn DiffOffsetMap>,
     root_file_languages: &[(String, Arc<dyn Language>)],
     options: &SemanticsOptions,
 ) -> Option<Box<dyn Semantics>> {
+    let diff_text: Arc<str> = diff_text.into();
     let mut tried: HashSet<String> = HashSet::new();
     for (_, lang) in root_file_languages {
         if !tried.insert(lang.id().to_owned()) {
@@ -832,7 +833,9 @@ pub fn diff_semantics_for(
             allowed,
             ordered_files,
         });
-        if let Some(semantics) = lang.create_diff_semantics(diff_text, scoped, options) {
+        if let Some(semantics) =
+            lang.create_diff_semantics(Arc::clone(&diff_text), scoped, options)
+        {
             return Some(semantics);
         }
     }

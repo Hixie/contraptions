@@ -7,10 +7,11 @@ use regex::Regex;
 use ring::digest::{Algorithm, Context as DigestContext, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 
 use crate::diff::{
-    DiffFile, DiffHunk, DiffLine, DiffLineKind, parse_diff, side_start, strip_first_char,
+    DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffModel, parse_diff, side_start, strip_first_char,
 };
 use crate::diffdoc::{DiffFileLanguages, DiffWorkspace, diff_languages};
 use crate::languages::Language;
+use crate::lines::{LineSlice, compute_line_starts};
 use crate::model::{Line, TokenClass};
 
 /// Line-count policy used in the diff jump list.
@@ -239,62 +240,120 @@ pub fn diff_counts(
     let Some(model) = parse_diff(text) else {
         return DiffCounts::default();
     };
-    let raw: Vec<&str> = text.split('\n').collect();
-    let mut counts = vec![DiffLineCounts::default(); model.files.len()];
-    let mut by_file: Vec<Vec<ChangedLine>> = vec![Vec::new(); model.files.len()];
-    let mut changed: Vec<ChangedLine> = Vec::new();
-    let mut decided: Option<Vec<DiffFileLanguages>> = None;
+    diff_counts_with_model(text, &model, lines, mode, contexts)
+}
 
-    for (file_index, file) in model.files.iter().enumerate() {
-        let context = contexts.and_then(|c| c.get(file_index));
-        let fallback = if mode == DiffCountMode::Comments {
-            let langs = match context {
-                Some(ctx) => &ctx.languages,
-                None => {
-                    let list =
-                        decided.get_or_insert_with(|| diff_languages(text, &model, &EmptyWorkspace));
-                    &list[file_index]
+/// Compute added and removed line counts for `text` and pre-parsed `model` under `mode`.
+pub fn diff_counts_with_model(
+    text: &str,
+    model: &DiffModel,
+    lines: &[Line],
+    mode: DiffCountMode,
+    contexts: Option<&[DiffCountFileContext]>,
+) -> DiffCounts {
+    let mut counts: Vec<DiffLineCounts> = model
+        .files
+        .iter()
+        .map(|file| {
+            let mut adds = 0usize;
+            let mut dels = 0usize;
+            for hunk in &file.hunks {
+                if let Some(slice) = model.lines.get((hunk.header_line + 1)..=hunk.end_line) {
+                    for entry in slice {
+                        match entry.kind {
+                            DiffLineKind::Add => adds += 1,
+                            DiffLineKind::Del => dels += 1,
+                            _ => {}
+                        }
+                    }
                 }
-            };
-            fallback_comment_lines(&raw, &model.lines, lines, file, langs, context)
-        } else {
-            HashMap::new()
-        };
-
-        for i in file.header_line..=file.end_line {
-            let kind = match model.lines.get(i).map(|l| l.kind) {
-                Some(DiffLineKind::Add) => ChangeSide::Add,
-                Some(DiffLineKind::Del) => ChangeSide::Del,
-                _ => continue,
-            };
-            match kind {
-                ChangeSide::Add => counts[file_index].adds += 1,
-                ChangeSide::Del => counts[file_index].dels += 1,
             }
-            let raw_line = raw.get(i).copied().unwrap_or("");
-            let entry = ChangedLine {
-                file: file_index,
-                kind,
-                text: strip_first_char(raw_line).to_owned(),
-                fallback_text: fallback.get(&i).cloned(),
-                line: lines
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| Line::with_spans(raw_line, Vec::new())),
-            };
-            by_file[file_index].push(entry.clone());
-            changed.push(entry);
-        }
-    }
+            DiffLineCounts { adds, dels }
+        })
+        .collect();
 
     match mode {
         DiffCountMode::Normal => {}
         DiffCountMode::Whitespace => {
-            for file_lines in &by_file {
-                discount_pairs(file_lines, &mut counts, |line| without_whitespace(&line.text));
+            let line_starts = compute_line_starts(text);
+            let raw_lines = LineSlice::new(text, &line_starts);
+            let mut deletions: HashMap<String, usize> = HashMap::new();
+            for (file_index, file) in model.files.iter().enumerate() {
+                let file_counts = &mut counts[file_index];
+                if file_counts.adds > 0 && file_counts.dels > 0 {
+                    deletions.clear();
+                    for hunk in &file.hunks {
+                        for i in (hunk.header_line + 1)..=hunk.end_line {
+                            if model.lines.get(i).map(|l| l.kind) == Some(DiffLineKind::Del) {
+                                let key = without_whitespace(strip_first_char(raw_lines.line(i)));
+                                *deletions.entry(key).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    for hunk in &file.hunks {
+                        for i in (hunk.header_line + 1)..=hunk.end_line {
+                            if model.lines.get(i).map(|l| l.kind) == Some(DiffLineKind::Add) {
+                                let key = without_whitespace(strip_first_char(raw_lines.line(i)));
+                                if let Some(rem) = deletions.get_mut(&key)
+                                    && *rem > 0
+                                {
+                                    *rem -= 1;
+                                    file_counts.adds -= 1;
+                                    file_counts.dels -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         DiffCountMode::Comments => {
+            let line_starts = compute_line_starts(text);
+            let raw_lines = LineSlice::new(text, &line_starts);
+            let mut changed: Vec<ChangedLine> = Vec::new();
+            let mut decided: Option<Vec<DiffFileLanguages>> = None;
+
+            for (file_index, file) in model.files.iter().enumerate() {
+                let context = contexts.and_then(|c| c.get(file_index));
+                let langs = match context {
+                    Some(ctx) => &ctx.languages,
+                    None => {
+                        let list = decided
+                            .get_or_insert_with(|| diff_languages(text, model, &EmptyWorkspace));
+                        &list[file_index]
+                    }
+                };
+                let fallback = fallback_comment_lines(
+                    raw_lines,
+                    &model.lines,
+                    lines,
+                    file,
+                    langs,
+                    context,
+                );
+
+                for hunk in &file.hunks {
+                    for i in (hunk.header_line + 1)..=hunk.end_line {
+                        let kind = match model.lines.get(i).map(|l| l.kind) {
+                            Some(DiffLineKind::Add) => ChangeSide::Add,
+                            Some(DiffLineKind::Del) => ChangeSide::Del,
+                            _ => continue,
+                        };
+                        let raw_line = raw_lines.line(i);
+                        changed.push(ChangedLine {
+                            file: file_index,
+                            kind,
+                            text: strip_first_char(raw_line).to_owned(),
+                            fallback_text: fallback.get(&i).cloned(),
+                            line: lines
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_else(|| Line::with_spans(raw_line, Vec::new())),
+                        });
+                    }
+                }
+            }
+
             let mut remaining = Vec::new();
             for line in changed {
                 let normalized = without_whitespace(&without_comments(&line));
@@ -322,7 +381,17 @@ pub fn comment_only_files(text: &str, contexts: &[DiffCountFileContext]) -> Vec<
     let Some(model) = parse_diff(text) else {
         return Vec::new();
     };
-    let raw: Vec<&str> = text.split('\n').collect();
+    comment_only_files_with_model(text, &model, contexts)
+}
+
+/// Determine for each file in pre-parsed `model` whether its changes modify only comments,
+/// verified against both complete Git blob sides in `contexts`.
+pub fn comment_only_files_with_model(
+    text: &str,
+    model: &DiffModel,
+    contexts: &[DiffCountFileContext],
+) -> Vec<bool> {
+    let mut line_starts: Option<Vec<usize>> = None;
     model
         .files
         .iter()
@@ -340,15 +409,15 @@ pub fn comment_only_files(text: &str, contexts: &[DiffCountFileContext]) -> Vec<
             if file.old_path != file.new_path {
                 return false;
             }
-            if !raw[file.header_line..first_hunk.header_line]
-                .iter()
-                .all(|line| {
-                    line.starts_with("diff ")
-                        || line.starts_with("index ")
-                        || line.starts_with("--- ")
-                        || line.starts_with("+++ ")
-                })
-            {
+            let starts = line_starts.get_or_insert_with(|| compute_line_starts(text));
+            let raw_lines = LineSlice::new(text, starts);
+            if !(file.header_line..first_hunk.header_line).all(|idx| {
+                let line = raw_lines.line(idx);
+                line.starts_with("diff ")
+                    || line.starts_with("index ")
+                    || line.starts_with("--- ")
+                    || line.starts_with("+++ ")
+            }) {
                 return false;
             }
             let Some(old_lines) = context.old_lines() else {
@@ -583,7 +652,7 @@ struct CommentState {
 }
 
 fn fallback_comment_lines(
-    raw: &[&str],
+    raw_lines: LineSlice<'_>,
     diff_lines: &[DiffLine],
     rendered_lines: &[Line],
     file: &DiffFile,
@@ -624,7 +693,7 @@ fn fallback_comment_lines(
             scan_complete_lines(complete, old_next_line, old_start, syn, &mut old_state);
         } else if hunk_index > 0 {
             reconcile_state_after_gap(
-                raw,
+                raw_lines,
                 diff_lines,
                 &file.hunks[hunk_index - 1],
                 &file.hunks[hunk_index..],
@@ -638,7 +707,7 @@ fn fallback_comment_lines(
             scan_complete_lines(complete, new_next_line, new_start, syn, &mut new_state);
         } else if hunk_index > 0 {
             reconcile_state_after_gap(
-                raw,
+                raw_lines,
                 diff_lines,
                 &file.hunks[hunk_index - 1],
                 &file.hunks[hunk_index..],
@@ -650,7 +719,7 @@ fn fallback_comment_lines(
 
         for i in (hunk.header_line + 1)..=hunk.end_line {
             let kind = diff_lines.get(i).map(|l| l.kind);
-            let text = strip_first_char(raw.get(i).copied().unwrap_or(""));
+            let text = strip_first_char(raw_lines.line(i));
             let rendered = rendered_lines.get(i);
             match kind {
                 Some(DiffLineKind::Ctx) => {
@@ -706,7 +775,7 @@ fn scan_complete_lines(
 }
 
 fn reconcile_state_after_gap(
-    raw: &[&str],
+    raw_lines: LineSlice<'_>,
     diff_lines: &[DiffLine],
     previous: &DiffHunk,
     remaining: &[DiffHunk],
@@ -741,7 +810,7 @@ fn reconcile_state_after_gap(
                 || (is_old_side && kind == Some(DiffLineKind::Del))
                 || (!is_old_side && kind == Some(DiffLineKind::Add));
             if include {
-                texts.push(strip_first_char(raw.get(i).copied().unwrap_or("")));
+                texts.push(strip_first_char(raw_lines.line(i)));
             }
         }
     }
@@ -1592,5 +1661,115 @@ diff --git a/main.rs b/main.rs
         items.sort_by(|x, y| compare_net_change(*x, *y));
         // c has net +15; a and b both have net +8, and a has total 12 > b's total 10.
         assert_eq!(items, [c, a, b]);
+    }
+
+    #[test]
+    fn diff_counts_with_model_and_comment_only_files_with_model_match_all_modes() {
+        let multi_file_diff = "\
+diff --git a/first.rs b/first.rs
+--- a/first.rs
++++ b/first.rs
+@@ -1,2 +1,2 @@
+-let moved = 1;
+-let   spaced = 2;
++let spaced   = 2;
++let fresh = 3;
+diff --git a/second.rs b/second.rs
+--- a/second.rs
++++ b/second.rs
+@@ -1 +1,2 @@
+ fn keep() {}
++let moved = 1;
+diff --git a/added.rs b/added.rs
+new file mode 100644
+--- /dev/null
++++ b/added.rs
+@@ -0,0 +1 @@
++let only_added = 4;
+";
+        let model = parse_diff(multi_file_diff).expect("parse multi-file diff");
+        let built = build_diff_document(multi_file_diff, &model, &EmptyWorkspace);
+
+        // Normal mode counts every added and deleted line without discounting pairs, even with empty rendered lines.
+        let normal = diff_counts_with_model(multi_file_diff, &model, &[], DiffCountMode::Normal, None);
+        assert_eq!(
+            normal.files,
+            vec![
+                DiffLineCounts { adds: 2, dels: 2 },
+                DiffLineCounts { adds: 1, dels: 0 },
+                DiffLineCounts { adds: 1, dels: 0 },
+            ]
+        );
+        assert_eq!(normal.totals, DiffLineCounts { adds: 4, dels: 2 });
+
+        // Whitespace mode discounts intra-file whitespace-only pairs (`spaced`) while keeping cross-file moves (`moved`).
+        let whitespace =
+            diff_counts_with_model(multi_file_diff, &model, &[], DiffCountMode::Whitespace, None);
+        assert_eq!(
+            whitespace.files,
+            vec![
+                DiffLineCounts { adds: 1, dels: 1 },
+                DiffLineCounts { adds: 1, dels: 0 },
+                DiffLineCounts { adds: 1, dels: 0 },
+            ]
+        );
+        assert_eq!(whitespace.totals, DiffLineCounts { adds: 3, dels: 1 });
+
+        // Comments mode discounts both intra-file whitespace changes and cross-file code moves, leaving only genuinely new code.
+        let comments = diff_counts_with_model(
+            multi_file_diff,
+            &model,
+            &built.doc.lines,
+            DiffCountMode::Comments,
+            None,
+        );
+        assert_eq!(
+            comments.files,
+            vec![
+                DiffLineCounts { adds: 1, dels: 0 },
+                DiffLineCounts { adds: 0, dels: 0 },
+                DiffLineCounts { adds: 1, dels: 0 },
+            ]
+        );
+        assert_eq!(comments.totals, DiffLineCounts { adds: 2, dels: 0 });
+
+        // Verify comment_only_files_with_model matches positive comment edits and rejects non-comment changes.
+        let shell_lang: Arc<dyn Language> = Arc::new(MockLang {
+            id: "shell",
+            inert: true,
+            doc_is_code: false,
+            doc_is_stmt: false,
+        });
+        let before_ok = "# old\necho 1\n";
+        let after_ok = "# new\necho 1\n";
+        let after_code = "# new\necho 2\n";
+        let old_sha = &git_blob_sha1(before_ok.as_bytes())[..7];
+        let new_ok_sha = &git_blob_sha1(after_ok.as_bytes())[..7];
+        let new_code_sha = &git_blob_sha1(after_code.as_bytes())[..7];
+        let two_diff = format!(
+            "diff --git a/a.sh b/a.sh\nindex {old_sha}..{new_ok_sha} 100644\n--- a/a.sh\n+++ b/a.sh\n@@ -1,2 +1,2 @@\n-# old\n+# new\n echo 1\n\
+             diff --git a/b.sh b/b.sh\nindex {old_sha}..{new_code_sha} 100644\n--- a/b.sh\n+++ b/b.sh\n@@ -1,2 +1,2 @@\n-# old\n-echo 1\n+# new\n+echo 2\n"
+        );
+        let two_model = parse_diff(&two_diff).expect("parse two_diff");
+        let two_ctx = [
+            DiffCountFileContext::new(DiffFileLanguages {
+                old_language: Arc::clone(&shell_lang),
+                new_language: Arc::clone(&shell_lang),
+            })
+            .with_old_lines(move || Some(before_ok.split('\n').map(simple_highlight_line).collect()))
+            .with_new_lines(move || Some(after_ok.split('\n').map(simple_highlight_line).collect())),
+            DiffCountFileContext::new(DiffFileLanguages {
+                old_language: Arc::clone(&shell_lang),
+                new_language: shell_lang,
+            })
+            .with_old_lines(move || Some(before_ok.split('\n').map(simple_highlight_line).collect()))
+            .with_new_lines(move || {
+                Some(after_code.split('\n').map(simple_highlight_line).collect())
+            }),
+        ];
+        assert_eq!(
+            comment_only_files_with_model(&two_diff, &two_model, &two_ctx),
+            vec![true, false]
+        );
     }
 }

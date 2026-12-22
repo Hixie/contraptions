@@ -1262,7 +1262,7 @@ fn html_highlighting_structure_and_embedded_stretches() {
         fn parse_document(&self, text: &str, _f: Option<&str>, _m: bool) -> Document {
             let lines = self.highlight_lines(text, None, false);
             Document {
-                text: text.to_owned(),
+                text: Arc::from(text),
                 lines,
                 structure: Vec::new(),
                 flat_structure: Vec::new(),
@@ -1705,10 +1705,10 @@ fn deep_nesting_fifteen_thousand_python_parens_is_stack_safe() {
             let max_depth = doc.lines[0]
                 .spans
                 .iter()
-                .filter_map(|s| s.bracket_depth)
+                .filter_map(|s| s.bracket_depth())
                 .max();
             assert_eq!(max_depth, Some(DEPTH - 1));
-            assert_eq!(doc.lines[0].spans.last().and_then(|s| s.bracket_depth), Some(0));
+            assert_eq!(doc.lines[0].spans.last().and_then(|s| s.bracket_depth()), Some(0));
         })
         .expect("spawn thread");
     handle.join().expect("15,000 nested Python parens must not overflow stack");

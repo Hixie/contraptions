@@ -78,13 +78,6 @@ pub struct DiffModel {
 /// in `.gitattributes`.
 pub type DeclaredTests = Box<dyn Fn(&[String]) -> HashMap<String, bool> + Send + Sync>;
 
-fn hunk_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$").expect("hunk regex")
-    })
-}
-
 fn diff_git_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -92,11 +85,102 @@ fn diff_git_re() -> &'static Regex {
     })
 }
 
-fn index_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^index ([0-9a-f]{4,64})\.\.([0-9a-f]{4,64})(?:\s|$)").expect("index regex")
+struct ParsedHunkHeader<'a> {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    context: &'a str,
+}
+
+fn take_ascii_usize(s: &str, default_on_overflow: usize) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    let mut len = 0usize;
+    let mut value: Option<usize> = Some(0);
+    while len < bytes.len() && bytes[len].is_ascii_digit() {
+        let digit = usize::from(bytes[len] - b'0');
+        value = value.and_then(|v| v.checked_mul(10)?.checked_add(digit));
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    Some((value.unwrap_or(default_on_overflow), &s[len..]))
+}
+
+fn parse_hunk_header(line: &str) -> Option<ParsedHunkHeader<'_>> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_start, rest) = take_ascii_usize(rest, 0)?;
+    let (old_count, rest) = if let Some(after_comma) = rest.strip_prefix(',') {
+        take_ascii_usize(after_comma, 1)?
+    } else {
+        (1, rest)
+    };
+    let rest = rest.strip_prefix(" +")?;
+    let (new_start, rest) = take_ascii_usize(rest, 0)?;
+    let (new_count, rest) = if let Some(after_comma) = rest.strip_prefix(',') {
+        take_ascii_usize(after_comma, 1)?
+    } else {
+        (1, rest)
+    };
+    let rest = rest.strip_prefix(" @@")?;
+    Some(ParsedHunkHeader {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        context: rest.trim(),
     })
+}
+
+pub(crate) fn parse_index_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("index ")?;
+    let bytes = rest.as_bytes();
+    let mut dot = 0usize;
+    while dot < bytes.len() && (bytes[dot].is_ascii_digit() || (b'a'..=b'f').contains(&bytes[dot]))
+    {
+        dot += 1;
+    }
+    if !(4..=64).contains(&dot) || bytes.get(dot..dot + 2) != Some(b"..") {
+        return None;
+    }
+    let new_start = dot + 2;
+    let mut end = new_start;
+    while end < bytes.len() && (bytes[end].is_ascii_digit() || (b'a'..=b'f').contains(&bytes[end]))
+    {
+        end += 1;
+    }
+    if !(4..=64).contains(&(end - new_start)) {
+        return None;
+    }
+    if end < rest.len() && !rest[end..].chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    Some((&rest[..dot], &rest[new_start..end]))
+}
+
+fn parse_unquoted_diff_git_paths(rest: &str) -> Option<(&str, &str)> {
+    if rest.contains('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 5 && (bytes.len() - 5).is_multiple_of(2) {
+        let k = (bytes.len() - 5) / 2;
+        if bytes.starts_with(b"a/")
+            && bytes[2 + k] == b' '
+            && bytes[2 + k + 1..].starts_with(b"b/")
+            && bytes[2..2 + k] == bytes[2 + k + 3..]
+        {
+            return Some((&rest[2..2 + k], &rest[2 + k + 3..]));
+        }
+    }
+    let after_a = rest.strip_prefix("a/").unwrap_or(rest);
+    let pos = after_a.find(" b/")?;
+    let new_path = &after_a[pos + 3..];
+    if new_path.contains(" b/") {
+        return None;
+    }
+    Some((&after_a[..pos], new_path))
 }
 
 pub(crate) fn strip_first_char(s: &str) -> &str {
@@ -167,7 +251,9 @@ pub fn detect_diff(text: &str) -> Option<DiffModel> {
         && second
             .as_ref()
             .is_some_and(|s| s.text.starts_with("+++ "))
-        && third.as_ref().is_some_and(|t| hunk_re().is_match(t.text));
+        && third
+            .as_ref()
+            .is_some_and(|t| parse_hunk_header(t.text).is_some());
     if !git && !plain {
         return None;
     }
@@ -180,8 +266,8 @@ pub fn detect_diff(text: &str) -> Option<DiffModel> {
 }
 
 pub fn parse_diff(text: &str) -> Option<DiffModel> {
-    let raw: Vec<&str> = text.split('\n').collect();
-    let mut lines = vec![DiffLine::other(); raw.len()];
+    let mut iter = text.split('\n').peekable();
+    let mut lines: Vec<DiffLine> = Vec::new();
     let mut files: Vec<DiffFile> = Vec::new();
 
     struct OpenFile {
@@ -214,8 +300,8 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
     };
 
     let mut i = 0usize;
-    while i < raw.len() {
-        let line = clean(raw[i]);
+    while let Some(raw_line) = iter.next() {
+        let line = clean(raw_line);
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
             close_file(&mut file, &mut files);
@@ -229,15 +315,20 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
                 end_line: i,
                 combined: false,
             };
-            if let Some((old_p, new_p)) = parse_diff_git_paths(rest) {
+            if let Some((old_p, new_p)) = parse_unquoted_diff_git_paths(rest) {
+                open.old_path = Some(old_p.to_owned());
+                open.new_path = Some(new_p.to_owned());
+            } else if let Some((old_p, new_p)) = parse_diff_git_paths(rest) {
                 open.old_path = Some(old_p);
                 open.new_path = Some(new_p);
-            } else if let Some(caps) = diff_git_re().captures(line) {
+            } else if (rest.contains('"') || rest.contains(" b/"))
+                && let Some(caps) = diff_git_re().captures(line)
+            {
                 open.old_path = Some(caps[1].to_owned());
                 open.new_path = Some(caps[2].to_owned());
             }
             file = Some(open);
-            lines[i] = DiffLine::meta();
+            lines.push(DiffLine::meta());
             i += 1;
             continue;
         }
@@ -254,7 +345,7 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
                 end_line: i,
                 combined: true,
             });
-            lines[i] = DiffLine::meta();
+            lines.push(DiffLine::meta());
             i += 1;
             continue;
         }
@@ -274,7 +365,7 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
                 combined: false,
             });
             open.old_path = strip_side(rest);
-            lines[i] = DiffLine::meta();
+            lines.push(DiffLine::meta());
             open.end_line = i;
             i += 1;
             continue;
@@ -284,7 +375,7 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
             && let Some(open) = file.as_mut()
         {
             open.new_path = strip_side(rest);
-            lines[i] = DiffLine::meta();
+            lines.push(DiffLine::meta());
             open.end_line = i;
             i += 1;
             continue;
@@ -293,9 +384,9 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
         if let Some(open) = file.as_mut()
             && is_file_meta(line)
         {
-            if let Some(caps) = index_re().captures(line) {
-                open.old_object = Some(caps[1].to_owned());
-                open.new_object = Some(caps[2].to_owned());
+            if let Some((old_obj, new_obj)) = parse_index_line(line) {
+                open.old_object = Some(old_obj.to_owned());
+                open.new_object = Some(new_obj.to_owned());
             } else if let Some(from) = line
                 .strip_prefix("rename from ")
                 .or_else(|| line.strip_prefix("copy from "))
@@ -307,7 +398,7 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
             {
                 open.new_path = Some(decode_meta_path(to));
             }
-            lines[i] = DiffLine::meta();
+            lines.push(DiffLine::meta());
             open.end_line = i;
             i += 1;
             continue;
@@ -315,19 +406,15 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
 
         if let Some(open) = file.as_mut()
             && !open.combined
-            && let Some(caps) = hunk_re().captures(line)
+            && let Some(hunk) = parse_hunk_header(line)
         {
-            let old_start: usize = caps[1].parse().unwrap_or(0);
-            let old_count: usize = caps
-                .get(2)
-                .map_or(1, |m| m.as_str().parse().unwrap_or(1));
-            let new_start: usize = caps[3].parse().unwrap_or(0);
-            let new_count: usize = caps
-                .get(4)
-                .map_or(1, |m| m.as_str().parse().unwrap_or(1));
-            let context = caps.get(5).map_or("", |m| m.as_str().trim()).to_owned();
+            let old_start = hunk.old_start;
+            let old_count = hunk.old_count;
+            let new_start = hunk.new_start;
+            let new_count = hunk.new_count;
+            let context = hunk.context.to_owned();
 
-            lines[i] = DiffLine::hunk();
+            lines.push(DiffLine::hunk());
             let header_line = i;
             i += 1;
 
@@ -336,35 +423,35 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
             let mut old_line = old_start.saturating_sub(1);
             let mut new_line = new_start.saturating_sub(1);
 
-            while i < raw.len() && (old_left > 0 || new_left > 0) {
-                let body = clean(raw[i]);
-                if body.starts_with('\\') {
-                    lines[i] = DiffLine::meta();
-                } else if body.starts_with('+') && new_left > 0 {
-                    lines[i] = DiffLine {
+            while (old_left > 0 || new_left > 0)
+                && let Some(&raw_body) = iter.peek()
+            {
+                let body = clean(raw_body);
+                let first = body.as_bytes().first().copied();
+                if first == Some(b'\\') {
+                    lines.push(DiffLine::meta());
+                } else if first == Some(b'+') && new_left > 0 {
+                    lines.push(DiffLine {
                         kind: DiffLineKind::Add,
                         new_line: Some(new_line),
                         old_line: None,
-                    };
+                    });
                     new_line += 1;
                     new_left -= 1;
-                } else if body.starts_with('-') && old_left > 0 {
-                    lines[i] = DiffLine {
+                } else if first == Some(b'-') && old_left > 0 {
+                    lines.push(DiffLine {
                         kind: DiffLineKind::Del,
                         new_line: None,
                         old_line: Some(old_line),
-                    };
+                    });
                     old_line += 1;
                     old_left -= 1;
-                } else if (body.starts_with(' ') || body.is_empty())
-                    && old_left > 0
-                    && new_left > 0
-                {
-                    lines[i] = DiffLine {
+                } else if (first == Some(b' ') || first.is_none()) && old_left > 0 && new_left > 0 {
+                    lines.push(DiffLine {
                         kind: DiffLineKind::Ctx,
                         new_line: Some(new_line),
                         old_line: Some(old_line),
-                    };
+                    });
                     new_line += 1;
                     old_line += 1;
                     new_left -= 1;
@@ -372,10 +459,12 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
                 } else {
                     break;
                 }
+                iter.next();
                 i += 1;
             }
-            if i < raw.len() && raw[i].starts_with('\\') {
-                lines[i] = DiffLine::meta();
+            if iter.peek().is_some_and(|raw_next| raw_next.starts_with('\\')) {
+                iter.next();
+                lines.push(DiffLine::meta());
                 i += 1;
             }
             let end_line = i - 1;
@@ -392,7 +481,7 @@ pub fn parse_diff(text: &str) -> Option<DiffModel> {
             continue;
         }
 
-        lines[i] = DiffLine::other();
+        lines.push(DiffLine::other());
         i += 1;
     }
     close_file(&mut file, &mut files);
@@ -574,5 +663,114 @@ mod tests {
         assert_eq!(model.files.len(), 1);
         assert_eq!(model.files[0].old_path.as_deref(), Some("café.rs"));
         assert_eq!(model.files[0].new_path.as_deref(), Some("naïve.rs"));
+    }
+
+    #[test]
+    fn parses_symmetric_asymmetric_single_line_zero_count_and_rejects_malformed_headers() {
+        let diff = concat!(
+            "diff --git a/pkg/alpha.rs b/pkg/beta.rs\n",
+            "similarity index 88%\n",
+            "rename from pkg/alpha.rs\n",
+            "rename to pkg/beta.rs\n",
+            "index 0123abcd..fedc9876\n",
+            "--- a/pkg/alpha.rs\n",
+            "+++ b/pkg/beta.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "\\ No newline at end of file\n",
+            "diff --git a/pkg/added.rs b/pkg/added.rs\n",
+            "new file mode 100644\n",
+            "index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111 100644\n",
+            "--- /dev/null\n",
+            "+++ b/pkg/added.rs\n",
+            "@@ -0,0 +1,5 @@fn init\n",
+            "+l1\n",
+            "+l2\n",
+            "+l3\n",
+            "+l4\n",
+            "+l5\n",
+            "diff --git \"a/dir with spaces/f.rs\" \"b/dir with spaces/f.rs\"\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+        );
+        let model = detect_diff(diff).expect("valid multi-file diff");
+        assert_eq!(model.files.len(), 3);
+
+        assert_eq!(model.files[0].old_path.as_deref(), Some("pkg/alpha.rs"));
+        assert_eq!(model.files[0].new_path.as_deref(), Some("pkg/beta.rs"));
+        assert_eq!(model.files[0].old_object.as_deref(), Some("0123abcd"));
+        assert_eq!(model.files[0].new_object.as_deref(), Some("fedc9876"));
+        assert_eq!(model.files[0].hunks.len(), 1);
+        assert_eq!(
+            (
+                model.files[0].hunks[0].old_start,
+                model.files[0].hunks[0].old_count,
+                model.files[0].hunks[0].new_start,
+                model.files[0].hunks[0].new_count,
+                model.files[0].hunks[0].context.as_str(),
+            ),
+            (1, 1, 1, 1, "")
+        );
+        assert_eq!(model.lines[10].kind, DiffLineKind::Meta);
+
+        assert_eq!(model.files[1].old_path, None);
+        assert_eq!(model.files[1].new_path.as_deref(), Some("pkg/added.rs"));
+        assert_eq!(
+            model.files[1].old_object.as_deref(),
+            Some("0000000000000000000000000000000000000000")
+        );
+        assert_eq!(
+            (
+                model.files[1].hunks[0].old_start,
+                model.files[1].hunks[0].old_count,
+                model.files[1].hunks[0].new_start,
+                model.files[1].hunks[0].new_count,
+                model.files[1].hunks[0].context.as_str(),
+            ),
+            (0, 0, 1, 5, "fn init")
+        );
+
+        assert_eq!(
+            model.files[2].old_path.as_deref(),
+            Some("dir with spaces/f.rs")
+        );
+        assert_eq!(
+            model.files[2].new_path.as_deref(),
+            Some("dir with spaces/f.rs")
+        );
+
+        // Malformed `diff --git`, `index`, and `@@` headers do not produce files,
+        // object identifiers, or hunks.
+        assert_eq!(parse_diff("diff --git missing_b_side\n"), None);
+        assert_eq!(
+            detect_diff("--- a/f.rs\n+++ b/f.rs\n@@ -1, +1 @@\n-a\n+b\n"),
+            None
+        );
+
+        let malformed_meta_and_hunks = concat!(
+            "diff --git a/src/ok.rs b/src/ok.rs\n",
+            "index 123..4567 100644\n",
+            "index 1234..5678trailing\n",
+            "index 1234ABCD..5678abcd 100644\n",
+            "--- a/src/ok.rs\n",
+            "+++ b/src/ok.rs\n",
+            "@@ -1, +1,2 @@\n",
+            "@@ - +1 @@\n",
+            "@@ -1,2 +1,2 @\n",
+            "@@ -1,1 +1,1 @@ valid\n",
+            "-before\n",
+            "+after\n",
+        );
+        let parsed = parse_diff(malformed_meta_and_hunks).expect("file with one valid hunk");
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].old_object, None);
+        assert_eq!(parsed.files[0].new_object, None);
+        assert_eq!(parsed.files[0].hunks.len(), 1);
+        assert_eq!(parsed.files[0].hunks[0].context, "valid");
+        assert_eq!(parsed.lines[6].kind, DiffLineKind::Other);
+        assert_eq!(parsed.lines[7].kind, DiffLineKind::Other);
+        assert_eq!(parsed.lines[8].kind, DiffLineKind::Other);
+        assert_eq!(parsed.lines[9].kind, DiffLineKind::Hunk);
     }
 }

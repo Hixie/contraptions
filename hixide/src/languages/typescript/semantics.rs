@@ -3622,7 +3622,7 @@ enum BackingMode {
         source_text: Mutex<String>,
     },
     Diff {
-        diff_text: Mutex<String>,
+        diff_text: Mutex<Arc<str>>,
         maps: Arc<dyn DiffOffsetMap>,
     },
 }
@@ -3657,7 +3657,7 @@ pub fn create_semantics(text: &str, options: &SemanticsOptions) -> Option<Box<dy
 
 /// Create a TypeScript semantic service for a diff view backed by `DiffOffsetMap`.
 pub fn create_diff_semantics(
-    diff_text: &str,
+    diff_text: impl Into<Arc<str>>,
     maps: Arc<dyn DiffOffsetMap>,
     options: &SemanticsOptions,
 ) -> Option<Box<dyn Semantics>> {
@@ -3669,12 +3669,15 @@ pub fn create_diff_semantics(
     if !has_in_root {
         return None;
     }
+    let diff_text: Arc<str> = diff_text.into();
     let lsp_fallback = available_server_for_language("typescript", options.file_name.as_deref())
-        .and_then(|cmd| LspSemantics::with_diff_command(cmd, diff_text, Arc::clone(&maps), options));
+        .and_then(|cmd| {
+            LspSemantics::with_diff_command(cmd, Arc::clone(&diff_text), Arc::clone(&maps), options)
+        });
     Some(Box::new(TypeScriptSemantics {
         options: options.clone(),
         backing: BackingMode::Diff {
-            diff_text: Mutex::new(diff_text.to_owned()),
+            diff_text: Mutex::new(diff_text),
             maps,
         },
         engine: Mutex::new(None),
@@ -3887,10 +3890,10 @@ impl Semantics for TypeScriptSemantics {
             }
             BackingMode::Diff { diff_text, .. } => {
                 let mut cur = diff_text.lock().unwrap();
-                if *cur == new_text {
+                if cur.as_ref() == new_text {
                     false
                 } else {
-                    *cur = new_text.to_owned();
+                    *cur = Arc::from(new_text);
                     true
                 }
             }
@@ -4275,7 +4278,7 @@ mod tests {
             file_len: file_content.len(),
         });
 
-        let sem = create_diff_semantics(&diff_text, map, &opts(root.cwd())).unwrap();
+        let sem = create_diff_semantics(diff_text.as_str(), map, &opts(root.cwd())).unwrap();
         let doubled_diff_offset = header.len() + file_content.find("doubled").unwrap();
         assert_eq!(sem.type_at(doubled_diff_offset), Some("number".to_owned()));
 

@@ -160,7 +160,7 @@ pub fn ignore_lines(text: &str, dialect: IgnoreDialect) -> Vec<Line> {
 
 pub fn ignore_document(text: &str, dialect: IgnoreDialect) -> Document {
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines: ignore_lines(text, dialect),
         structure: Vec::new(),
         flat_structure: Vec::new(),

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -182,11 +183,12 @@ pub fn highlight_line_edit_locally(before: &Line, after: &str) -> Option<Line> {
                     for (idx, current) in before.spans.iter().enumerate() {
                         if idx == span_index {
                             let mut updated = current.clone();
-                            if updated.exact_definition_name.is_some() {
+                            if updated.exact_definition_name().is_some() {
                                 let inner = &new_span_text[1..new_span_text.len() - 1];
-                                updated.exact_definition_name = Some(inner.to_owned());
-                                updated.exact_definition_display_name =
-                                    Some(quoted_definition_display_name(inner));
+                                updated.set_exact_definition_name(Some(inner.to_owned()));
+                                updated.set_exact_definition_display_name(Some(
+                                    quoted_definition_display_name(inner),
+                                ));
                             }
                             updated.text = new_span_text.clone();
                             new_spans.push(updated);
@@ -234,7 +236,7 @@ fn build_parsed_document<'a>(
     let flat_structure = flatten_structure(&structure);
 
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines,
         structure,
         flat_structure,
@@ -2278,11 +2280,12 @@ fn spans_to_lines(text: &str, line_starts: &[usize], spans: &[GlobalSpan]) -> Ve
             if shown {
                 let seg_text = &text[pos..seg_end];
                 let mut model_span = Span::simple(line_col[li], seg_text, span.cls);
-                model_span.bracket_depth = span.bracket_depth;
+                model_span.set_bracket_depth(span.bracket_depth);
                 if pos == span.start {
-                    model_span.exact_definition_name = span.exact_definition_name.clone();
-                    model_span.exact_definition_display_name =
-                        span.exact_definition_display_name.clone();
+                    model_span.set_exact_definition_name(span.exact_definition_name.clone());
+                    model_span.set_exact_definition_display_name(
+                        span.exact_definition_display_name.clone(),
+                    );
                 }
                 line_col[li] += seg_text.chars().count();
                 line_spans[li].push(model_span);
@@ -2425,7 +2428,7 @@ fn build_structure_tree(
                     end_offset: end,
                     depth,
                     children: Vec::new(),
-                    meta: desc.meta,
+                    meta: desc.meta.map(Arc::new),
                     ast_kinds,
                 });
 
@@ -4270,7 +4273,7 @@ class Tx {
             .lines
             .iter()
             .flat_map(|l| &l.spans)
-            .any(|s| s.cls == TokenClass::Bracket && s.bracket_depth.is_some());
+            .any(|s| s.cls == TokenClass::Bracket && s.bracket_depth().is_some());
         assert!(saw_bracket);
 
         let comment_line = doc
@@ -4326,7 +4329,7 @@ class Tx {
         let schema = open_doc
             .flat_structure
             .iter()
-            .find_map(|n| match &n.meta {
+            .find_map(|n| match n.meta.as_deref() {
                 Some(NodeMeta::Schema(s)) => Some(s),
                 _ => None,
             })
@@ -4349,7 +4352,7 @@ class Tx {
         let schema2 = closed_doc
             .flat_structure
             .iter()
-            .find_map(|n| match &n.meta {
+            .find_map(|n| match n.meta.as_deref() {
                 Some(NodeMeta::Schema(s)) => Some(s),
                 _ => None,
             })

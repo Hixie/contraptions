@@ -107,11 +107,38 @@ pub struct ParsedHunk {
 pub trait EditPolicy: Send + Sync {
     fn edit_start(&self, lines: &[String], row: usize) -> Option<usize>;
 
+    fn edit_start_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        _revision: Option<u64>,
+    ) -> Option<usize> {
+        self.edit_start(lines, row)
+    }
+
     fn not_editable_message(&self, _lines: &[String], _row: usize) -> Option<String> {
         None
     }
 
+    fn not_editable_message_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        _revision: Option<u64>,
+    ) -> Option<String> {
+        self.not_editable_message(lines, row)
+    }
+
     fn region_kind(&self, lines: &[String], row: usize) -> Option<EditRegionKind>;
+
+    fn region_kind_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        _revision: Option<u64>,
+    ) -> Option<EditRegionKind> {
+        self.region_kind(lines, row)
+    }
 
     fn hunk_at(&self, _lines: &[String], _row: usize) -> Option<ParsedHunk> {
         None
@@ -119,6 +146,15 @@ pub trait EditPolicy: Send + Sync {
 
     fn has_utf8_bom(&self, _lines: &[String], _row: usize) -> Option<bool> {
         None
+    }
+
+    fn has_utf8_bom_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        _revision: Option<u64>,
+    ) -> Option<bool> {
+        self.has_utf8_bom(lines, row)
     }
 
     fn insert_prefix(&self) -> &str;
@@ -225,6 +261,10 @@ pub trait EditableSource: Send + Sync {
         None
     }
 
+    fn supports_expand(&self) -> bool {
+        false
+    }
+
     fn expand_context(
         &self,
         _current: &str,
@@ -235,7 +275,11 @@ pub trait EditableSource: Send + Sync {
         None
     }
 
-    fn expand_room(&self, _current: &str) -> Option<HashMap<usize, HunkRoom>> {
+    fn expand_room_at(&self, _current: &str, _hunk_header_line: usize) -> Option<HunkRoom> {
+        None
+    }
+
+    fn diff_model(&self, _text: &str) -> Option<Arc<DiffModel>> {
         None
     }
 
@@ -245,6 +289,15 @@ pub trait EditableSource: Send + Sync {
 
     fn logical_end(&self, _lines: &[String], _row: usize) -> Option<usize> {
         None
+    }
+
+    fn logical_end_at_revision(
+        &self,
+        lines: &[String],
+        row: usize,
+        _revision: Option<u64>,
+    ) -> Option<usize> {
+        self.logical_end(lines, row)
     }
 
     fn pending_amend(&self, _baseline: &str, _current: &str) -> Option<PendingAmend> {
@@ -257,6 +310,24 @@ pub trait EditableSource: Send + Sync {
 
     fn blame_targets(&self, _text: &str, _baseline: &str) -> Option<Vec<Option<BlameTarget>>> {
         None
+    }
+
+    fn blame_targets_for_lines(
+        &self,
+        text: &str,
+        baseline: &str,
+        doc_lines: &[usize],
+    ) -> Vec<Option<BlameTarget>> {
+        if doc_lines.is_empty() {
+            return Vec::new();
+        }
+        let Some(all) = self.blame_targets(text, baseline) else {
+            return vec![None; doc_lines.len()];
+        };
+        doc_lines
+            .iter()
+            .map(|&line| all.get(line).cloned().flatten())
+            .collect()
     }
 }
 
@@ -409,11 +480,36 @@ impl EditableSource for FileSource {
         Some(&self.path)
     }
 
-    fn blame_targets(&self, text: &str, _baseline: &str) -> Option<Vec<Option<BlameTarget>>> {
+    fn blame_targets(&self, text: &str, baseline: &str) -> Option<Vec<Option<BlameTarget>>> {
         if self.language.input_kind() != LanguageInputKind::Text {
             return None;
         }
-        let encoded = (self.encode)(text).ok()?;
+        let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+        let doc_lines: Vec<usize> = (0..line_count).collect();
+        let targets = self.blame_targets_for_lines(text, baseline, &doc_lines);
+        targets.first().and_then(Option::as_ref)?;
+        Some(targets)
+    }
+
+    fn blame_targets_for_lines(
+        &self,
+        text: &str,
+        _baseline: &str,
+        doc_lines: &[usize],
+    ) -> Vec<Option<BlameTarget>> {
+        if doc_lines.is_empty() {
+            return Vec::new();
+        }
+        if self.language.input_kind() != LanguageInputKind::Text {
+            return vec![None; doc_lines.len()];
+        }
+        let line_count = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+        if doc_lines.iter().all(|&line| line >= line_count) {
+            return vec![None; doc_lines.len()];
+        }
+        let Ok(encoded) = (self.encode)(text) else {
+            return vec![None; doc_lines.len()];
+        };
         let p = Path::new(&self.path);
         let cwd = p
             .parent()
@@ -429,18 +525,16 @@ impl EditableSource for FileSource {
             contents: Some(encoded),
             object: None,
         });
-        let line_count = text.split('\n').count();
-        Some(
-            (0..line_count)
-                .map(|line| {
-                    Some(BlameTarget {
-                        request: request.clone(),
-                        line,
-                        text: None,
-                    })
+        doc_lines
+            .iter()
+            .map(|&line| {
+                (line < line_count).then(|| BlameTarget {
+                    request: request.clone(),
+                    line,
+                    text: None,
                 })
-                .collect(),
-        )
+            })
+            .collect()
     }
 }
 
@@ -732,6 +826,47 @@ mod tests {
             FileSourceOptions::default(),
         );
         assert!(git_src.save("bad\n", &[], None, None).is_err());
+
+        // Line-subset blame target resolution matches in-bounds rows and rejects out-of-bounds or binary sources.
+        let all_targets = lf_src.blame_targets("first\nsecond", "first\nsecond").unwrap();
+        assert_eq!(all_targets.len(), 2);
+        assert!(!lf_src.supports_expand());
+        assert_eq!(lf_src.expand_room_at("first\nsecond", 0), None);
+        assert_eq!(lf_src.diff_model("first\nsecond"), None);
+
+        let bin_src = file_source(
+            dir.join("blob.bin").to_string_lossy().into_owned(),
+            Some(crate::languages::binary::binary_language()),
+            FileSourceOptions::default(),
+        );
+        assert_eq!(bin_src.blame_targets("abc", "abc"), None);
+
+        let ro_src = readonly_source("pipe", None, None, None);
+        assert!(!ro_src.supports_expand());
+        assert_eq!(ro_src.diff_model("first\nsecond"), None);
+        assert_eq!(ro_src.blame_targets("first\nsecond", "first\nsecond"), None);
+        assert_eq!(lf_src.line_ending_provenance("first\nsecond"), None);
+        assert_eq!(ro_src.line_ending_provenance("first\nsecond"), None);
+        assert_eq!(
+            lf_src.blame_targets_for_lines("first\nsecond", "first\nsecond", &[]),
+            Vec::new()
+        );
+        assert_eq!(
+            lf_src.blame_targets_for_lines("first\nsecond", "first\nsecond", &[1, 0, 2]),
+            vec![all_targets[1].clone(), all_targets[0].clone(), None]
+        );
+        assert_eq!(
+            lf_src.blame_targets_for_lines("first\nsecond", "first\nsecond", &[5, 9]),
+            vec![None, None]
+        );
+        assert_eq!(
+            bin_src.blame_targets_for_lines("abc", "abc", &[0, 1]),
+            vec![None, None]
+        );
+        assert_eq!(
+            ro_src.blame_targets_for_lines("first\nsecond", "first\nsecond", &[0]),
+            vec![None]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

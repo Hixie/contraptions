@@ -256,7 +256,7 @@ pub trait Language: Send + Sync {
 
     fn create_diff_semantics(
         &self,
-        diff_text: &str,
+        diff_text: Arc<str>,
         maps: std::sync::Arc<dyn DiffOffsetMap>,
         options: &SemanticsOptions,
     ) -> Option<Box<dyn Semantics>> {

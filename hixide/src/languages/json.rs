@@ -269,7 +269,7 @@ fn highlight_lines_inner(text: &str, isolate_lines: bool) -> Vec<Line> {
                 let span = match tok.depth {
                     Some(d) => {
                         let mut s = Span::simple(cols[li], seg_text, tok.cls);
-                        s.bracket_depth = Some(d);
+                        s.set_bracket_depth(Some(d));
                         s
                     }
                     None => Span::simple(cols[li], seg_text, tok.cls),
@@ -324,7 +324,7 @@ pub fn json_document(text: &str) -> Document {
     };
     let flat_structure = flatten_structure(&structure);
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines,
         structure,
         flat_structure,
@@ -344,7 +344,7 @@ pub fn json_lines_document(text: &str) -> Document {
         return doc;
     }
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines,
         structure: Vec::new(),
         flat_structure: Vec::new(),
@@ -1014,7 +1014,7 @@ mod tests {
             .spans
             .iter()
             .filter(|s| s.cls == TokenClass::Bracket)
-            .map(|s| (s.text.as_str(), s.bracket_depth))
+            .map(|s| (s.text.as_str(), s.bracket_depth()))
             .collect();
         assert_eq!(
             brackets,
@@ -1090,7 +1090,7 @@ mod tests {
                 .spans
                 .iter()
                 .filter(|s| s.cls == TokenClass::Bracket)
-                .map(|s| s.bracket_depth)
+                .map(Span::bracket_depth)
                 .collect();
             assert_eq!(depths, vec![Some(0), Some(0)]);
             assert_eq!(verbatim(&lines), src);

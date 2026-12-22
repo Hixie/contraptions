@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Lexical and semantic classification of a contiguous run of source text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,21 +159,44 @@ pub enum LineBg {
     Del,
 }
 
+const NO_BRACKET_DEPTH: u32 = u32::MAX;
+const STYLE_BOLD: u8 = 1 << 0;
+const STYLE_ITALIC: u8 = 1 << 1;
+const STYLE_UNDERLINE: u8 = 1 << 2;
+const STYLE_STRIKETHROUGH: u8 = 1 << 3;
+
+fn update_boxed_default<T: Default + PartialEq>(
+    slot: &mut Option<Box<T>>,
+    mutate: impl FnOnce(&mut T),
+) {
+    let mut temp = match slot.take() {
+        Some(boxed) => *boxed,
+        None => T::default(),
+    };
+    mutate(&mut temp);
+    if temp != T::default() {
+        *slot = Some(Box::new(temp));
+    }
+}
+
+/// Link and definition-target strings attached to spans that carry them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SpanExtra {
+    exact_definition_name: Option<String>,
+    exact_definition_display_name: Option<String>,
+    href: Option<String>,
+}
+
 /// A colored run of text on a single logical (pre-wrap) source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     /// 0-based Unicode scalar (`char`) column where this span starts on its line.
     pub col: usize,
     pub text: String,
+    extra: Option<Box<SpanExtra>>,
+    bracket_depth_raw: u32,
     pub cls: TokenClass,
-    pub bracket_depth: Option<usize>,
-    pub exact_definition_name: Option<String>,
-    pub exact_definition_display_name: Option<String>,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub strikethrough: bool,
-    pub href: Option<String>,
+    style_flags: u8,
 }
 
 impl Span {
@@ -180,22 +204,119 @@ impl Span {
         Self {
             col,
             text: text.into(),
+            extra: None,
+            bracket_depth_raw: NO_BRACKET_DEPTH,
             cls,
-            bracket_depth: None,
-            exact_definition_name: None,
-            exact_definition_display_name: None,
-            bold: false,
-            italic: false,
-            underline: false,
-            strikethrough: false,
-            href: None,
+            style_flags: 0,
         }
     }
 
     pub fn bracket(col: usize, text: impl Into<String>, depth: usize) -> Self {
         let mut s = Self::simple(col, text, TokenClass::Bracket);
-        s.bracket_depth = Some(depth);
+        s.set_bracket_depth(Some(depth));
         s
+    }
+
+    #[inline]
+    pub fn bracket_depth(&self) -> Option<usize> {
+        (self.bracket_depth_raw != NO_BRACKET_DEPTH).then(|| {
+            usize::try_from(self.bracket_depth_raw).expect("bracket depth fits in usize")
+        })
+    }
+
+    #[inline]
+    pub fn set_bracket_depth(&mut self, depth: Option<usize>) {
+        self.bracket_depth_raw = match depth {
+            Some(d) => {
+                let raw = u32::try_from(d).expect("bracket depth exceeds u32");
+                assert!(raw != NO_BRACKET_DEPTH, "bracket depth exceeds u32");
+                raw
+            }
+            None => NO_BRACKET_DEPTH,
+        };
+    }
+
+    #[inline]
+    fn set_style_flag(&mut self, mask: u8, enabled: bool) {
+        if enabled {
+            self.style_flags |= mask;
+        } else {
+            self.style_flags &= !mask;
+        }
+    }
+
+    #[inline]
+    pub fn bold(&self) -> bool {
+        (self.style_flags & STYLE_BOLD) != 0
+    }
+
+    #[inline]
+    pub fn set_bold(&mut self, v: bool) {
+        self.set_style_flag(STYLE_BOLD, v);
+    }
+
+    #[inline]
+    pub fn italic(&self) -> bool {
+        (self.style_flags & STYLE_ITALIC) != 0
+    }
+
+    #[inline]
+    pub fn set_italic(&mut self, v: bool) {
+        self.set_style_flag(STYLE_ITALIC, v);
+    }
+
+    #[inline]
+    pub fn underline(&self) -> bool {
+        (self.style_flags & STYLE_UNDERLINE) != 0
+    }
+
+    #[inline]
+    pub fn set_underline(&mut self, v: bool) {
+        self.set_style_flag(STYLE_UNDERLINE, v);
+    }
+
+    #[inline]
+    pub fn strikethrough(&self) -> bool {
+        (self.style_flags & STYLE_STRIKETHROUGH) != 0
+    }
+
+    #[inline]
+    pub fn set_strikethrough(&mut self, v: bool) {
+        self.set_style_flag(STYLE_STRIKETHROUGH, v);
+    }
+
+    #[inline]
+    pub fn exact_definition_name(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.exact_definition_name.as_deref())
+    }
+
+    #[inline]
+    pub fn set_exact_definition_name(&mut self, name: Option<String>) {
+        update_boxed_default(&mut self.extra, |e| e.exact_definition_name = name);
+    }
+
+    #[inline]
+    pub fn exact_definition_display_name(&self) -> Option<&str> {
+        self.extra
+            .as_deref()
+            .and_then(|e| e.exact_definition_display_name.as_deref())
+    }
+
+    #[inline]
+    pub fn set_exact_definition_display_name(&mut self, name: Option<String>) {
+        update_boxed_default(&mut self.extra, |e| e.exact_definition_display_name = name);
+    }
+
+    #[inline]
+    pub fn href(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.href.as_deref())
+    }
+
+    #[inline]
+    pub fn set_href(&mut self, href: Option<String>) {
+        update_boxed_default(&mut self.extra, |e| e.href = href);
     }
 }
 
@@ -215,18 +336,24 @@ pub struct TableRow {
     pub header: bool,
 }
 
+/// Rendered Markdown layout properties for wrapped paragraphs, hanging indents, and tables.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct LineLayout {
+    continues: bool,
+    hang: Option<String>,
+    preformatted: bool,
+    table: Option<TableRow>,
+}
+
 /// One logical display line and its colored spans.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Line {
     pub text: String,
     pub spans: Vec<Span>,
-    pub comment_is_code: bool,
+    layout: Option<Box<LineLayout>>,
     pub bg: Option<LineBg>,
+    pub comment_is_code: bool,
     pub rendered_source_hidden: bool,
-    pub continues: bool,
-    pub hang: Option<String>,
-    pub preformatted: bool,
-    pub table: Option<TableRow>,
 }
 
 impl Line {
@@ -264,6 +391,46 @@ impl Line {
             spans,
             ..Self::default()
         }
+    }
+
+    #[inline]
+    pub fn continues(&self) -> bool {
+        self.layout.as_deref().is_some_and(|l| l.continues)
+    }
+
+    #[inline]
+    pub fn set_continues(&mut self, v: bool) {
+        update_boxed_default(&mut self.layout, |l| l.continues = v);
+    }
+
+    #[inline]
+    pub fn hang(&self) -> Option<&str> {
+        self.layout.as_deref().and_then(|l| l.hang.as_deref())
+    }
+
+    #[inline]
+    pub fn set_hang(&mut self, h: Option<String>) {
+        update_boxed_default(&mut self.layout, |l| l.hang = h);
+    }
+
+    #[inline]
+    pub fn preformatted(&self) -> bool {
+        self.layout.as_deref().is_some_and(|l| l.preformatted)
+    }
+
+    #[inline]
+    pub fn set_preformatted(&mut self, v: bool) {
+        update_boxed_default(&mut self.layout, |l| l.preformatted = v);
+    }
+
+    #[inline]
+    pub fn table(&self) -> Option<&TableRow> {
+        self.layout.as_deref().and_then(|l| l.table.as_ref())
+    }
+
+    #[inline]
+    pub fn set_table(&mut self, t: Option<TableRow>) {
+        update_boxed_default(&mut self.layout, |l| l.table = t);
     }
 }
 
@@ -401,7 +568,7 @@ pub struct StructureNode {
     pub end_offset: usize,
     pub depth: usize,
     pub children: Vec<StructureNode>,
-    pub meta: Option<NodeMeta>,
+    pub meta: Option<Arc<NodeMeta>>,
     pub ast_kinds: Vec<String>,
 }
 
@@ -534,17 +701,27 @@ pub fn flatten_structure(nodes: &[StructureNode]) -> Vec<StructureNode> {
 }
 
 /// Fully parsed document handed to the renderer and pager.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Document {
-    pub text: String,
+    pub text: Arc<str>,
     pub lines: Vec<Line>,
     pub structure: Vec<StructureNode>,
     pub flat_structure: Vec<StructureNode>,
     pub definitions: HashMap<String, Vec<Definition>>,
 }
 
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.text, &other.text) || self.text == other.text)
+            && self.lines == other.lines
+            && self.structure == other.structure
+            && self.flat_structure == other.flat_structure
+            && self.definitions == other.definitions
+    }
+}
+
 impl Document {
-    pub fn plain(text: impl Into<String>) -> Self {
+    pub fn plain(text: impl Into<Arc<str>>) -> Self {
         let text = text.into();
         let lines = text.split('\n').map(Line::plain).collect();
         Self {
@@ -735,5 +912,173 @@ mod tests {
         assert_eq!(flat[0], tree[0].clone_without_children());
         assert_ne!(flat[0], tree[0]);
         assert_eq!(flat[4], tree[1]);
+
+        let shared_meta = Arc::new(NodeMeta::Import {
+            names: vec!["x".to_owned()],
+            module: "./m".to_owned(),
+        });
+        let mut with_meta = make(StructureKind::Import, "imp", 5, 0, Vec::new());
+        with_meta.meta = Some(Arc::clone(&shared_meta));
+        let flat_meta = flatten_structure(std::slice::from_ref(&with_meta));
+        assert!(Arc::ptr_eq(
+            flat_meta[0].meta.as_ref().expect("flattened meta"),
+            &shared_meta
+        ));
+        assert_ne!(flat_meta[0], flat[4]);
+    }
+
+    #[test]
+    fn span_and_line_sizes_and_accessor_round_trips() {
+        assert!(std::mem::size_of::<Span>() <= 48);
+        assert!(std::mem::size_of::<Line>() <= 64);
+
+        let base = Span::simple(2, "run", TokenClass::Identifier);
+        let mut span = base.clone();
+        assert!(span.extra.is_none());
+        assert_eq!(span.bracket_depth(), None);
+        assert_eq!(span.exact_definition_name(), None);
+        assert_eq!(span.exact_definition_display_name(), None);
+        assert_eq!(span.href(), None);
+
+        // Clearing unset optional fields keeps `extra` unallocated.
+        span.set_exact_definition_name(None);
+        span.set_exact_definition_display_name(None);
+        span.set_href(None);
+        assert!(span.extra.is_none());
+        assert_eq!(span, base);
+
+        let b0 = Span::bracket(2, "(", 0);
+        assert_eq!(b0.bracket_depth(), Some(0));
+        assert_ne!(b0, Span::simple(2, "(", TokenClass::Bracket));
+
+        let deep = Span::bracket(0, "(", 70_000);
+        assert_eq!(deep.bracket_depth(), Some(70_000));
+        assert_ne!(deep.bracket_depth(), Some(usize::from(u16::MAX - 1)));
+        assert_ne!(deep, b0);
+
+        span.set_bracket_depth(Some(17));
+        assert_eq!(span.bracket_depth(), Some(17));
+        assert_ne!(span, base);
+        let max_depth = usize::try_from(u32::MAX - 1).expect("u32 fits in usize");
+        span.set_bracket_depth(Some(usize::from(u16::MAX)));
+        assert_eq!(span.bracket_depth(), Some(usize::from(u16::MAX)));
+        span.set_bracket_depth(Some(70_000));
+        assert_eq!(span.bracket_depth(), Some(70_000));
+        span.set_bracket_depth(Some(max_depth));
+        assert_eq!(span.bracket_depth(), Some(max_depth));
+        span.set_bracket_depth(None);
+        assert_eq!(span.bracket_depth(), None);
+        assert_eq!(span, base);
+
+        assert!(!span.bold() && !span.italic() && !span.underline() && !span.strikethrough());
+        span.set_bold(true);
+        assert!(span.bold() && !span.italic() && !span.underline() && !span.strikethrough());
+        span.set_italic(true);
+        span.set_underline(true);
+        span.set_strikethrough(true);
+        assert!(span.bold() && span.italic() && span.underline() && span.strikethrough());
+        assert_ne!(span, base);
+        span.set_bold(false);
+        span.set_italic(false);
+        span.set_underline(false);
+        span.set_strikethrough(false);
+        assert!(!span.bold() && !span.italic() && !span.underline() && !span.strikethrough());
+        assert_eq!(span, base);
+
+        span.set_exact_definition_name(Some("target".to_owned()));
+        assert!(span.extra.is_some());
+        assert_eq!(span.exact_definition_name(), Some("target"));
+        assert_eq!(span.exact_definition_display_name(), None);
+        assert_eq!(span.href(), None);
+        assert_ne!(span, base);
+
+        span.set_exact_definition_display_name(Some("obj.target".to_owned()));
+        span.set_href(Some("https://example.com".to_owned()));
+        assert_eq!(span.exact_definition_name(), Some("target"));
+        assert_eq!(span.exact_definition_display_name(), Some("obj.target"));
+        assert_eq!(span.href(), Some("https://example.com"));
+
+        span.set_exact_definition_name(None);
+        assert!(span.extra.is_some());
+        assert_eq!(span.exact_definition_name(), None);
+        assert_eq!(span.exact_definition_display_name(), Some("obj.target"));
+        span.set_exact_definition_display_name(None);
+        assert!(span.extra.is_some());
+        assert_eq!(span.href(), Some("https://example.com"));
+        span.set_href(None);
+        assert!(span.extra.is_none());
+        assert_eq!(span, base);
+
+        let plain_line = Line::plain("hello");
+        let mut line = plain_line.clone();
+        assert!(line.layout.is_none());
+        assert!(!line.continues());
+        assert_eq!(line.hang(), None);
+        assert!(!line.preformatted());
+        assert_eq!(line.table(), None);
+
+        line.set_continues(false);
+        line.set_hang(None);
+        line.set_preformatted(false);
+        line.set_table(None);
+        assert!(line.layout.is_none());
+        assert_eq!(line, plain_line);
+
+        let sample_table = TableRow {
+            cells: Some(vec![Line::plain("cell")]),
+            align: vec![CellAlign::Right],
+            header: true,
+        };
+        line.set_continues(true);
+        assert!(line.layout.is_some());
+        assert!(line.continues());
+        assert_ne!(line, plain_line);
+
+        line.set_hang(Some("  ".to_owned()));
+        line.set_preformatted(true);
+        line.set_table(Some(sample_table.clone()));
+        assert_eq!(line.hang(), Some("  "));
+        assert!(line.preformatted());
+        assert_eq!(line.table(), Some(&sample_table));
+
+        line.set_continues(false);
+        line.set_hang(None);
+        assert!(line.layout.is_some());
+        assert!(line.preformatted());
+        line.set_preformatted(false);
+        assert!(line.layout.is_some());
+        assert_eq!(line.table(), Some(&sample_table));
+        line.set_table(None);
+        assert!(line.layout.is_none());
+        assert_eq!(line, plain_line);
+    }
+
+    #[test]
+    #[should_panic(expected = "bracket depth exceeds u32")]
+    fn set_bracket_depth_panics_on_sentinel_overflow() {
+        let mut span = Span::simple(0, "(", TokenClass::Bracket);
+        span.set_bracket_depth(Some(usize::try_from(u32::MAX).expect("u32 fits in usize")));
+    }
+
+    #[test]
+    fn document_plain_and_shared_arc_equality() {
+        let shared: Arc<str> = Arc::from("alpha\nbeta");
+        let from_arc = Document::plain(Arc::clone(&shared));
+        let from_str = Document::plain("alpha\nbeta");
+        let from_string = Document::plain(String::from("alpha\nbeta"));
+        let different_text = Document::plain("alpha\ngamma");
+
+        assert!(Arc::ptr_eq(&from_arc.text, &shared));
+        assert!(!Arc::ptr_eq(&from_arc.text, &from_str.text));
+        assert_eq!(&*from_arc.text, "alpha\nbeta");
+        assert_eq!(from_arc, from_arc.clone());
+        assert_eq!(from_arc, from_str);
+        assert_eq!(from_str, from_string);
+        assert_ne!(from_arc, different_text);
+
+        let mut different_lines = from_arc.clone();
+        different_lines.lines[0] = Line::single_span("alpha", TokenClass::Keyword);
+        assert!(Arc::ptr_eq(&from_arc.text, &different_lines.text));
+        assert_ne!(from_arc, different_lines);
     }
 }

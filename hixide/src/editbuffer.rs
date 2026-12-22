@@ -1,10 +1,13 @@
+use std::cell::Cell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::Regex;
 
 use crate::display::{
     CharRange, DisplayMode, character_at, display_column_of, source_column_of,
 };
+use crate::lines::lines_equal_text;
 
 pub use crate::model::{LineEnding, LineEndingProvenance};
 
@@ -30,11 +33,18 @@ struct YankSpan {
     end_col: usize,
 }
 
+static NEXT_EDIT_BUFFER_REVISION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_buffer_revision() -> u64 {
+    NEXT_EDIT_BUFFER_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Pure multi-line text buffer with grapheme-aware motion, Emacs kill ring,
 /// mark/region operations, and line-ending provenance tracking.
 #[derive(Debug, Clone)]
 pub struct EditBuffer {
-    pub lines: Vec<String>,
+    lines: Vec<String>,
     pub row: usize,
     pub col: usize,
     pub mark: Option<CursorPoint>,
@@ -45,6 +55,8 @@ pub struct EditBuffer {
     last_kill: LastKill,
     original: String,
     line_endings: Vec<Option<LineEndingProvenance>>,
+    may_be_dirty: Cell<bool>,
+    revision: u64,
 }
 
 impl EditBuffer {
@@ -72,7 +84,25 @@ impl EditBuffer {
             last_kill: LastKill::None,
             original: text.to_owned(),
             line_endings: endings,
+            may_be_dirty: Cell::new(false),
+            revision: next_buffer_revision(),
         }
+    }
+
+    #[inline]
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    fn mark_mutated(&mut self) {
+        self.may_be_dirty.set(true);
+        self.revision = next_buffer_revision();
     }
 
     /// Code-point column where the character after the cursor begins, or line length at end.
@@ -85,11 +115,31 @@ impl EditBuffer {
     }
 
     pub fn dirty(&self) -> bool {
-        self.text() != self.original
+        if !self.may_be_dirty.get() {
+            return false;
+        }
+        let is_dirty = !lines_equal_text(&self.lines, &self.original);
+        if !is_dirty {
+            self.may_be_dirty.set(false);
+        }
+        is_dirty
     }
 
     pub fn set_baseline(&mut self, text: impl Into<String>) {
         self.original = text.into();
+        self.mark_mutated();
+    }
+
+    pub fn set_line(&mut self, row: usize, text: String) {
+        if let Some(slot) = self.lines.get_mut(row) {
+            *slot = text;
+            self.mark_mutated();
+        }
+    }
+
+    pub fn lines_mut(&mut self) -> &mut [String] {
+        self.mark_mutated();
+        &mut self.lines
     }
 
     pub fn baseline(&self) -> &str {
@@ -123,6 +173,7 @@ impl EditBuffer {
             .collect();
         self.row = row.min(self.lines.len() - 1);
         self.col = col.min(self.line_len(self.row));
+        self.mark_mutated();
     }
 
     pub fn splice_lines(
@@ -158,6 +209,7 @@ impl EditBuffer {
         }
         self.row = row.saturating_add(cursor_row).min(self.lines.len() - 1);
         self.col = cursor_col.min(self.line_len(self.row));
+        self.mark_mutated();
     }
 
     fn chars_of(&self, row: usize) -> Vec<char> {
@@ -335,6 +387,7 @@ impl EditBuffer {
         let (idx, byte_idx) = char_col_to_byte(line, self.col);
         line.insert_str(byte_idx, seg);
         self.col = idx + seg.chars().count();
+        self.mark_mutated();
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -342,6 +395,7 @@ impl EditBuffer {
         let (idx, byte_idx) = char_col_to_byte(line, self.col);
         line.insert(byte_idx, ch);
         self.col = idx + 1;
+        self.mark_mutated();
     }
 
     pub fn insert_newline(&mut self) {
@@ -374,6 +428,7 @@ impl EditBuffer {
             .splice(self.row..=self.row, [ending, ending]);
         self.row += 1;
         self.col = 0;
+        self.mark_mutated();
     }
 
     pub fn delete_backward(&mut self) {
@@ -390,6 +445,7 @@ impl EditBuffer {
             cps.drain(range.start..range.end);
             self.lines[self.row] = cps.into_iter().collect();
             self.col = range.start;
+            self.mark_mutated();
         } else if self.row > 0 {
             let previous = self.chars_of(self.row - 1);
             let previous_end = previous_end_column
@@ -403,6 +459,7 @@ impl EditBuffer {
             self.line_endings.remove(self.row);
             self.row -= 1;
             self.col = previous_end;
+            self.mark_mutated();
         }
     }
 
@@ -420,6 +477,7 @@ impl EditBuffer {
             let next = character_at(&cps, self.col).end.min(end);
             cps.drain(self.col..next);
             self.lines[self.row] = cps.into_iter().collect();
+            self.mark_mutated();
         } else if self.col == end && self.row + 1 < self.lines.len() {
             let mut joined: String = cps[..end].iter().collect();
             joined.push_str(&self.lines[self.row + 1]);
@@ -427,6 +485,7 @@ impl EditBuffer {
             self.line_endings[self.row] = self.line_endings[self.row + 1];
             self.lines.remove(self.row + 1);
             self.line_endings.remove(self.row + 1);
+            self.mark_mutated();
         }
     }
 
@@ -440,6 +499,7 @@ impl EditBuffer {
             let mut kept: String = cps[..self.col].iter().collect();
             kept.extend(&cps[end..]);
             self.lines[self.row] = kept;
+            self.mark_mutated();
             self.push_kill(killed, LastKill::Append);
         } else if self.col == end && self.row + 1 < self.lines.len() {
             let transport: String = cps[end..].iter().collect();
@@ -449,6 +509,7 @@ impl EditBuffer {
             self.line_endings[self.row] = self.line_endings[self.row + 1];
             self.lines.remove(self.row + 1);
             self.line_endings.remove(self.row + 1);
+            self.mark_mutated();
             self.push_kill(format!("{transport}\n"), LastKill::Append);
         }
     }
@@ -474,6 +535,7 @@ impl EditBuffer {
             }
         }
         self.col = 0;
+        self.mark_mutated();
         self.push_kill(killed, LastKill::Append);
     }
 
@@ -639,6 +701,7 @@ impl EditBuffer {
         cps.splice(self.col..end.col, replaced);
         self.lines[self.row] = cps.into_iter().collect();
         self.col += new_len;
+        self.mark_mutated();
     }
 
     fn slice_range(&self, a_row: usize, a_col: usize, b_row: usize, b_col: usize) -> String {
@@ -664,10 +727,15 @@ impl EditBuffer {
             let mut cps = self.chars_of(a_row);
             let s = a_col.min(cps.len());
             let e = b_col.min(cps.len());
+            if s == e {
+                return String::new();
+            }
+            self.mark_mutated();
             let out: String = cps.drain(s..e).collect();
             self.lines[a_row] = cps.into_iter().collect();
             return out;
         }
+        self.mark_mutated();
         let first = self.chars_of(a_row);
         let last = self.chars_of(b_row);
         let out = self.slice_range(a_row, a_col, b_row, b_col);
@@ -918,5 +986,126 @@ mod tests {
         words.place(1, 0);
         words.capitalize_word();
         assert_eq!(words.lines[1], "____");
+    }
+
+    #[test]
+    fn dirty_tracks_in_place_mutations_and_round_trips_without_joining() {
+        let mut buf = EditBuffer::new("alpha\nbeta\ngamma");
+        assert!(!buf.may_be_dirty.get());
+        assert!(!buf.dirty());
+        buf.place(1, 4);
+        buf.insert("!");
+        assert!(buf.may_be_dirty.get());
+        assert!(buf.dirty());
+        buf.delete_backward();
+        assert!(buf.may_be_dirty.get());
+        assert!(!buf.dirty());
+        assert!(!buf.may_be_dirty.get());
+        buf.insert_newline();
+        assert!(buf.dirty());
+        buf.delete_backward();
+        assert!(!buf.dirty());
+        assert!(!buf.may_be_dirty.get());
+        let next = format!("{}x", buf.lines[2]);
+        buf.set_line(2, next);
+        assert!(buf.may_be_dirty.get());
+        assert!(buf.dirty());
+        buf.set_baseline("alpha\nbeta\ngammax");
+        assert!(buf.may_be_dirty.get());
+        assert!(!buf.dirty());
+        assert!(!buf.may_be_dirty.get());
+    }
+
+    #[test]
+    fn revision_increases_monotonically_on_mutations_and_stays_fixed_on_reads_and_motion() {
+        let mut buf = EditBuffer::new("alpha\nbeta\ngamma");
+        let second = EditBuffer::new("alpha\nbeta\ngamma");
+        assert!(second.revision() > buf.revision());
+        assert_eq!(buf.lines(), &["alpha", "beta", "gamma"]);
+
+        let mut rev = buf.revision();
+        // Cursor motion, region copying, read-only queries, and boundary operations that do not alter text leave the revision unchanged.
+        buf.place(1, 2);
+        buf.move_right();
+        buf.move_left();
+        buf.move_down();
+        buf.move_up();
+        buf.move_line_end();
+        buf.move_line_start();
+        buf.move_word_forward();
+        buf.move_word_backward();
+        buf.set_mark();
+        buf.move_line_end();
+        buf.copy_region();
+        buf.move_buffer_start();
+        buf.insert("");
+        buf.delete_backward();
+        buf.move_buffer_end();
+        buf.delete_forward();
+        buf.set_line(99, "oob".to_owned());
+        let _ = (
+            buf.lines(),
+            buf.text(),
+            buf.dirty(),
+            buf.baseline(),
+            buf.current_line_length(),
+            buf.character_end(),
+        );
+        assert_eq!(buf.revision(), rev);
+        assert!(!buf.dirty());
+
+        let mut check_advance = |step: &mut dyn FnMut(&mut EditBuffer)| {
+            step(&mut buf);
+            let next = buf.revision();
+            assert!(next > rev, "expected revision > {rev}, got {next}");
+            rev = next;
+        };
+
+        check_advance(&mut |b| b.insert("!"));
+        check_advance(&mut |b| b.insert_char('?'));
+        check_advance(&mut |b| b.delete_backward());
+        check_advance(&mut |b| b.insert_newline());
+        check_advance(&mut |b| b.delete_backward());
+        check_advance(&mut |b| {
+            b.move_left();
+            b.delete_forward();
+        });
+        check_advance(&mut |b| b.set_line(0, "ALPHA".to_owned()));
+        check_advance(&mut |b| {
+            b.splice_lines(1, 1, vec!["BETA".to_owned(), "DELTA".to_owned()], 0, 0);
+        });
+        check_advance(&mut |b| b.set_text("one two\nthree", 0, 0, &[]));
+        check_advance(&mut |b| b.uppercase_word());
+        check_advance(&mut |b| {
+            b.move_line_start();
+            b.lowercase_word();
+        });
+        check_advance(&mut |b| {
+            b.move_line_start();
+            b.capitalize_word();
+        });
+        check_advance(&mut |b| {
+            b.move_line_start();
+            b.kill_word_forward();
+        });
+        check_advance(&mut |b| b.yank());
+        check_advance(&mut |b| b.kill_word_backward());
+        check_advance(&mut |b| b.kill_line_at(None));
+        check_advance(&mut |b| b.kill_whole_line());
+        check_advance(&mut |b| {
+            b.insert("hello world");
+        });
+        check_advance(&mut |b| {
+            b.move_line_start();
+            b.set_mark();
+            b.col = 5;
+            b.kill_region();
+        });
+        check_advance(&mut |b| b.yank());
+        check_advance(&mut |b| b.yank_pop());
+        check_advance(&mut |b| {
+            b.lines_mut()[0].push('!');
+        });
+        check_advance(&mut |b| b.set_baseline(b.text()));
     }
 }

@@ -35,7 +35,7 @@ fn assert_lines_reconstruct_verbatim(lang_id: &str, text: &str, lines: &[Line]) 
 
 fn assert_doc_invariants(lang: &dyn Language, text: &str, file_name: Option<&str>) -> Document {
     let doc = lang.parse_document(text, file_name, false);
-    assert_eq!(doc.text, text, "{}: doc.text mismatch", lang.id());
+    assert_eq!(&*doc.text, text, "{}: doc.text mismatch", lang.id());
     assert_lines_reconstruct_verbatim(lang.id(), text, &doc.lines);
     let hl_lines = lang.highlight_lines(text, file_name, false);
     assert_eq!(

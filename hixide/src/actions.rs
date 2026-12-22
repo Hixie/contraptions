@@ -1,4 +1,3 @@
-use crate::lines::CodePointColumns;
 use crate::model::{Document, StructureNode};
 
 /// One search match on a logical line, in 0-based `char` columns `[start, end)`.
@@ -32,10 +31,9 @@ pub fn diff_content_row_count(row_count: usize, has_trailing_empty_line: bool) -
     row_count.saturating_sub(usize::from(has_trailing_empty_line))
 }
 
-/// All occurrences of `query` in `doc` in document order, using smartcase.
-pub fn find_matches(doc: &Document, query: &str) -> Vec<Match> {
+fn prepare_needle(query: &str) -> Option<(String, bool)> {
     if query.is_empty() {
-        return Vec::new();
+        return None;
     }
     let case_sensitive = query.chars().any(|c| c.is_ascii_uppercase());
     let needle = if case_sensitive {
@@ -43,36 +41,184 @@ pub fn find_matches(doc: &Document, query: &str) -> Vec<Match> {
     } else {
         query.to_lowercase()
     };
-    if needle.is_empty() {
+    (!needle.is_empty()).then_some((needle, case_sensitive))
+}
+
+/// All occurrences of `query` in `doc` in document order, using smartcase.
+pub fn find_matches(doc: &Document, query: &str) -> Vec<Match> {
+    let Some((needle, case_sensitive)) = prepare_needle(query) else {
         return Vec::new();
-    }
+    };
     let mut matches = Vec::new();
-    for (line, doc_line) in doc.lines.iter().enumerate() {
-        let original = &doc_line.text;
-        if case_sensitive {
-            find_plain_matches(line, original, &needle, &mut matches);
+    if case_sensitive {
+        let needle_chars = needle.chars().count();
+        for (line, doc_line) in doc.lines.iter().enumerate() {
+            find_plain_matches(line, &doc_line.text, &needle, needle_chars, &mut matches);
+        }
+    } else {
+        let mut ascii_lower = Vec::new();
+        let mut folded = String::new();
+        let mut orig_col_at = Vec::new();
+        if needle.is_ascii() {
+            let pat = needle.as_bytes();
+            // Across all Unicode scalar values, only U+0130 ('İ', UTF-8 [0xC4, 0xB0], which
+            // lowercases to "i\u{307}") and U+212A ('K', UTF-8 [0xE2, 0x84, 0xAA], which
+            // lowercases to "k") produce an ASCII byte when lowercased.
+            let may_fold_from_unicode = pat.iter().any(|&b| b == b'i' || b == b'k');
+            for (line, doc_line) in doc.lines.iter().enumerate() {
+                find_ascii_needle_on_line(
+                    line,
+                    &doc_line.text,
+                    &needle,
+                    may_fold_from_unicode,
+                    &mut ascii_lower,
+                    &mut folded,
+                    &mut orig_col_at,
+                    &mut matches,
+                );
+            }
         } else {
-            find_folded_matches(line, original, &needle, &mut matches);
+            for (line, doc_line) in doc.lines.iter().enumerate() {
+                find_folded_matches(
+                    line,
+                    &doc_line.text,
+                    &needle,
+                    &mut folded,
+                    &mut orig_col_at,
+                    &mut matches,
+                );
+            }
         }
     }
     matches
 }
 
-fn find_plain_matches(line: usize, original: &str, needle: &str, out: &mut Vec<Match>) {
-    let columns = CodePointColumns::new(original, vec![0]);
-    let mut from = 0usize;
-    while let Some(rel) = original[from..].find(needle) {
-        let idx = from + rel;
-        let start = columns.column_of(0, idx);
-        let end = columns.column_of(0, idx + needle.len());
-        out.push(Match { line, start, end });
-        from = idx + needle.len();
+#[allow(clippy::too_many_arguments)]
+fn find_ascii_needle_on_line(
+    line: usize,
+    original: &str,
+    needle: &str,
+    may_fold_from_unicode: bool,
+    ascii_lower: &mut Vec<u8>,
+    folded: &mut String,
+    orig_col_at: &mut Vec<usize>,
+    out: &mut Vec<Match>,
+) {
+    const LINEAR_FALLBACK_MISMATCHES: usize = 8;
+
+    let hay = original.as_bytes();
+    let pat = needle.as_bytes();
+    let pat_len = pat.len();
+    if !may_fold_from_unicode && hay.len() < pat_len {
+        return;
+    }
+    let b0_lower = pat[0];
+    let b0_upper = b0_lower.to_ascii_uppercase();
+    let rest_pat = &pat[1..];
+    let search_end = if may_fold_from_unicode {
+        hay.len()
+    } else {
+        hay.len() - pat_len + 1
+    };
+
+    let start_out_len = out.len();
+    let mut counted_byte = 0usize;
+    let mut counted_col = 0usize;
+    let mut mismatches = 0usize;
+    let mut i = 0usize;
+
+    while i < search_end {
+        let Some(rel) = hay[i..search_end].iter().position(|&b| {
+            b == b0_lower
+                || b == b0_upper
+                || (may_fold_from_unicode && (b == 0xC4 || b == 0xE2))
+        }) else {
+            return;
+        };
+        let pos = i + rel;
+        let b = hay[pos];
+        if may_fold_from_unicode
+            && ((b == 0xC4 && hay.get(pos + 1) == Some(&0xB0))
+                || (b == 0xE2 && hay.get(pos + 1..pos + 3) == Some(&[0x84, 0xAA])))
+        {
+            out.truncate(start_out_len);
+            find_folded_matches(line, original, needle, folded, orig_col_at, out);
+            return;
+        }
+        if b != b0_lower && b != b0_upper {
+            i = pos + 1;
+            continue;
+        }
+        if pos + pat_len <= hay.len()
+            && hay[pos + 1..pos + pat_len].eq_ignore_ascii_case(rest_pat)
+        {
+            let start = counted_col + original[counted_byte..pos].chars().count();
+            let end = start + pat_len;
+            out.push(Match { line, start, end });
+            counted_byte = pos + pat_len;
+            counted_col = end;
+            i = counted_byte;
+        } else {
+            mismatches += 1;
+            if mismatches >= LINEAR_FALLBACK_MISMATCHES {
+                if original[pos..].is_ascii() {
+                    let base_col = counted_col + original[counted_byte..pos].chars().count();
+                    ascii_lower.clear();
+                    ascii_lower.extend(hay[pos..].iter().map(u8::to_ascii_lowercase));
+                    let lower_tail = std::str::from_utf8(ascii_lower).expect("ASCII bytes");
+                    let mut from = 0usize;
+                    while let Some(rel) = lower_tail[from..].find(needle) {
+                        let idx = from + rel;
+                        let end = idx + pat_len;
+                        out.push(Match {
+                            line,
+                            start: base_col + idx,
+                            end: base_col + end,
+                        });
+                        from = end;
+                    }
+                } else {
+                    out.truncate(start_out_len);
+                    find_folded_matches(line, original, needle, folded, orig_col_at, out);
+                }
+                return;
+            }
+            i = pos + 1;
+        }
     }
 }
 
-fn find_folded_matches(line: usize, original: &str, needle: &str, out: &mut Vec<Match>) {
-    let mut folded = String::with_capacity(original.len());
-    let mut orig_col_at = Vec::with_capacity(original.len() + 1);
+fn find_plain_matches(
+    line: usize,
+    original: &str,
+    needle: &str,
+    needle_chars: usize,
+    out: &mut Vec<Match>,
+) {
+    let mut counted_byte = 0usize;
+    let mut counted_col = 0usize;
+    while let Some(rel) = original[counted_byte..].find(needle) {
+        let idx = counted_byte + rel;
+        let start = counted_col + original[counted_byte..idx].chars().count();
+        let end = start + needle_chars;
+        out.push(Match { line, start, end });
+        counted_byte = idx + needle.len();
+        counted_col = end;
+    }
+}
+
+fn find_folded_matches(
+    line: usize,
+    original: &str,
+    needle: &str,
+    folded: &mut String,
+    orig_col_at: &mut Vec<usize>,
+    out: &mut Vec<Match>,
+) {
+    folded.clear();
+    orig_col_at.clear();
+    folded.reserve(original.len());
+    orig_col_at.reserve(original.len() + 1);
     let mut col = 0usize;
     for ch in original.chars() {
         for lower_ch in ch.to_lowercase() {
@@ -248,21 +394,10 @@ pub fn scroll_to_anchor(
     target.min(max_pager_top(line_count, height))
 }
 
-/// First node starting in the viewport `[top, top + rows - 1]`, falling back to
-/// the innermost node enclosing `top`, or `0`.
-pub fn node_for_viewport(flat: &[StructureNode], top: usize, height: usize) -> usize {
-    let rows = height.saturating_sub(1).max(1);
-    let bottom = top + rows - 1;
-    for (i, n) in flat.iter().enumerate() {
-        if n.start_line >= top && n.start_line <= bottom {
-            return i;
-        }
-    }
-    node_at_line(flat, top).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::model::StructureKind;
 
@@ -367,6 +502,233 @@ mod tests {
                 end: 3
             }]
         );
+
+        // Multi-line ASCII case-sensitive and case-insensitive matching, non-alphabetic prefixes,
+        // non-overlapping repeats, and multi-byte case folding where byte or character lengths change.
+        let multi = Document::plain(
+            "--foo--FOO--\naAaAa\nGROẞE straße\nKelvin İSTANBUL\nCaféA𝑻1A𝑻2",
+        );
+        assert_eq!(
+            find_matches(&multi, "--foo"),
+            vec![
+                Match {
+                    line: 0,
+                    start: 0,
+                    end: 5,
+                },
+                Match {
+                    line: 0,
+                    start: 5,
+                    end: 10,
+                },
+            ]
+        );
+        assert_eq!(
+            find_matches(&multi, "aa"),
+            vec![
+                Match {
+                    line: 1,
+                    start: 0,
+                    end: 2,
+                },
+                Match {
+                    line: 1,
+                    start: 2,
+                    end: 4,
+                },
+            ]
+        );
+        assert_eq!(
+            find_matches(&multi, "große"),
+            vec![Match {
+                line: 2,
+                start: 0,
+                end: 5,
+            }]
+        );
+        assert_eq!(
+            find_matches(&multi, "ß"),
+            vec![
+                Match {
+                    line: 2,
+                    start: 3,
+                    end: 4,
+                },
+                Match {
+                    line: 2,
+                    start: 10,
+                    end: 11,
+                },
+            ]
+        );
+        assert_eq!(
+            find_matches(&multi, "kelvin"),
+            vec![Match {
+                line: 3,
+                start: 0,
+                end: 6,
+            }]
+        );
+        assert_eq!(
+            find_matches(&multi, "İ"),
+            vec![Match {
+                line: 3,
+                start: 7,
+                end: 8,
+            }]
+        );
+        assert_eq!(
+            find_matches(&multi, "A𝑻"),
+            vec![
+                Match {
+                    line: 4,
+                    start: 4,
+                    end: 6,
+                },
+                Match {
+                    line: 4,
+                    start: 7,
+                    end: 9,
+                },
+            ]
+        );
+
+        // Unmatched queries, case-sensitive mismatches, and search strings longer than a line return no matches.
+        assert!(find_matches(&multi, "absent").is_empty());
+        assert!(find_matches(&multi, "Foo").is_empty());
+        assert!(find_matches(&multi, "A𝑻3").is_empty());
+        assert!(find_matches(&multi, "\n").is_empty());
+        assert!(find_matches(&multi, "--foo\naa").is_empty());
+        assert!(find_matches(&Document::plain("ab"), "abcd").is_empty());
+
+        // Unicode scalars whose lowercase form contains ASCII characters ('İ' and 'K'), plus carriage-return line endings.
+        assert_eq!(
+            find_matches(&Document::plain("abcdK\nabcdİ\nfoo\r\nFOO\r\n"), "abcdk"),
+            vec![Match {
+                line: 0,
+                start: 0,
+                end: 5,
+            }]
+        );
+        assert_eq!(
+            find_matches(&Document::plain("abcdİ"), "abcdi"),
+            vec![Match {
+                line: 0,
+                start: 0,
+                end: 5,
+            }]
+        );
+        assert!(find_matches(&Document::plain("abcdİx"), "abcdix").is_empty());
+        assert_eq!(
+            find_matches(&Document::plain("abK\nCafé"), "café"),
+            vec![Match {
+                line: 1,
+                start: 0,
+                end: 4,
+            }]
+        );
+        assert_eq!(
+            find_matches(&Document::plain("foo\r\nFOO\r\nbar\r\n"), "foo\r"),
+            vec![
+                Match {
+                    line: 0,
+                    start: 0,
+                    end: 4,
+                },
+                Match {
+                    line: 1,
+                    start: 0,
+                    end: 4,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn find_matches_scans_document_lines_and_runs_in_linear_time_on_repetitive_ascii() {
+        let mut diverged = Document::plain("rendered_only\nsecond rendered_only");
+        diverged.text = Arc::from("raw_source_only");
+        assert_eq!(
+            find_matches(&diverged, "rendered_only"),
+            vec![
+                Match {
+                    line: 0,
+                    start: 0,
+                    end: 13,
+                },
+                Match {
+                    line: 1,
+                    start: 7,
+                    end: 20,
+                },
+            ]
+        );
+        assert!(find_matches(&diverged, "raw_source_only").is_empty());
+
+        let mut empty_text_doc = Document::plain("from_lines");
+        empty_text_doc.text = Arc::from("");
+        assert_eq!(
+            find_matches(&empty_text_doc, "from_lines"),
+            vec![Match {
+                line: 0,
+                start: 0,
+                end: 10,
+            }]
+        );
+
+        let mut empty_lines_doc = Document::plain("needle\nsecond needle");
+        empty_lines_doc.lines.clear();
+        assert!(find_matches(&empty_lines_doc, "needle").is_empty());
+        assert!(find_matches(&empty_lines_doc, "NEEDLE").is_empty());
+
+        let needle = format!("{}b", "a".repeat(1_000));
+        let miss_doc = Document::plain("a".repeat(50_000));
+        assert!(find_matches(&miss_doc, &needle).is_empty());
+
+        let hit_doc = Document::plain(format!("{}B", "A".repeat(50_000)));
+        assert_eq!(
+            find_matches(&hit_doc, &needle),
+            vec![Match {
+                line: 0,
+                start: 49_000,
+                end: 50_001,
+            }]
+        );
+
+        // Non-folding 0xE2/0xC4 UTF-8 lead bytes (such as >10 em-dashes U+2014 [0xE2, 0x80, 0x94])
+        // do not increment the ASCII prefix mismatch counter or fall back to Unicode case-folding.
+        let em_dash_line = format!("{} Item — ITEM", "— ".repeat(12));
+        let mut ascii_lower = Vec::new();
+        let mut folded = String::new();
+        let mut orig_col_at = Vec::new();
+        let mut fast_matches = Vec::new();
+        find_ascii_needle_on_line(
+            0,
+            &em_dash_line,
+            "item",
+            true,
+            &mut ascii_lower,
+            &mut folded,
+            &mut orig_col_at,
+            &mut fast_matches,
+        );
+        assert!(folded.is_empty(), "em-dashes must not trigger folded fallback");
+        let expected_em_matches = vec![
+            Match {
+                line: 0,
+                start: 25,
+                end: 29,
+            },
+            Match {
+                line: 0,
+                start: 32,
+                end: 36,
+            },
+        ];
+        assert_eq!(fast_matches, expected_em_matches);
+        let em_dash_doc = Document::plain(em_dash_line);
+        assert_eq!(find_matches(&em_dash_doc, "item"), expected_em_matches);
+        assert!(find_matches(&em_dash_doc, "absent_key").is_empty());
     }
 
     #[test]
@@ -430,8 +792,10 @@ mod tests {
         assert_eq!(scroll_to_anchor(0, 50, 12, 1000), 0);
         assert_eq!(scroll_to_anchor(999, 0, 12, 1000), 991);
 
-        assert_eq!(node_for_viewport(&flat, 0, 10), 0);
-        assert_eq!(node_for_viewport(&flat, 8, 3), 5);
-        assert_eq!(node_for_viewport(&flat, 13, 2), 7);
+        assert_eq!(tree_pre_order_next(&[], 0), 0);
+        assert_eq!(tree_pre_order_prev(&[], 0), 0);
+        assert_eq!(tree_prev_sibling(&[], 0), 0);
+        assert_eq!(tree_child(&[], 0), 0);
+        assert_eq!(tree_next_sibling(&[], 0), 0);
     }
 }

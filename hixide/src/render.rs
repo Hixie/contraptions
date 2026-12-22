@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub use crate::actions::Match;
 use crate::actions::{clamp, diff_content_row_count, max_pager_top, max_top};
@@ -8,6 +9,7 @@ use crate::display::{
     DisplayCell, DisplayMode, display_column_of, display_line, display_line_with, display_width,
     drawn_characters, show_controls, shown_cells, truncate,
 };
+use crate::fold::FoldPlan;
 use crate::highlight::{overlay_span_style, span_style};
 use crate::lineedit::first_shown;
 use crate::model::{
@@ -20,7 +22,7 @@ pub use crate::tasklog::{
 use crate::theme::{line_bg, style_for, ui};
 use crate::width::{char_columns, columns, graphemes, visible_width};
 use crate::wrap::{
-    WrapDecoration, WrapMode, WrapPlan, WrappedRow, build_wrap_plan, fit_view_layout,
+    WrapDecoration, WrapMode, WrapPlan, WrappedRow, build_wrap_plan_from, fit_view_layout,
     wrapped_row_at, wrapped_row_for_position,
 };
 
@@ -77,9 +79,10 @@ pub struct KeyHint {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BlameView {
     pub lines: Vec<Option<BlameLine>>,
+    pub offset: usize,
     pub now: i64,
 }
 
@@ -101,10 +104,11 @@ pub struct HighlightProgress {
     pub frame: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OverlayState {
     pub title: String,
     pub lines: Vec<Line>,
+    pub lines_offset: usize,
     pub scroll: usize,
     pub footer: String,
     pub selected_line: Option<usize>,
@@ -219,13 +223,16 @@ pub struct ViewState {
     pub color: bool,
     pub is_diff: bool,
     pub show_line_numbers: bool,
+    pub fold_plan: Option<Arc<FoldPlan>>,
     pub wrap_mode: WrapMode,
-    pub wrap_plan: Option<WrapPlan>,
+    pub wrap_plan: Option<Arc<WrapPlan>>,
     pub line_numbers: Option<Vec<Option<usize>>>,
+    pub line_numbers_offset: usize,
+    pub gutter_max_line: Option<usize>,
     pub blame: Option<BlameView>,
     pub display_mode: DisplayMode,
     pub selected: Option<StructureNode>,
-    pub matches: Option<Vec<Match>>,
+    pub matches: Option<Arc<Vec<Match>>>,
     pub current_match: usize,
     pub message: String,
     pub input_line: Option<String>,
@@ -247,6 +254,21 @@ pub struct ViewState {
     pub notice: Option<Vec<String>>,
     pub current_file: Option<String>,
     pub highlighting: Option<HighlightProgress>,
+}
+
+impl ViewState {
+    pub fn display_line_count(&self, doc: &Document) -> usize {
+        self.fold_plan
+            .as_ref()
+            .map_or(doc.lines.len(), |plan| plan.len())
+    }
+
+    pub fn display_line<'a>(&'a self, doc: &'a Document, idx: usize) -> Option<&'a Line> {
+        match self.fold_plan.as_ref() {
+            Some(plan) => plan.line(&doc.lines, idx),
+            None => doc.lines.get(idx),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,8 +446,8 @@ pub fn diff_totals_decoration(
     }
 }
 
-pub fn labeled_diff_metadata_line(
-    lines: &[Line],
+pub fn labeled_diff_metadata_line_with<'a>(
+    line_at: impl FnOnce(usize) -> Option<&'a Line>,
     mode: DisplayMode,
     width: usize,
     annotations: &[DiffAnnotation],
@@ -443,7 +465,7 @@ pub fn labeled_diff_metadata_line(
     if metadata.line != downward.line + 1 {
         return Some(metadata.line);
     }
-    let Some(line) = lines.get(downward.line) else {
+    let Some(line) = line_at(downward.line) else {
         return Some(metadata.line);
     };
     let decoration = diff_annotation_decoration(DiffAnnotationKind::ExpandDown, width, true);
@@ -459,13 +481,33 @@ pub fn labeled_diff_metadata_line(
     }
 }
 
+pub fn labeled_diff_metadata_line(
+    lines: &[Line],
+    mode: DisplayMode,
+    width: usize,
+    annotations: &[DiffAnnotation],
+    totals_width: usize,
+) -> Option<usize> {
+    labeled_diff_metadata_line_with(
+        |idx| lines.get(idx),
+        mode,
+        width,
+        annotations,
+        totals_width,
+    )
+}
+
 fn gutter_width(doc: &Document, view: &ViewState) -> usize {
     if !view.show_line_numbers {
         return 0;
     }
-    let max = match view.line_numbers.as_ref() {
-        Some(nums) => nums.iter().flatten().copied().max().unwrap_or(0),
-        None => doc.lines.len(),
+    let max = if let Some(max_line) = view.gutter_max_line {
+        max_line
+    } else {
+        match view.line_numbers.as_ref() {
+            Some(nums) => nums.iter().flatten().copied().max().unwrap_or(0),
+            None => view.display_line_count(doc),
+        }
     };
     4.max(max.max(1).to_string().len() + 1)
 }
@@ -504,20 +546,23 @@ pub fn cursor_screen_pos(doc: &Document, view: &ViewState) -> Option<ScreenPos> 
         return dialog_cursor_pos(view.width, view.height, dialog);
     }
     let cursor = view.cursor?;
-    if view.overlay.is_some() || view.height == 0 || cursor.line >= doc.lines.len() {
+    if view.overlay.is_some() || view.height == 0 {
         return None;
     }
+    let line_count = view.display_line_count(doc);
+    let cursor_line = view.display_line(doc, cursor.line)?;
     let widths = layout(doc, view);
-    let display_col = display_column_of(&doc.lines[cursor.line], view.display_mode, cursor.col);
+    let display_col = display_column_of(cursor_line, view.display_mode, cursor.col);
     let mut screen_line = cursor.line;
     let mut content_col = display_col as isize - view.left as isize;
     if let Some(active_mode) = view.wrap_mode.active() {
         let owned_plan;
         let plan = if let Some(ref existing) = view.wrap_plan {
-            existing
+            existing.as_ref()
         } else {
-            owned_plan = build_wrap_plan(
-                &doc.lines,
+            owned_plan = build_wrap_plan_from(
+                line_count,
+                |idx| view.display_line(doc, idx).expect("display line in bounds"),
                 view.display_mode,
                 widths.content_width,
                 &HashMap::new(),
@@ -584,7 +629,7 @@ fn clip_suffix_cells(cells: &[SuffixCell], width: usize) -> Vec<SuffixCell> {
 }
 
 fn matches_on_line<'a>(view: &'a ViewState, line: usize) -> Option<LineMatches<'a>> {
-    let matches = view.matches.as_deref()?;
+    let matches = view.matches.as_ref().map(|m| m.as_slice())?;
     if matches.is_empty() {
         return None;
     }
@@ -655,6 +700,7 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
         blame_width,
     } = layout(doc, view);
 
+    let line_count = view.display_line_count(doc);
     let annotations: HashMap<usize, DiffAnnotationKind> = view
         .diff_annotations
         .iter()
@@ -665,8 +711,8 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
         .map(diff_totals_cells)
         .unwrap_or_default();
     let metadata_label_line = if view.wrap_mode.is_active() {
-        labeled_diff_metadata_line(
-            &doc.lines,
+        labeled_diff_metadata_line_with(
+            |idx| view.display_line(doc, idx),
             view.display_mode,
             content_width,
             &view.diff_annotations,
@@ -701,10 +747,11 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
     let owned_plan: Option<WrapPlan>;
     let wrap_plan: Option<&WrapPlan> = if let Some(active_mode) = view.wrap_mode.active() {
         if let Some(ref existing) = view.wrap_plan {
-            Some(existing)
+            Some(existing.as_ref())
         } else {
-            owned_plan = Some(build_wrap_plan(
-                &doc.lines,
+            owned_plan = Some(build_wrap_plan_from(
+                line_count,
+                |idx| view.display_line(doc, idx).expect("display line in bounds"),
                 view.display_mode,
                 content_width,
                 &decorations,
@@ -716,12 +763,15 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
         None
     };
 
-    let document_row_count = wrap_plan.map_or(doc.lines.len(), |p| p.row_count);
-    let has_trailing_empty_line =
-        view.is_diff && doc.lines.last().is_some_and(|l| l.text.is_empty());
+    let document_row_count = wrap_plan.map_or(line_count, |p| p.row_count);
+    let has_trailing_empty_line = view.is_diff
+        && line_count > 0
+        && view
+            .display_line(doc, line_count - 1)
+            .is_some_and(|l| l.text.is_empty());
     let diff_end_row = diff_content_row_count(document_row_count, has_trailing_empty_line);
     let drop_lines = if has_trailing_empty_line { 2 } else { 1 };
-    let last_diff_line = doc.lines.len().checked_sub(drop_lines);
+    let last_diff_line = line_count.checked_sub(drop_lines);
     let final_triangle_row = last_diff_line.and_then(|line| {
         (annotations.get(&line) == Some(&DiffAnnotationKind::ExpandDown)).then(|| {
             wrap_plan
@@ -800,9 +850,9 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
             _ => true,
         };
 
-        if line_idx < doc.lines.len() && displayed_line != Some(line_idx) {
+        if line_idx < line_count && displayed_line != Some(line_idx) {
             displayed_line = Some(line_idx);
-            let line = doc.lines.get(line_idx);
+            let line = view.display_line(doc, line_idx);
             displayed_cells = line.map(|l| display_line(l, view.display_mode));
             displayed_selection = selection_span(view, line_idx, line);
             displayed_matches = if view.color {
@@ -810,7 +860,7 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
             } else {
                 None
             };
-        } else if line_idx >= doc.lines.len() {
+        } else if line_idx >= line_count {
             displayed_cells = None;
             displayed_selection = None;
             displayed_matches = None;
@@ -925,9 +975,10 @@ pub fn render_frame(doc: &Document, view: &ViewState) -> Vec<String> {
 }
 
 fn blame_commit_at(blame: Option<&BlameView>, line_idx: usize) -> Option<&str> {
-    blame?
-        .lines
-        .get(line_idx)?
+    let b = blame?;
+    let idx = line_idx.checked_sub(b.offset)?;
+    b.lines
+        .get(idx)?
         .as_ref()
         .map(|l| l.commit.as_str())
 }
@@ -952,7 +1003,7 @@ fn render_content_row(
     wrap_plan: Option<&WrapPlan>,
     suffix: &[SuffixCell],
 ) -> String {
-    let line = doc.lines.get(line_idx);
+    let line = view.display_line(doc, line_idx);
     let in_sel_range = view
         .selected
         .as_ref()
@@ -962,7 +1013,11 @@ fn render_content_row(
         let num = if !first_of_line {
             None
         } else if let Some(ref nums) = view.line_numbers {
-            nums.get(line_idx).copied().flatten()
+            line_idx
+                .checked_sub(view.line_numbers_offset)
+                .and_then(|k| nums.get(k))
+                .copied()
+                .flatten()
         } else if line.is_some() {
             Some(line_idx + 1)
         } else {
@@ -1025,7 +1080,9 @@ fn blame_cell(
     if width == 0 {
         return String::new();
     }
-    let line = blame.and_then(|b| b.lines.get(line_idx)).and_then(Option::as_ref);
+    let line = blame
+        .and_then(|b| line_idx.checked_sub(b.offset).and_then(|k| b.lines.get(k)))
+        .and_then(Option::as_ref);
     let label = match (blame, line) {
         (Some(b), Some(l)) if labeled => {
             truncate(&show_controls(&blame_label(l, b.now)), width - 1, true)
@@ -1388,12 +1445,16 @@ fn render_status(doc: &Document, view: &ViewState, wrap_plan: Option<&WrapPlan>)
         };
     }
 
+    let line_count = view.display_line_count(doc);
     let has_trailing_empty_diff_row = view.is_diff
         && view.cursor.is_none()
-        && doc.lines.last().is_some_and(|l| l.text.is_empty());
-    let total = diff_content_row_count(doc.lines.len(), has_trailing_empty_diff_row);
+        && line_count > 0
+        && view
+            .display_line(doc, line_count - 1)
+            .is_some_and(|l| l.text.is_empty());
+    let total = diff_content_row_count(line_count, has_trailing_empty_diff_row);
     let row_count = diff_content_row_count(
-        wrap_plan.map_or(doc.lines.len(), |p| p.row_count),
+        wrap_plan.map_or(line_count, |p| p.row_count),
         has_trailing_empty_diff_row,
     );
     let last_row = row_count
@@ -1454,7 +1515,7 @@ fn render_status(doc: &Document, view: &ViewState, wrap_plan: Option<&WrapPlan>)
     let hints = owned_hints.as_deref();
 
     let pos_base = line_info(first, last, total, pct, at_end);
-    let pos = match view.matches.as_deref() {
+    let pos = match view.matches.as_ref().map(|m| m.as_slice()) {
         Some(m) if !m.is_empty() => {
             format!("match {}/{}  {pos_base}", view.current_match + 1, m.len())
         }
@@ -1762,7 +1823,9 @@ fn apply_overlay(rows: &mut [String], view: &ViewState, overlay: &OverlayState) 
     let side = paint_if("║", border, view.color);
     for i in 0..inner_h {
         let line_idx = overlay.scroll + i;
-        let src_line = overlay.lines.get(line_idx);
+        let src_line = line_idx
+            .checked_sub(overlay.lines_offset)
+            .and_then(|k| overlay.lines.get(k));
         let row_bg = if overlay.selected_line == Some(line_idx) {
             sel_bg
         } else {
@@ -2881,9 +2944,10 @@ fn trunc_center(text: &str, width: usize, fill: &str) -> String {
 mod tests {
     use super::*;
     use crate::ansi::Rgb;
+    use crate::fold::{build_fold_plan, diff_files};
     use crate::model::{LineBg, Span};
     use crate::theme::palette;
-    use crate::wrap::ActiveWrapMode;
+    use crate::wrap::{ActiveWrapMode, build_wrap_plan};
 
     fn base_view() -> ViewState {
         ViewState {
@@ -3044,7 +3108,7 @@ mod tests {
         line0.bg = Some(LineBg::Add);
         let line1 = Line::plain("const y = 2;");
         let doc = Document {
-            text: "  const x = 1;  \nconst y = 2;\n".to_owned(),
+            text: Arc::from("  const x = 1;  \nconst y = 2;\n"),
             lines: vec![line0, line1],
             structure: Vec::new(),
             flat_structure: Vec::new(),
@@ -3058,7 +3122,7 @@ mod tests {
             width: 30,
             height: 5,
             selected: Some(sel),
-            matches: Some(vec![
+            matches: Some(Arc::new(vec![
                 Match {
                     line: 0,
                     start: 2,
@@ -3069,7 +3133,7 @@ mod tests {
                     start: 8,
                     end: 9,
                 },
-            ]),
+            ])),
             current_match: 1,
             ..base_view()
         };
@@ -3159,7 +3223,7 @@ mod tests {
             &ViewState {
                 width: 210,
                 height: 3,
-                matches: Some(matches),
+                matches: Some(Arc::new(matches)),
                 current_match: current_idx,
                 ..base_view()
             },
@@ -3176,11 +3240,11 @@ mod tests {
                 width: 10,
                 height: 2,
                 display_mode: DisplayMode::Ansi,
-                matches: Some(vec![Match {
+                matches: Some(Arc::new(vec![Match {
                     line: 0,
                     start: 6,
                     end: 9,
-                }]),
+                }])),
                 current_match: 0,
                 ..base_view()
             },
@@ -3325,7 +3389,7 @@ mod tests {
                 color: false,
                 selected: Some(make_node(StructureKind::Node, "n", 0, 1, 0, 2)),
                 wrap_mode: WrapMode::Hard,
-                wrap_plan: Some(partial_plan),
+                wrap_plan: Some(Arc::new(partial_plan)),
                 ..base_view()
             },
         );
@@ -3454,6 +3518,7 @@ mod tests {
                 height: 4,
                 blame: Some(BlameView {
                     lines: vec![Some(commit_a.clone()), Some(commit_a), Some(commit_b)],
+                    offset: 0,
                     now: now_ms,
                 }),
                 ..base_view()
@@ -3568,6 +3633,7 @@ mod tests {
                 Line::plain("first"),
                 Line::plain("漢字".repeat(30)),
             ],
+            lines_offset: 0,
             scroll: 5,
             footer: "esc close".to_owned(),
             selected_line: Some(5),
@@ -3987,6 +4053,7 @@ mod tests {
         view.overlay = Some(OverlayState {
             title: "t".to_owned(),
             lines: Vec::new(),
+            lines_offset: 0,
             scroll: 0,
             footer: "f".to_owned(),
             selected_line: None,
@@ -4221,5 +4288,109 @@ mod tests {
             ),
             Some(2)
         );
+    }
+
+    #[test]
+    fn fold_plan_and_windowed_line_numbers_blame_and_overlay_render_accurately() {
+        let diff_text = concat!(
+            "diff --git a/first.rs b/first.rs\n",
+            "--- a/first.rs\n",
+            "+++ b/first.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old1\n",
+            "+new1\n",
+            "diff --git a/second.rs b/second.rs\n",
+            "--- a/second.rs\n",
+            "+++ b/second.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old2\n",
+            "+new2"
+        );
+        let doc = Document::plain(diff_text);
+        let files = diff_files(diff_text, None);
+        let mut collapsed = std::collections::HashSet::new();
+        collapsed.insert(0usize);
+        let fold = Arc::new(build_fold_plan(&doc.lines, &files, &collapsed));
+
+        let folded_rows = render_frame(
+            &doc,
+            &ViewState {
+                width: 40,
+                height: 4,
+                color: false,
+                fold_plan: Some(Arc::clone(&fold)),
+                show_line_numbers: true,
+                gutter_max_line: Some(12345),
+                line_numbers_offset: 1,
+                line_numbers: Some(vec![Some(7), Some(8)]),
+                ..diff_view()
+            },
+        );
+        assert!(folded_rows[0].starts_with("      ▸ first.rs"), "{:?}", folded_rows[0]);
+        assert!(folded_rows[1].starts_with("    7 diff --git a/second.rs"), "{:?}", folded_rows[1]);
+        assert!(folded_rows[2].starts_with("    8 --- a/second.rs"), "{:?}", folded_rows[2]);
+
+        let unfolded_rows = render_frame(
+            &doc,
+            &ViewState {
+                width: 40,
+                height: 4,
+                color: false,
+                fold_plan: None,
+                ..diff_view()
+            },
+        );
+        assert!(unfolded_rows[0].starts_with("diff --git a/first.rs"));
+        assert_ne!(folded_rows[0], unfolded_rows[0]);
+
+        // Windowed BlameView and windowed OverlayState slice at non-zero offsets.
+        let now_ms = 1_700_000_000_000i64;
+        let commit = BlameLine {
+            commit: "b".repeat(40),
+            author: "Dana".to_owned(),
+            time: now_ms / 1000 - 86_400,
+            text: String::new(),
+            url: None,
+        };
+        let windowed_blame = render_frame(
+            &Document::plain("l0\nl1\nl2\nl3"),
+            &ViewState {
+                top: 2,
+                width: 50,
+                height: 3,
+                color: false,
+                blame: Some(BlameView {
+                    lines: vec![Some(commit)],
+                    offset: 2,
+                    now: now_ms,
+                }),
+                ..base_view()
+            },
+        );
+        assert!(windowed_blame[0].contains("1d Dana"), "{:?}", windowed_blame[0]);
+        assert!(!windowed_blame[1].contains("Dana"), "{:?}", windowed_blame[1]);
+
+        let windowed_overlay = OverlayState {
+            title: "FILES".to_owned(),
+            lines: vec![Line::plain("entry-10"), Line::plain("entry-11")],
+            lines_offset: 10,
+            scroll: 10,
+            footer: "esc".to_owned(),
+            selected_line: Some(11),
+            source_view: false,
+        };
+        let ov_rows = render_frame(
+            &Document::plain("bg"),
+            &ViewState {
+                width: 40,
+                height: 10,
+                color: false,
+                overlay: Some(windowed_overlay),
+                ..base_view()
+            },
+        );
+        let joined = ov_rows.join("\n");
+        assert!(joined.contains("entry-10"));
+        assert!(joined.contains("entry-11"));
     }
 }

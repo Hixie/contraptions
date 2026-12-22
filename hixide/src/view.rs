@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -10,8 +9,8 @@ use crate::commitmsg::{find_commit_headers, real_git};
 use crate::decoder::{DecodedLanguageSource, UTF8_BOM, has_utf8_bom_bytes};
 use crate::diff::{DiffLine, DiffModel, detect_diff, parse_diff};
 use crate::diffdoc::{
-    BuiltDiffDocument, DiffFileLanguages, ParseJob, PendingParses, RealWorkspace, WorkspaceCache,
-    build_diff_document_with_options, diff_languages, real_workspace,
+    BuiltDiffDocument, DeferredSectionHighlighter, DiffFileLanguages, PendingParses, RealWorkspace,
+    WorkspaceCache, build_diff_document_with_options, diff_languages, real_workspace,
 };
 use crate::diffedit::diff_source;
 use crate::editsource::{EditableSource, FileSourceOptions, file_source, readonly_source};
@@ -170,13 +169,13 @@ pub struct BuiltView {
     pub edit_source: Box<dyn EditableSource>,
 }
 
-/// Parsed document, lazy semantic factory, editable source, and deferred whole-file parse jobs
+/// Parsed document, lazy semantic factory, editable source, and deferred background highlighter
 /// produced by [`build_prepared_view`].
 pub struct PreparedView {
     pub doc: Document,
     pub semantics: SemanticsFactory,
     pub edit_source: Box<dyn EditableSource>,
-    pub parses: Vec<ParseJob>,
+    pub section_highlighter: Option<Arc<DeferredSectionHighlighter>>,
     pub parses_ended: Box<dyn FnOnce() + Send>,
 }
 
@@ -248,13 +247,15 @@ where
             print_result_lines(out, lines, line_count, color, options.line_numbers)
         }
         LoadedViewInput::Bytes(buffered) => {
-            let raw_bytes = buffered.bytes.clone();
+            let had_utf8_bom = has_utf8_bom_bytes(&buffered.bytes);
+            let raw_bytes = (!interactive && !options.rendered && !color && !options.line_numbers)
+                .then(|| buffered.bytes.clone());
             let lines_only = !interactive && !options.rendered;
             let PreparedView {
                 doc,
                 semantics,
                 edit_source,
-                parses,
+                section_highlighter,
                 parses_ended,
             } = build_prepared_view_internal(
                 buffered,
@@ -289,7 +290,7 @@ where
                             view_mode: options.rendered.then_some(ViewMode::Rendered),
                             now: None,
                         },
-                        parses,
+                        section_highlighter,
                         parses_ended: Some(parses_ended),
                     },
                     sem,
@@ -307,13 +308,17 @@ where
             let showing_unrendered = rendered_doc.is_none();
             let shown = rendered_doc.as_ref().unwrap_or(&doc);
 
-            if showing_unrendered && !color && !options.line_numbers {
-                let _ = write_bytes_catching_epipe(out, &raw_bytes)?;
+            if showing_unrendered
+                && !color
+                && !options.line_numbers
+                && let Some(ref raw) = raw_bytes
+            {
+                let _ = write_bytes_catching_epipe(out, raw)?;
                 flush_catching_epipe(out)?;
                 return Ok(());
             }
             if showing_unrendered
-                && has_utf8_bom_bytes(&raw_bytes)
+                && had_utf8_bom
                 && !write_bytes_catching_epipe(out, &UTF8_BOM)?
             {
                 return Ok(());
@@ -407,25 +412,27 @@ fn build_prepared_view_internal(
         semantics,
         edit_source,
     } = built_view(&selected, pending.as_ref(), lines_only, color)?;
-    let parses = pending.as_ref().map_or_else(Vec::new, PendingParses::take);
+    let section_highlighter = pending
+        .as_ref()
+        .and_then(PendingParses::take_bound_section_highlighter);
     let pending_for_end = pending;
     let parses_ended: Box<dyn FnOnce() + Send> = Box::new(move || {
         if let Some(p) = pending_for_end {
-            p.keep_only(&HashSet::new());
+            p.settle();
         }
     });
     Ok(PreparedView {
         doc,
         semantics,
         edit_source,
-        parses,
+        section_highlighter,
         parses_ended,
     })
 }
 
 enum SelectedMode {
     Diff {
-        model: DiffModel,
+        model: Arc<DiffModel>,
         ws: RealWorkspace,
         file_languages: Vec<DiffFileLanguages>,
     },
@@ -435,7 +442,7 @@ enum SelectedMode {
 }
 
 struct ViewSelection {
-    loaded: BufferedViewInput,
+    extent: RenderInputExtent,
     decoded: DecodedLanguageSource,
     text: String,
     file: Option<String>,
@@ -450,6 +457,7 @@ fn select_view(
     selection: &SourceSelection,
 ) -> Result<ViewSelection, ViewError> {
     let loaded = input.into_buffered();
+    let extent = loaded.extent;
     let source_selected = selection.language.is_some() || selection.file_name.is_some();
     validate_source_selection(file, force_diff, source_selected)?;
 
@@ -462,7 +470,7 @@ fn select_view(
         .clone()
         .or_else(|| loaded.language.clone());
 
-    let (selected_language, decoded) = match selected_decoder {
+    let (selected_language, mut decoded) = match selected_decoder {
         None => decode_language_input(
             file_name.as_deref(),
             &loaded.bytes,
@@ -475,8 +483,9 @@ fn select_view(
             (decoder_lang, source)
         }
     };
+    drop(loaded);
 
-    let text = decoded.text.clone();
+    let text = std::mem::take(&mut decoded.text);
     let detect_content = force_diff != Some(false)
         && !source_selected
         && selected_language.input_kind() == LanguageInputKind::Text;
@@ -501,7 +510,7 @@ fn select_view(
         let ws = real_workspace(safe_cwd());
         let file_languages = diff_languages(&text, &diff_model, &ws);
         SelectedMode::Diff {
-            model: diff_model,
+            model: Arc::new(diff_model),
             ws,
             file_languages,
         }
@@ -511,7 +520,7 @@ fn select_view(
     };
 
     Ok(ViewSelection {
-        loaded,
+        extent,
         decoded,
         text,
         file: file.map(str::to_owned),
@@ -535,6 +544,9 @@ fn built_view(
             ws,
             file_languages,
         } => {
+            if let Some(pend) = pending {
+                pend.set_shared_model(Arc::clone(model));
+            }
             let cache = WorkspaceCache::new();
             let BuiltDiffDocument { doc, maps, edit } = build_diff_document_with_options(
                 &selected.text,
@@ -547,14 +559,17 @@ fn built_view(
             )
             .map_err(ViewError::new)?;
 
-            let sem_text = selected.text.clone();
+            let sem_text: Arc<str> = edit
+                .source_text
+                .clone()
+                .unwrap_or_else(|| Arc::from(selected.text.as_str()));
             let sem_maps = Arc::clone(&maps);
             let sem_cwd = cwd_str;
             let semantics: SemanticsFactory = Box::new(move || {
                 let root_langs = sem_maps.root_files_with_languages().to_vec();
                 let offset_map: Arc<dyn DiffOffsetMap> = sem_maps.clone();
                 diff_semantics_for(
-                    &sem_text,
+                    Arc::clone(&sem_text),
                     offset_map,
                     &root_langs,
                     &SemanticsOptions {
@@ -581,7 +596,7 @@ fn built_view(
         SelectedMode::Source { language } => {
             let doc = if lines_only && language.default_view_mode() != ViewMode::Rendered {
                 if !color {
-                    Document::plain(&selected.text)
+                    Document::plain(selected.text.as_str())
                 } else {
                     let lines = language.highlight_lines(
                         &selected.text,
@@ -589,7 +604,7 @@ fn built_view(
                         false,
                     );
                     Document {
-                        text: selected.text.clone(),
+                        text: Arc::from(selected.text.as_str()),
                         lines,
                         structure: Vec::new(),
                         flat_structure: Vec::new(),
@@ -601,7 +616,7 @@ fn built_view(
             };
 
             let sem_lang = Arc::clone(language);
-            let sem_text = selected.text.clone();
+            let sem_text = Arc::clone(&doc.text);
             let sem_file_name = selected.file_name.clone();
             let sem_cwd = cwd_str;
             let semantics: SemanticsFactory = Box::new(move || {
@@ -621,7 +636,7 @@ fn built_view(
                     Some(Arc::clone(language)),
                     FileSourceOptions {
                         encode: Some(Arc::new(move |text: &str| decoded_for_encode.encode(text))),
-                        render_extent: Some(selected.loaded.extent),
+                        render_extent: Some(selected.extent),
                     },
                 )
             } else {
@@ -629,7 +644,7 @@ fn built_view(
                     "This view is of a pipe — there is no underlying file to edit.",
                     Some(Arc::clone(language)),
                     selected.file_name.clone(),
-                    Some(selected.loaded.extent),
+                    Some(selected.extent),
                 )
             };
 
@@ -686,43 +701,75 @@ fn commit_author_header_re() -> &'static Regex {
 /// Recognize standard `git show`, `git log`, and `git format-patch` commit output, including
 /// empty commits with no message body or file hunks.
 pub fn looks_like_commit_output(text: &str) -> bool {
-    let lines: Vec<&str> = text
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect();
-    let Some(first) = lines.iter().position(|line| !line.trim().is_empty()) else {
-        return false;
-    };
-    let commits = find_commit_headers(&lines);
-    let Some(commit) = commits.into_iter().find(|candidate| candidate.line == first) else {
+    let mut raw_lines = text.split('\n');
+    let mut offset = 0usize;
+    let mut first = None;
+    for raw_line in raw_lines.by_ref() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if !line.trim().is_empty() {
+            first = Some((line, offset + raw_line.len()));
+            break;
+        }
+        offset += raw_line.len() + 1;
+    }
+    let Some((first_line, after_first)) = first else {
         return false;
     };
 
-    let from_prefix = format!("From {} ", commit.sha);
-    if lines[first].starts_with(&from_prefix) {
-        let Some(rel_sep) = lines[first + 1..].iter().position(|line| line.is_empty()) else {
+    let has_four_hex = |slice: Option<&[u8]>| -> bool {
+        slice.is_some_and(|bytes| {
+            bytes.len() == 4 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    };
+
+    if first_line.starts_with("commit ") || first_line.starts_with("From ") {
+        let hex_start = if first_line.starts_with("commit ") { 7 } else { 5 };
+        if !has_four_hex(first_line.as_bytes().get(hex_start..hex_start + 4)) {
+            return false;
+        }
+        let mut header_para = Vec::with_capacity(8);
+        header_para.push(first_line);
+        let mut found_sep = false;
+        for raw_line in raw_lines {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() {
+                header_para.push("");
+                found_sep = true;
+                break;
+            }
+            header_para.push(line);
+        }
+        if !found_sep {
+            return false;
+        }
+        let commits = find_commit_headers(&header_para);
+        let Some(commit) = commits.into_iter().find(|candidate| candidate.line == 0) else {
             return false;
         };
-        let headers = &lines[first + 1..first + 1 + rel_sep];
-        return headers.iter().any(|l| email_from_header_re().is_match(l))
-            && headers.iter().any(|l| email_date_header_re().is_match(l))
-            && headers.iter().any(|l| email_subject_header_re().is_match(l));
-    }
-
-    let commit_prefix = format!("commit {}", commit.sha);
-    if !lines[first].starts_with(&commit_prefix) {
-        return lines[first + 1..]
+        let headers = &header_para[1..header_para.len() - 1];
+        let from_prefix = format!("From {} ", commit.sha);
+        if first_line.starts_with(&from_prefix) {
+            return headers.iter().any(|l| email_from_header_re().is_match(l))
+                && headers.iter().any(|l| email_date_header_re().is_match(l))
+                && headers.iter().any(|l| email_subject_header_re().is_match(l));
+        }
+        let commit_prefix = format!("commit {}", commit.sha);
+        if !first_line.starts_with(&commit_prefix) {
+            return false;
+        }
+        return headers
             .iter()
-            .any(|line| line.starts_with("diff --git "));
+            .any(|line| commit_author_header_re().is_match(line));
     }
 
-    let Some(rel_sep) = lines[first + 1..].iter().position(|line| line.is_empty()) else {
+    if !has_four_hex(first_line.as_bytes().get(0..4)) {
         return false;
-    };
-    let headers = &lines[first + 1..first + 1 + rel_sep];
-    headers
-        .iter()
-        .any(|line| commit_author_header_re().is_match(line))
+    }
+    let commits = find_commit_headers(&[first_line]);
+    if !commits.iter().any(|candidate| candidate.line == 0) {
+        return false;
+    }
+    text[after_first..].contains("\ndiff --git ")
 }
 
 fn safe_cwd() -> PathBuf {
@@ -1001,7 +1048,7 @@ mod tests {
         let bom_diff =
             build_view(with_bom, None, None, SourceSelection::default()).expect("bom diff");
         assert!(bom_diff.edit_source.is_diff());
-        assert_eq!(bom_diff.doc.text, DIFF);
+        assert_eq!(&*bom_diff.doc.text, DIFF);
 
         let forced_no_diff =
             build_view(DIFF, None, Some(false), SourceSelection::default()).expect("no-diff");
@@ -1221,17 +1268,128 @@ mod tests {
             "diff --git a/{big_file} b/{big_file}\n--- a/{big_file}\n+++ b/{big_file}\n@@ -1 +1 @@\n-// old\n+{first_line}\n"
         );
 
-        let deferred =
+        let mut deferred =
             build_prepared_view(&diff, None, None, SourceSelection::default(), true).unwrap();
-        assert!(!deferred.parses.is_empty(), "expected deferred parse job");
+        let highlighter = deferred
+            .section_highlighter
+            .as_ref()
+            .expect("expected deferred section highlighter");
+        assert_eq!(highlighter.pending_file_count(), 1);
 
-        for job in &deferred.parses {
-            job.finish(job.compute()).unwrap();
-        }
+        // Rendering before background completion keeps off-budget and large-file sections deferred
+        // instead of synchronously parsing them on the startup path, and renders/preserves them
+        // once background highlighting completes and `parses_ended` settles `PendingParses`.
+        let pad_count = (crate::diffdoc::IN_PLACE_PARSE_BUDGET / 1024) + 4;
+        let pad_hunk: String = format!("+{}\n", "p".repeat(1023)).repeat(pad_count);
+        let md_diff = format!(
+            concat!(
+                "diff --git a/README.md b/README.md\n",
+                "--- a/README.md\n",
+                "+++ b/README.md\n",
+                "@@ -1 +1 @@\n",
+                "-old\n",
+                "+**bold**\n",
+                "diff --git a/pad.txt b/pad.txt\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/pad.txt\n",
+                "@@ -0,0 +1,{pad_count} @@\n",
+                "{pad_hunk}",
+                "diff --git a/LATE.md b/LATE.md\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/LATE.md\n",
+                "@@ -0,0 +1 @@\n",
+                "+**late**\n",
+                "{diff}",
+            ),
+            pad_count = pad_count,
+            pad_hunk = pad_hunk,
+            diff = diff,
+        );
+        let deferred_md =
+            build_prepared_view(&md_diff, None, None, SourceSelection::default(), true).unwrap();
+        let full_sync = build_view(&md_diff, None, None, SourceSelection::default()).unwrap();
+        let sync_rendered = full_sync
+            .edit_source
+            .render(&full_sync.doc)
+            .unwrap()
+            .expect("sync rendered diff document");
+        let initial_rendered = deferred_md
+            .edit_source
+            .render(&deferred_md.doc)
+            .unwrap()
+            .expect("rendered diff document");
+        assert_eq!(initial_rendered.lines[5].text, "+bold");
+        let late_md_idx = initial_rendered
+            .lines
+            .iter()
+            .position(|l| l.text == "+**late**")
+            .expect("off-budget LATE.md stays unrendered before settle");
+        let last_idx = initial_rendered.lines.len() - 2;
+        assert_eq!(
+            initial_rendered.lines[last_idx].spans,
+            deferred_md.doc.lines[last_idx].spans,
+            "off-budget code section stays deferred while PendingParses is unsettled"
+        );
+        assert!(
+            initial_rendered.structure[3].children[0].children.is_empty(),
+            "off-budget code section AST children stay deferred before settle"
+        );
+        (deferred_md.parses_ended)();
+        let settled_rendered = deferred_md
+            .edit_source
+            .render(&deferred_md.doc)
+            .unwrap()
+            .expect("settled rendered diff document");
+        assert_eq!(settled_rendered.lines[late_md_idx].text, "+late");
+        assert_ne!(
+            initial_rendered.lines[last_idx].spans,
+            settled_rendered.lines[last_idx].spans,
+            "large workspace file highlights once parses_ended settles PendingParses"
+        );
+        assert_eq!(settled_rendered, sync_rendered);
+
+        let completed = highlighter.highlight_section(0, None);
         let colored_rebuilt = deferred.edit_source.parse(&diff, None);
         assert_ne!(deferred.doc.lines, colored_rebuilt.lines);
+        crate::diffdoc::apply_completed_sections(&mut deferred.doc, vec![completed]);
+        assert_eq!(deferred.doc.lines, colored_rebuilt.lines);
         (deferred.parses_ended)();
         let after_release = deferred.edit_source.parse(&diff, None);
         assert_eq!(colored_rebuilt.lines, after_release.lines);
+    }
+
+    #[test]
+    fn looks_like_commit_output_recognizes_commit_email_and_oneline_headers_and_rejects_prose() {
+        let crlf_empty_commit =
+            "\r\n  \r\ncommit a1b2c3d4e5f6\r\nAuthor: Alice <alice@example.com>\r\nDate: Mon\r\n\r\n    Empty commit\r\n";
+        assert!(looks_like_commit_output(crlf_empty_commit));
+
+        let format_patch = "From a1b2c3d4 Mon Sep 17 00:00:00 2001\nFrom: Alice <alice@example.com>\nDate: Mon, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH] Add helper\n\n";
+        assert!(looks_like_commit_output(format_patch));
+
+        let oneline_with_diff = "a1b2c3d4 Add helper\ndiff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        assert!(looks_like_commit_output(oneline_with_diff));
+        let crlf_oneline_with_leading_blanks =
+            "\r\n  \r\na1b2c3d4 Add helper\r\ndiff --git a/src/lib.rs b/src/lib.rs\r\n";
+        assert!(looks_like_commit_output(crlf_oneline_with_leading_blanks));
+
+        // Negative cases: hex-prefixed prose without a diff section, non-hex commit prefix,
+        // unseparated commit header paragraph, and email header missing Subject.
+        assert!(!looks_like_commit_output("a1b2c3d4 Add helper"));
+        assert!(!looks_like_commit_output(
+            "a1b2c3d4 Add helper\nplain notes without diff section\n"
+        ));
+        assert!(!looks_like_commit_output(
+            "commit draft notes\nAuthor: Alice <alice@example.com>\n\n"
+        ));
+        assert!(!looks_like_commit_output(
+            "commit a1b2c3d4e5f6\nAuthor: Alice <alice@example.com>\nDate: Mon"
+        ));
+        assert!(!looks_like_commit_output(
+            "From a1b2c3d4 Mon Sep 17 00:00:00 2001\nFrom: Alice <alice@example.com>\nDate: Mon\n\n"
+        ));
+        assert!(!looks_like_commit_output("   \r\n\t\n"));
     }
 }

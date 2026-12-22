@@ -221,7 +221,7 @@ pub fn markdown_document(text: &str) -> Document {
     let structure = heading_tree(&raw, &line_starts, text.len());
     let flat_structure = flatten_structure(&structure);
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines,
         structure,
         flat_structure,
@@ -479,26 +479,17 @@ impl RichLine {
             return;
         }
         let added_chars = value.chars().count();
-        let candidate = Span {
-            col: self.char_len,
-            text: String::new(),
-            cls: style.cls,
-            bracket_depth: None,
-            exact_definition_name: None,
-            exact_definition_display_name: None,
-            bold: style.bold,
-            italic: style.italic,
-            underline: style.underline,
-            strikethrough: style.strikethrough,
-            href: style.href.clone(),
-        };
         if let Some(last) = self.spans.last_mut()
-            && same_rich_style(last, &candidate)
+            && span_matches_rich_style(last, style)
         {
             last.text.push_str(value);
         } else {
-            let mut span = candidate;
-            span.text = value.to_owned();
+            let mut span = Span::simple(self.char_len, value, style.cls);
+            span.set_bold(style.bold);
+            span.set_italic(style.italic);
+            span.set_underline(style.underline);
+            span.set_strikethrough(style.strikethrough);
+            span.set_href(style.href.clone());
             self.spans.push(span);
         }
         self.text.push_str(value);
@@ -528,11 +519,11 @@ impl RichLine {
                 &span.text,
                 &RichStyle {
                     cls: extra.cls.unwrap_or(span.cls),
-                    bold: extra.bold || span.bold,
-                    italic: extra.italic || span.italic,
-                    underline: extra.underline || span.underline,
-                    strikethrough: extra.strikethrough || span.strikethrough,
-                    href: extra.href.clone().or_else(|| span.href.clone()),
+                    bold: extra.bold || span.bold(),
+                    italic: extra.italic || span.italic(),
+                    underline: extra.underline || span.underline(),
+                    strikethrough: extra.strikethrough || span.strikethrough(),
+                    href: extra.href.clone().or_else(|| span.href().map(str::to_owned)),
                 },
             );
         }
@@ -560,27 +551,22 @@ impl RichLine {
     }
 
     fn into_line(self) -> Line {
-        Line {
-            text: self.text,
-            spans: self.spans,
-            comment_is_code: false,
-            bg: None,
-            rendered_source_hidden: self.source_hidden,
-            continues: self.continues,
-            hang: self.hang,
-            preformatted: self.preformatted,
-            table: None,
-        }
+        let mut line = Line::with_spans(self.text, self.spans);
+        line.rendered_source_hidden = self.source_hidden;
+        line.set_continues(self.continues);
+        line.set_hang(self.hang);
+        line.set_preformatted(self.preformatted);
+        line
     }
 }
 
-fn same_rich_style(a: &Span, b: &Span) -> bool {
+fn span_matches_rich_style(a: &Span, b: &RichStyle) -> bool {
     a.cls == b.cls
-        && a.bold == b.bold
-        && a.italic == b.italic
-        && a.underline == b.underline
-        && a.strikethrough == b.strikethrough
-        && a.href == b.href
+        && a.bold() == b.bold
+        && a.italic() == b.italic
+        && a.underline() == b.underline
+        && a.strikethrough() == b.strikethrough
+        && a.href() == b.href.as_deref()
 }
 
 fn empty_line() -> Line {
@@ -588,10 +574,9 @@ fn empty_line() -> Line {
 }
 
 fn hidden_line() -> Line {
-    Line {
-        rendered_source_hidden: true,
-        ..Line::default()
-    }
+    let mut line = Line::default();
+    line.rendered_source_hidden = true;
+    line
 }
 
 fn single_styled_line(text: &str, cls: TokenClass) -> Line {
@@ -603,7 +588,7 @@ fn single_styled_line(text: &str, cls: TokenClass) -> Line {
 }
 
 fn preformatted_line(mut line: Line) -> Line {
-    line.preformatted = true;
+    line.set_preformatted(true);
     line
 }
 
@@ -1750,18 +1735,18 @@ fn prepend_line(prefix: &str, content: &Line, cls: TokenClass, hang: &str) -> Li
     line.append(prefix, &RichStyle::plain(cls));
     line.append_line(content, &RichStylePatch::default());
     let mut combined_hang = hang.to_owned();
-    if let Some(ref inner_hang) = content.hang {
+    if let Some(inner_hang) = content.hang() {
         combined_hang.push_str(inner_hang);
     }
     line.set_hang(combined_hang);
-    if content.continues {
+    if content.continues() {
         line.mark_continues();
     }
-    if content.preformatted {
+    if content.preformatted() {
         line.mark_preformatted();
     }
     let mut prefixed = line.into_line();
-    prefixed.table = content.table.clone();
+    prefixed.set_table(content.table().cloned());
     prefixed
 }
 
@@ -1775,11 +1760,11 @@ fn split_rich_line(line: &Line, line_count: usize, hard_breaks: &HashSet<usize>)
     for span in &line.spans {
         let style = RichStyle {
             cls: span.cls,
-            bold: span.bold,
-            italic: span.italic,
-            underline: span.underline,
-            strikethrough: span.strikethrough,
-            href: span.href.clone(),
+            bold: span.bold(),
+            italic: span.italic(),
+            underline: span.underline(),
+            strikethrough: span.strikethrough(),
+            href: span.href().map(str::to_owned),
         };
         let parts: Vec<&str> = span.text.split('\n').collect();
         for (i, &part) in parts.iter().enumerate() {
@@ -2435,11 +2420,11 @@ fn render_table_block(source: &[&str], refs: &RefMap) -> Vec<Line> {
         .map(|(index, _)| {
             if index == 1 {
                 let mut line = preformatted_line(render_table_divider(&widths));
-                line.table = Some(TableRow {
+                line.set_table(Some(TableRow {
                     cells: None,
                     align: align.clone(),
                     header: false,
-                });
+                }));
                 line
             } else {
                 let mut line = preformatted_line(render_table_row(
@@ -2448,11 +2433,11 @@ fn render_table_block(source: &[&str], refs: &RefMap) -> Vec<Line> {
                     &align,
                     index == 0,
                 ));
-                line.table = Some(TableRow {
+                line.set_table(Some(TableRow {
                     cells: Some(rich_rows[index].clone()),
                     align: align.clone(),
                     header: index == 0,
-                });
+                }));
                 line
             }
         })
@@ -3772,19 +3757,19 @@ mod tests {
                 "",
             ]
         );
-        assert!(lines[0].spans.iter().any(|s| s.bold));
+        assert!(lines[0].spans.iter().any(Span::bold));
         assert!(lines[0].rendered_source_hidden);
-        assert!(lines[2].spans.iter().any(|s| s.italic));
+        assert!(lines[2].spans.iter().any(Span::italic));
         assert!(
             lines[2]
                 .spans
                 .iter()
-                .any(|s| s.underline && s.href.as_deref() == Some("https://example.com"))
+                .any(|s| s.underline() && s.href() == Some("https://example.com"))
         );
-        assert!(lines[6].preformatted);
-        assert!(lines[6].table.as_ref().is_some_and(|t| t.header));
-        assert!(lines[7].table.as_ref().is_some_and(|t| t.cells.is_none()));
-        assert!(lines[11].preformatted);
+        assert!(lines[6].preformatted());
+        assert!(lines[6].table().is_some_and(|t| t.header));
+        assert!(lines[7].table().is_some_and(|t| t.cells.is_none()));
+        assert!(lines[11].preformatted());
     }
 
     #[test]
@@ -3840,15 +3825,15 @@ mod tests {
             lines[1]
                 .spans
                 .iter()
-                .any(|s| s.underline && s.href.as_deref() == Some("https://example.com"))
+                .any(|s| s.underline() && s.href() == Some("https://example.com"))
         );
-        assert!(lines[8].spans.iter().any(|s| s.strikethrough));
+        assert!(lines[8].spans.iter().any(Span::strikethrough));
         assert!(
             lines[8]
                 .spans
                 .iter()
                 .any(|s| s.text == "https://example.org/x"
-                    && s.href.as_deref() == Some("https://example.org/x"))
+                    && s.href() == Some("https://example.org/x"))
         );
         assert!(lines[9].rendered_source_hidden);
         assert!(lines[10].rendered_source_hidden);
@@ -3860,14 +3845,14 @@ mod tests {
             soft_hard
                 .iter()
                 .take(3)
-                .map(|l| (l.text.as_str(), l.continues))
+                .map(|l| (l.text.as_str(), l.continues()))
                 .collect::<Vec<_>>(),
             vec![("one", false), ("two", true), ("three", false)]
         );
         assert_eq!(
             soft_hard[4..8]
                 .iter()
-                .map(|l| (l.text.as_str(), l.hang.as_deref(), l.continues))
+                .map(|l| (l.text.as_str(), l.hang(), l.continues()))
                 .collect::<Vec<_>>(),
             vec![
                 ("• first", Some("  "), false),
@@ -3889,16 +3874,16 @@ mod tests {
         assert_eq!(balanced_doc.lines.len(), 1);
         let balanced_rendered = render_markdown_lines(&balanced);
         assert_eq!(balanced_rendered[0].text, balanced);
-        assert!(balanced_rendered[0].spans.iter().all(|s| s.href.is_none()));
+        assert!(balanced_rendered[0].spans.iter().all(|s| s.href().is_none()));
 
         let unclosed_chain = format!("{}](https://example.com)", "[a ".repeat(60));
         let chain_doc = markdown_document(&unclosed_chain);
         assert_eq!(chain_doc.lines.len(), 1);
         let chain_rendered = render_markdown_lines(&unclosed_chain);
         assert_eq!(chain_rendered[0].text, format!("{}a ", "[a ".repeat(59)));
-        assert_eq!(chain_rendered[0].spans[0].href, None);
+        assert_eq!(chain_rendered[0].spans[0].href(), None);
         assert_eq!(
-            chain_rendered[0].spans[1].href.as_deref(),
+            chain_rendered[0].spans[1].href(),
             Some("https://example.com")
         );
 
@@ -3909,19 +3894,19 @@ mod tests {
             code_line
                 .spans
                 .iter()
-                .all(|s| s.href.as_deref() == Some("https://outer"))
+                .all(|s| s.href() == Some("https://outer"))
         );
 
         let nested_inline_links = "[outer [inner](https://inner)](https://outer)";
         let nested_line = &render_markdown_lines(nested_inline_links)[0];
         assert_eq!(nested_line.text, "[outer inner](https://outer)");
         assert_eq!(nested_line.spans[0].text, "[outer ");
-        assert_eq!(nested_line.spans[0].href, None);
+        assert_eq!(nested_line.spans[0].href(), None);
         assert!(
             nested_line
                 .spans
                 .iter()
-                .any(|s| s.text == "inner" && s.href.as_deref() == Some("https://inner"))
+                .any(|s| s.text == "inner" && s.href() == Some("https://inner"))
         );
 
         let ref_cases = [
@@ -3940,21 +3925,21 @@ mod tests {
             ref_lines[2]
                 .spans
                 .iter()
-                .any(|s| s.text == "collapsed" && s.href.as_deref() == Some("https://ref.example"))
+                .any(|s| s.text == "collapsed" && s.href() == Some("https://ref.example"))
         );
         assert!(
             ref_lines[2]
                 .spans
                 .iter()
-                .any(|s| s.text == "logo" && s.href.as_deref() == Some("https://outer"))
+                .any(|s| s.text == "logo" && s.href() == Some("https://outer"))
         );
         assert_eq!(ref_lines[3].text, "[outer ref](https://outer)");
-        assert_eq!(ref_lines[3].spans[0].href, None);
+        assert_eq!(ref_lines[3].spans[0].href(), None);
         assert!(
             ref_lines[3]
                 .spans
                 .iter()
-                .any(|s| s.text == "ref" && s.href.as_deref() == Some("https://ref.example"))
+                .any(|s| s.text == "ref" && s.href() == Some("https://ref.example"))
         );
     }
 }

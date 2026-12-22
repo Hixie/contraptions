@@ -158,7 +158,7 @@ impl Language for TemplateLanguage {
         let (structure, flat_structure, definitions) =
             reveal(&host_doc, text, &scan.regions, &marks, &hidden, numbers);
         Document {
-            text: text.to_owned(),
+            text: Arc::from(text),
             lines,
             structure,
             flat_structure,

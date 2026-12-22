@@ -181,7 +181,7 @@ pub fn proguard_lines(text: &str) -> Vec<Line> {
 
 pub fn proguard_document(text: &str) -> Document {
     Document {
-        text: text.to_owned(),
+        text: Arc::from(text),
         lines: proguard_lines(text),
         structure: Vec::new(),
         flat_structure: Vec::new(),

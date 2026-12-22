@@ -21,6 +21,97 @@ pub fn line_index_of(line_starts: &[usize], byte_offset: usize) -> usize {
     first_index_at_least(line_starts, byte_offset.saturating_add(1)).saturating_sub(1)
 }
 
+/// Slice the 0-based `idx`-th `\n`-delimited line from `text` using `line_starts`.
+pub fn slice_line<'a>(text: &'a str, line_starts: &[usize], idx: usize) -> Option<&'a str> {
+    let &start = line_starts.get(idx)?;
+    let end = if idx + 1 < line_starts.len() {
+        line_starts[idx + 1] - 1
+    } else {
+        text.len()
+    };
+    Some(&text[start..end])
+}
+
+/// Zero-copy line accessor over `'\n'`-delimited `text` and its `compute_line_starts` table.
+#[derive(Debug, Clone, Copy)]
+pub struct LineSlice<'a> {
+    text: &'a str,
+    line_starts: &'a [usize],
+}
+
+impl<'a> LineSlice<'a> {
+    pub fn new(text: &'a str, line_starts: &'a [usize]) -> Self {
+        Self { text, line_starts }
+    }
+
+    pub fn text(&self) -> &'a str {
+        self.text
+    }
+
+    pub fn line_starts(&self) -> &'a [usize] {
+        self.line_starts
+    }
+
+    pub fn len(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.line_starts.is_empty()
+    }
+
+    pub fn get(&self, idx: usize) -> Option<&'a str> {
+        slice_line(self.text, self.line_starts, idx)
+    }
+
+    pub fn line(&self, idx: usize) -> &'a str {
+        self.get(idx).unwrap_or("")
+    }
+}
+
+/// Compare two string slices by checking pointer and length equality before comparing bytes.
+#[inline]
+pub(crate) fn same_str(a: &str, b: &str) -> bool {
+    (std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len()) || a == b
+}
+
+/// Whether `lines` joined by `'\n'` equals `text`, checking the total byte length first.
+pub fn lines_equal_text(lines: &[String], text: &str) -> bool {
+    let Some((first, rest)) = lines.split_first() else {
+        return text.is_empty();
+    };
+    let mut total_len = first.len();
+    for line in rest {
+        let Some(next) = total_len
+            .checked_add(1)
+            .and_then(|n| n.checked_add(line.len()))
+        else {
+            return false;
+        };
+        total_len = next;
+    }
+    if total_len != text.len() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    if &bytes[..first.len()] != first.as_bytes() {
+        return false;
+    }
+    let mut pos = first.len();
+    for line in rest {
+        if bytes[pos] != b'\n' {
+            return false;
+        }
+        pos += 1;
+        let end = pos + line.len();
+        if &bytes[pos..end] != line.as_bytes() {
+            return false;
+        }
+        pos = end;
+    }
+    true
+}
+
 /// Fast O(log N) converter from `(line, byte_offset)` to 0-based `char` column on `line`,
 /// even for megabyte single-line inputs.
 #[derive(Debug, Clone)]
@@ -88,6 +179,75 @@ mod tests {
     }
 
     #[test]
+    fn line_slice_preserves_cr_and_matches_split_newline() {
+        let empty_slice = LineSlice::new("", &[]);
+        assert!(empty_slice.is_empty());
+        assert_eq!(empty_slice.len(), 0);
+        assert_eq!(empty_slice.get(0), None);
+        assert_eq!(empty_slice.line(0), "");
+
+        let samples = [
+            "",
+            "single",
+            "alpha\nbeta\ngamma",
+            "alpha\nbeta\n",
+            "\n\n",
+            "ab\r\ncd\r\nef",
+            "aé中🦀\nxyz\r\n",
+        ];
+        for sample in samples {
+            let starts = compute_line_starts(sample);
+            let slice = LineSlice::new(sample, &starts);
+            assert!(!slice.is_empty());
+            assert_eq!(slice.text(), sample);
+            assert_eq!(slice.line_starts(), starts.as_slice());
+            let expected: Vec<&str> = sample.split('\n').collect();
+            assert_eq!(slice.len(), expected.len());
+            for (idx, &exp) in expected.iter().enumerate() {
+                assert_eq!(slice.get(idx), Some(exp));
+                assert_eq!(slice.line(idx), exp);
+            }
+            assert_eq!(slice.get(expected.len()), None);
+            assert_eq!(slice.line(expected.len()), "");
+        }
+
+        let crlf = "ab\r\ncd\r\n";
+        let crlf_starts = compute_line_starts(crlf);
+        let crlf_slice = LineSlice::new(crlf, &crlf_starts);
+        assert_eq!(crlf_slice.get(0), Some("ab\r"));
+        assert_ne!(crlf_slice.get(0), Some("ab"));
+        assert_eq!(crlf_slice.get(1), Some("cd\r"));
+        assert_eq!(crlf_slice.get(2), Some(""));
+    }
+
+    #[test]
+    fn lines_equal_text_compares_without_joining_and_detects_mismatches() {
+        let owned = |parts: &[&str]| -> Vec<String> {
+            parts.iter().map(|&s| s.to_owned()).collect()
+        };
+
+        assert!(lines_equal_text(&[], ""));
+        assert!(!lines_equal_text(&[], "a"));
+        assert!(!lines_equal_text(&[], "\n"));
+
+        assert!(lines_equal_text(&owned(&[""]), ""));
+        assert!(!lines_equal_text(&owned(&[""]), "\n"));
+        assert!(!lines_equal_text(&owned(&["", ""]), ""));
+        assert!(lines_equal_text(&owned(&["", ""]), "\n"));
+
+        let three = owned(&["alpha", "beta", "gamma"]);
+        assert!(lines_equal_text(&three, "alpha\nbeta\ngamma"));
+        assert!(!lines_equal_text(&three, "alpha\nbeta\ngamma\n"));
+        assert!(!lines_equal_text(&three, "alpha\nbetX\ngamma"));
+        assert!(!lines_equal_text(&three, "alphaXbeta\ngamma"));
+        assert!(!lines_equal_text(&three, "alpha\nbetaXgamma"));
+
+        let crlf = owned(&["ab\r", "cd\r", ""]);
+        assert!(lines_equal_text(&crlf, "ab\r\ncd\r\n"));
+        assert!(!lines_equal_text(&crlf, "ab\ncd\n"));
+    }
+
+    #[test]
     fn code_point_columns_count_multibyte_scalars_and_clamp_before_line_start() {
         let text = "aé中🦀\nxyz";
         let starts = compute_line_starts(text);
@@ -106,5 +266,22 @@ mod tests {
         assert_eq!(cols.column_of(1, 0), 0);
         assert_eq!(cols.column_of(1, 11), 0);
         assert_eq!(cols.column_of(1, 13), 2);
+    }
+
+    #[test]
+    fn same_str_checks_pointer_and_length_before_bytes() {
+        let buf = String::from("abcdef");
+        assert!(same_str(&buf, &buf));
+        assert!(same_str(&buf[1..4], &buf[1..4]));
+        assert!(!same_str(&buf[..3], &buf[..4]));
+
+        let separate_equal = String::from("abcdef");
+        assert!(!std::ptr::eq(buf.as_ptr(), separate_equal.as_ptr()));
+        assert!(same_str(&buf, &separate_equal));
+
+        let separate_diff = String::from("abcdeg");
+        assert!(!same_str(&buf, &separate_diff));
+        assert!(same_str("", ""));
+        assert!(!same_str("", "a"));
     }
 }
