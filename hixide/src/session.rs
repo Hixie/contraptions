@@ -1088,14 +1088,7 @@ impl Session {
                 } else {
                     self.clamp_scroll();
                 }
-                if !self.query.is_empty() {
-                    self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
-                    self.current_match = clamp(
-                        self.current_match,
-                        0,
-                        self.matches.len().saturating_sub(1),
-                    );
-                }
+                self.refind_matches();
             }
         }
         self.source_doc_version += 1;
@@ -1172,14 +1165,7 @@ impl Session {
             self.left = 0;
             self.clamp_scroll();
         }
-        if !self.query.is_empty() {
-            self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
-            self.current_match = clamp(
-                self.current_match,
-                0,
-                self.matches.len().saturating_sub(1),
-            );
-        }
+        self.refind_matches();
         if announce {
             let label = match self.view_mode {
                 ViewMode::Source => "source",
@@ -2883,8 +2869,20 @@ impl Session {
         })
     }
 
+    /// Recompute the matches of a nonempty query. The new current match is the first one
+    /// that ends after the start of the previous current match, wrapping to the first.
+    fn refind_matches(&mut self) {
+        if self.query.is_empty() {
+            return;
+        }
+        let at = self.matches.get(self.current_match).map_or((0, 0), |m| (m.line, m.start));
+        self.matches = Arc::new(find_matches(&self.current_doc, &self.query, self.display_mode));
+        let next = self.matches.partition_point(|m| (m.line, m.end) <= at);
+        self.current_match = if next < self.matches.len() { next } else { 0 };
+    }
+
     fn run_search(&mut self, jump_forward: bool) {
-        self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
+        self.matches = Arc::new(find_matches(&self.current_doc, &self.query, self.display_mode));
         self.select_match_from_viewport(jump_forward);
     }
 
@@ -2928,7 +2926,7 @@ impl Session {
     }
 
     fn refresh_search_matches(&mut self) {
-        self.matches = Arc::new(find_matches(&self.current_doc, &self.query));
+        self.matches = Arc::new(find_matches(&self.current_doc, &self.query, self.display_mode));
         if self.matches.is_empty() {
             self.current_match = 0;
             return;
@@ -3384,6 +3382,7 @@ impl Session {
             .position(|&m| m == self.display_mode)
             .unwrap_or(0);
         self.display_mode = DISPLAY_MODES[(pos + 1) % DISPLAY_MODES.len()];
+        self.refind_matches();
         let fold = self.fold_plan();
         let display_col = fold
             .line(&self.current_doc.lines, anchor.folded_line)
@@ -3659,6 +3658,7 @@ impl Session {
             .iter()
             .any(|line| !draws_as_pictures(&line.text, self.display_mode));
         self.display_mode = DisplayMode::Pictures;
+        self.refind_matches();
         if anchor.is_some()
             && let Some(top_line) = self.current_doc.lines.get(top_doc)
         {
@@ -10834,6 +10834,77 @@ diff --git a/second_mod.rs b/second_mod.rs
         assert!(s.query.is_empty());
         assert!(s.matches.is_empty());
         assert!(s.view().message.is_empty());
+    }
+
+    #[test]
+    fn search_follows_the_characters_drawn_in_each_display_mode_and_for_editing() {
+        let text = "N\x08NA\x08AM\x08ME\x08E\n\x1b[1mNAME\x1b[0m\nname";
+        let dir = TempGuard(temp_dir("search-display-mode"));
+        let path = dir.0.join("man.txt");
+        fs::write(&path, text).expect("write man.txt");
+        let src = file_source(
+            path.to_string_lossy().into_owned(),
+            None,
+            FileSourceOptions::default(),
+        );
+        let doc = parse_plain(text);
+        let mut s = Session::new(doc, SessionOptions::default(), 60, 12, None, Some(src), None);
+        let spans = |s: &Session| -> Vec<(usize, usize, usize)> {
+            s.matches.iter().map(|m| (m.line, m.start, m.end)).collect()
+        };
+        let current = |s: &Session| s.matches[s.current_match].line;
+        let all = vec![(0, 0, 12), (1, 4, 8), (2, 0, 4)];
+        let unstruck = vec![(1, 4, 8), (2, 0, 4)];
+
+        press(&mut s, &["/"]);
+        type_chars(&mut s, "name");
+        press(&mut s, &["enter", "n"]);
+        assert_eq!(spans(&s), all);
+        assert_eq!(current(&s), 1);
+
+        // Hidden mode does not draw the overstruck word, so the first line stops matching,
+        // and the current match stays on the same occurrence.
+        press(&mut s, &["c"]);
+        assert_eq!(s.display_mode, DisplayMode::Hidden);
+        assert_eq!(spans(&s), unstruck);
+        assert_eq!(current(&s), 1);
+        press(&mut s, &["c", "c"]);
+        assert_eq!(s.display_mode, DisplayMode::Ansi);
+        assert_eq!(spans(&s), all);
+        assert_eq!(current(&s), 1);
+
+        // A current match that stops matching moves to the next match.
+        press(&mut s, &["N"]);
+        assert_eq!(current(&s), 0);
+        press(&mut s, &["c"]);
+        assert_eq!(current(&s), 1);
+        press(&mut s, &["c", "c", "N"]);
+        assert_eq!(current(&s), 0);
+
+        // Editing shows control pictures, so search matches only the source text.
+        press(&mut s, &["e"]);
+        assert_eq!(s.display_mode, DisplayMode::Pictures);
+        assert_eq!(spans(&s), unstruck);
+        assert_eq!(current(&s), 1);
+
+        // An occurrence whose drawn text starts at an earlier source column stays current.
+        let doc = parse_plain("x\x08name\nname");
+        let mut s = Session::new(doc, SessionOptions::default(), 60, 12, None, None, None);
+        press(&mut s, &["/"]);
+        type_chars(&mut s, "name");
+        press(&mut s, &["enter"]);
+        assert_eq!(spans(&s), vec![(0, 0, 6), (1, 0, 4)]);
+        assert_eq!(current(&s), 0);
+        press(&mut s, &["c"]);
+        assert_eq!(s.display_mode, DisplayMode::Hidden);
+        assert_eq!(spans(&s), vec![(0, 2, 6), (1, 0, 4)]);
+        assert_eq!(current(&s), 0);
+        press(&mut s, &["c", "c"]);
+        assert_eq!(s.display_mode, DisplayMode::Ansi);
+        assert_eq!(spans(&s), vec![(0, 0, 6), (1, 0, 4)]);
+        assert_eq!(current(&s), 0);
+        press(&mut s, &["n", "c"]);
+        assert_eq!(current(&s), 1);
     }
 
     #[test]

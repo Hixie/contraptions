@@ -589,6 +589,45 @@ fn visit_code_point_cells(
     true
 }
 
+/// The characters `mode` draws for `text`, each with the source code-point range that
+/// draws it, or `None` when they are the characters of `text` itself.
+///
+/// Escape sequences that `mode` hides are removed, and overstrikes that it draws as one
+/// character are replaced by that character. Every other character is kept as it is.
+pub fn searchable_text(text: &str, mode: DisplayMode) -> Option<(String, Vec<CharRange>)> {
+    let interprets = |b: &u8| *b == 0x1b || (mode == DisplayMode::Ansi && *b == 0x08);
+    if mode == DisplayMode::Pictures || !text.as_bytes().iter().any(interprets) {
+        return None;
+    }
+    let mut shown = String::with_capacity(text.len());
+    let mut sources = Vec::with_capacity(text.len());
+    let mut byte = 0usize;
+    let mut col = 0usize;
+    visit_code_point_cells(
+        text,
+        mode,
+        |start, end, drawn| {
+            col += cp_len(&text[byte..start]);
+            let first = col;
+            col += cp_len(&text[start..end]);
+            byte = end;
+            match drawn {
+                Some(d) => {
+                    shown.push_str(d);
+                    sources.push(CharRange { start: first, end: col });
+                }
+                None => {
+                    shown.push_str(&text[start..end]);
+                    sources.extend((first..col).map(|c| CharRange { start: c, end: c + 1 }));
+                }
+            }
+            true
+        },
+        false,
+    );
+    Some((shown, sources))
+}
+
 fn tab_width_at(col: usize) -> usize {
     TAB_STOP - (col % TAB_STOP)
 }

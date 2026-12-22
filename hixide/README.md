@@ -73,6 +73,10 @@ or any file under `src/`, the launcher takes an exclusive lock on
   (`<`/`>`).
 - Git blame column (`b`), line wrapping (`\`), and non-printable display modes
   (`c`).
+- Smartcase search (`/`). The search skips escape sequences that the current
+  non-printable display mode hides, and matches backspace overstrikes that it
+  draws as one character as that character. In ANSI color mode, a word that
+  `man` prints in bold or underline therefore matches as typed.
 - Branch publishing (`P` to push and create a pull request, `L` to land an open
   pull request, `O` for settings).
 

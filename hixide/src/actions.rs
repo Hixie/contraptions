@@ -1,3 +1,4 @@
+use crate::display::{DisplayMode, searchable_text};
 use crate::model::{Document, StructureNode};
 
 /// One search match on a logical line, in 0-based `char` columns `[start, end)`.
@@ -45,48 +46,47 @@ fn prepare_needle(query: &str) -> Option<(String, bool)> {
 }
 
 /// All occurrences of `query` in `doc` in document order, using smartcase.
-pub fn find_matches(doc: &Document, query: &str) -> Vec<Match> {
+///
+/// The search skips escape sequences that `mode` hides, and matches overstrikes that it
+/// draws as one character as that character. Each match spans the source columns that
+/// draw its characters.
+pub fn find_matches(doc: &Document, query: &str, mode: DisplayMode) -> Vec<Match> {
     let Some((needle, case_sensitive)) = prepare_needle(query) else {
         return Vec::new();
     };
+    let needle_chars = needle.chars().count();
+    // Across all Unicode scalar values, only U+0130 ('İ', UTF-8 [0xC4, 0xB0], which
+    // lowercases to "i\u{307}") and U+212A ('K', UTF-8 [0xE2, 0x84, 0xAA], which
+    // lowercases to "k") produce an ASCII byte when lowercased.
+    let may_fold_from_unicode = needle.bytes().any(|b| b == b'i' || b == b'k');
+    let mut ascii_lower = Vec::new();
+    let mut folded = String::new();
+    let mut orig_col_at = Vec::new();
     let mut matches = Vec::new();
-    if case_sensitive {
-        let needle_chars = needle.chars().count();
-        for (line, doc_line) in doc.lines.iter().enumerate() {
-            find_plain_matches(line, &doc_line.text, &needle, needle_chars, &mut matches);
-        }
-    } else {
-        let mut ascii_lower = Vec::new();
-        let mut folded = String::new();
-        let mut orig_col_at = Vec::new();
-        if needle.is_ascii() {
-            let pat = needle.as_bytes();
-            // Across all Unicode scalar values, only U+0130 ('İ', UTF-8 [0xC4, 0xB0], which
-            // lowercases to "i\u{307}") and U+212A ('K', UTF-8 [0xE2, 0x84, 0xAA], which
-            // lowercases to "k") produce an ASCII byte when lowercased.
-            let may_fold_from_unicode = pat.iter().any(|&b| b == b'i' || b == b'k');
-            for (line, doc_line) in doc.lines.iter().enumerate() {
-                find_ascii_needle_on_line(
-                    line,
-                    &doc_line.text,
-                    &needle,
-                    may_fold_from_unicode,
-                    &mut ascii_lower,
-                    &mut folded,
-                    &mut orig_col_at,
-                    &mut matches,
-                );
-            }
+    for (line, doc_line) in doc.lines.iter().enumerate() {
+        let shown = searchable_text(&doc_line.text, mode);
+        let text = shown.as_ref().map_or(doc_line.text.as_str(), |(s, _)| s.as_str());
+        let first = matches.len();
+        if case_sensitive {
+            find_plain_matches(line, text, &needle, needle_chars, &mut matches);
+        } else if needle.is_ascii() {
+            find_ascii_needle_on_line(
+                line,
+                text,
+                &needle,
+                may_fold_from_unicode,
+                &mut ascii_lower,
+                &mut folded,
+                &mut orig_col_at,
+                &mut matches,
+            );
         } else {
-            for (line, doc_line) in doc.lines.iter().enumerate() {
-                find_folded_matches(
-                    line,
-                    &doc_line.text,
-                    &needle,
-                    &mut folded,
-                    &mut orig_col_at,
-                    &mut matches,
-                );
+            find_folded_matches(line, text, &needle, &mut folded, &mut orig_col_at, &mut matches);
+        }
+        if let Some((_, sources)) = shown {
+            for m in &mut matches[first..] {
+                m.start = sources[m.start].start;
+                m.end = sources[m.end - 1].end;
             }
         }
     }
@@ -451,10 +451,10 @@ mod tests {
     #[test]
     fn smartcase_and_unicode_fold_columns() {
         let doc = Document::plain("token Token TOKEN\nother");
-        assert_eq!(find_matches(&doc, "").len(), 0);
-        assert_eq!(find_matches(&doc, "token").len(), 3);
+        assert_eq!(find_matches(&doc, "", DisplayMode::Ansi).len(), 0);
+        assert_eq!(find_matches(&doc, "token", DisplayMode::Ansi).len(), 3);
         assert_eq!(
-            find_matches(&doc, "Token"),
+            find_matches(&doc, "Token", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 6,
@@ -463,7 +463,7 @@ mod tests {
         );
 
         assert_eq!(
-            find_matches(&Document::plain("İx foo"), "foo"),
+            find_matches(&Document::plain("İx foo"), "foo", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 3,
@@ -471,7 +471,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&Document::plain("İİ foo"), "foo"),
+            find_matches(&Document::plain("İİ foo"), "foo", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 3,
@@ -479,7 +479,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&Document::plain("𝑻x bar"), "bar"),
+            find_matches(&Document::plain("𝑻x bar"), "bar", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 3,
@@ -487,7 +487,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&Document::plain("İx"), "i"),
+            find_matches(&Document::plain("İx"), "i", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 0,
@@ -495,7 +495,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&Document::plain("xA𝑻y"), "A𝑻"),
+            find_matches(&Document::plain("xA𝑻y"), "A𝑻", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 1,
@@ -509,7 +509,7 @@ mod tests {
             "--foo--FOO--\naAaAa\nGROẞE straße\nKelvin İSTANBUL\nCaféA𝑻1A𝑻2",
         );
         assert_eq!(
-            find_matches(&multi, "--foo"),
+            find_matches(&multi, "--foo", DisplayMode::Ansi),
             vec![
                 Match {
                     line: 0,
@@ -524,7 +524,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            find_matches(&multi, "aa"),
+            find_matches(&multi, "aa", DisplayMode::Ansi),
             vec![
                 Match {
                     line: 1,
@@ -539,7 +539,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            find_matches(&multi, "große"),
+            find_matches(&multi, "große", DisplayMode::Ansi),
             vec![Match {
                 line: 2,
                 start: 0,
@@ -547,7 +547,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&multi, "ß"),
+            find_matches(&multi, "ß", DisplayMode::Ansi),
             vec![
                 Match {
                     line: 2,
@@ -562,7 +562,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            find_matches(&multi, "kelvin"),
+            find_matches(&multi, "kelvin", DisplayMode::Ansi),
             vec![Match {
                 line: 3,
                 start: 0,
@@ -570,7 +570,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&multi, "İ"),
+            find_matches(&multi, "İ", DisplayMode::Ansi),
             vec![Match {
                 line: 3,
                 start: 7,
@@ -578,7 +578,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&multi, "A𝑻"),
+            find_matches(&multi, "A𝑻", DisplayMode::Ansi),
             vec![
                 Match {
                     line: 4,
@@ -594,16 +594,16 @@ mod tests {
         );
 
         // Unmatched queries, case-sensitive mismatches, and search strings longer than a line return no matches.
-        assert!(find_matches(&multi, "absent").is_empty());
-        assert!(find_matches(&multi, "Foo").is_empty());
-        assert!(find_matches(&multi, "A𝑻3").is_empty());
-        assert!(find_matches(&multi, "\n").is_empty());
-        assert!(find_matches(&multi, "--foo\naa").is_empty());
-        assert!(find_matches(&Document::plain("ab"), "abcd").is_empty());
+        assert!(find_matches(&multi, "absent", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&multi, "Foo", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&multi, "A𝑻3", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&multi, "\n", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&multi, "--foo\naa", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&Document::plain("ab"), "abcd", DisplayMode::Ansi).is_empty());
 
         // Unicode scalars whose lowercase form contains ASCII characters ('İ' and 'K'), plus carriage-return line endings.
         assert_eq!(
-            find_matches(&Document::plain("abcdK\nabcdİ\nfoo\r\nFOO\r\n"), "abcdk"),
+            find_matches(&Document::plain("abcdK\nabcdİ\nfoo\r\nFOO\r\n"), "abcdk", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 0,
@@ -611,16 +611,16 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&Document::plain("abcdİ"), "abcdi"),
+            find_matches(&Document::plain("abcdİ"), "abcdi", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 0,
                 end: 5,
             }]
         );
-        assert!(find_matches(&Document::plain("abcdİx"), "abcdix").is_empty());
+        assert!(find_matches(&Document::plain("abcdİx"), "abcdix", DisplayMode::Ansi).is_empty());
         assert_eq!(
-            find_matches(&Document::plain("abK\nCafé"), "café"),
+            find_matches(&Document::plain("abK\nCafé"), "café", DisplayMode::Ansi),
             vec![Match {
                 line: 1,
                 start: 0,
@@ -628,7 +628,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            find_matches(&Document::plain("foo\r\nFOO\r\nbar\r\n"), "foo\r"),
+            find_matches(&Document::plain("foo\r\nFOO\r\nbar\r\n"), "foo\r", DisplayMode::Ansi),
             vec![
                 Match {
                     line: 0,
@@ -645,11 +645,53 @@ mod tests {
     }
 
     #[test]
+    fn find_matches_searches_the_characters_each_display_mode_draws() {
+        let m = |line, start, end| Match { line, start, end };
+        let doc = Document::plain(concat!(
+            "\x1b[1mNAME\x1b[0m\n",
+            "N\x08NA\x08AM\x08ME\x08E\n",
+            "_\x08l_\x08s \x1b[4m-\x1b[24ma\n",
+            "_\x08é\x1b[1mt\x1b[0mé\n",
+            "a\x1b[2Kb\x01\x02c",
+        ));
+
+        // ANSI color mode matches across SGR sequences and overstrikes, spanning their source.
+        assert_eq!(
+            find_matches(&doc, "name", DisplayMode::Ansi),
+            vec![m(0, 4, 8), m(1, 0, 12)]
+        );
+        assert_eq!(
+            find_matches(&doc, "NAME", DisplayMode::Ansi),
+            vec![m(0, 4, 8), m(1, 0, 12)]
+        );
+        assert_eq!(find_matches(&doc, "ls -a", DisplayMode::Ansi), vec![m(2, 0, 18)]);
+        assert_eq!(find_matches(&doc, "s -", DisplayMode::Ansi), vec![m(2, 3, 12)]);
+        assert_eq!(find_matches(&doc, "été", DisplayMode::Ansi), vec![m(3, 0, 13)]);
+        assert_eq!(find_matches(&doc, "c", DisplayMode::Ansi), vec![m(4, 8, 9)]);
+        assert!(find_matches(&doc, "Name", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&doc, "1mname", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&doc, "N\x08N", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&doc, "ab", DisplayMode::Ansi).is_empty());
+
+        // Hidden mode hides every CSI sequence but draws overstrikes as their characters.
+        assert_eq!(find_matches(&doc, "ab", DisplayMode::Hidden), vec![m(4, 0, 6)]);
+        assert_eq!(find_matches(&doc, "\x01\x02c", DisplayMode::Hidden), vec![m(4, 6, 9)]);
+        assert_eq!(find_matches(&doc, "name", DisplayMode::Hidden), vec![m(0, 4, 8)]);
+        assert_eq!(find_matches(&doc, "N\x08N", DisplayMode::Hidden), vec![m(1, 0, 3)]);
+
+        // Control pictures mode shows every source character, so it searches the source.
+        assert_eq!(find_matches(&doc, "name", DisplayMode::Pictures), vec![m(0, 4, 8)]);
+        assert_eq!(find_matches(&doc, "1mname", DisplayMode::Pictures), vec![m(0, 2, 8)]);
+        assert!(find_matches(&doc, "ab", DisplayMode::Pictures).is_empty());
+        assert!(find_matches(&doc, "ls -a", DisplayMode::Pictures).is_empty());
+    }
+
+    #[test]
     fn find_matches_scans_document_lines_and_runs_in_linear_time_on_repetitive_ascii() {
         let mut diverged = Document::plain("rendered_only\nsecond rendered_only");
         diverged.text = Arc::from("raw_source_only");
         assert_eq!(
-            find_matches(&diverged, "rendered_only"),
+            find_matches(&diverged, "rendered_only", DisplayMode::Ansi),
             vec![
                 Match {
                     line: 0,
@@ -663,12 +705,12 @@ mod tests {
                 },
             ]
         );
-        assert!(find_matches(&diverged, "raw_source_only").is_empty());
+        assert!(find_matches(&diverged, "raw_source_only", DisplayMode::Ansi).is_empty());
 
         let mut empty_text_doc = Document::plain("from_lines");
         empty_text_doc.text = Arc::from("");
         assert_eq!(
-            find_matches(&empty_text_doc, "from_lines"),
+            find_matches(&empty_text_doc, "from_lines", DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 0,
@@ -678,16 +720,16 @@ mod tests {
 
         let mut empty_lines_doc = Document::plain("needle\nsecond needle");
         empty_lines_doc.lines.clear();
-        assert!(find_matches(&empty_lines_doc, "needle").is_empty());
-        assert!(find_matches(&empty_lines_doc, "NEEDLE").is_empty());
+        assert!(find_matches(&empty_lines_doc, "needle", DisplayMode::Ansi).is_empty());
+        assert!(find_matches(&empty_lines_doc, "NEEDLE", DisplayMode::Ansi).is_empty());
 
         let needle = format!("{}b", "a".repeat(1_000));
         let miss_doc = Document::plain("a".repeat(50_000));
-        assert!(find_matches(&miss_doc, &needle).is_empty());
+        assert!(find_matches(&miss_doc, &needle, DisplayMode::Ansi).is_empty());
 
         let hit_doc = Document::plain(format!("{}B", "A".repeat(50_000)));
         assert_eq!(
-            find_matches(&hit_doc, &needle),
+            find_matches(&hit_doc, &needle, DisplayMode::Ansi),
             vec![Match {
                 line: 0,
                 start: 49_000,
@@ -727,8 +769,8 @@ mod tests {
         ];
         assert_eq!(fast_matches, expected_em_matches);
         let em_dash_doc = Document::plain(em_dash_line);
-        assert_eq!(find_matches(&em_dash_doc, "item"), expected_em_matches);
-        assert!(find_matches(&em_dash_doc, "absent_key").is_empty());
+        assert_eq!(find_matches(&em_dash_doc, "item", DisplayMode::Ansi), expected_em_matches);
+        assert!(find_matches(&em_dash_doc, "absent_key", DisplayMode::Ansi).is_empty());
     }
 
     #[test]
