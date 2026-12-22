@@ -2,6 +2,11 @@ import Foundation
 
 let applicationName = "WebWindow"
 
+/// Writes a `webwindow:`-prefixed diagnostic line to `handle`.
+func writeDiagnostic(_ message: String, to handle: FileHandle = .standardError) {
+    try? handle.write(contentsOf: Data("webwindow: \(message)\n".utf8))
+}
+
 /// Why a URL string typed into the dialog or passed on the command line cannot
 /// be opened in a web view.
 struct URLProblem: Error, Equatable, CustomStringConvertible {
@@ -18,6 +23,17 @@ enum LaunchAction: Equatable {
 /// inside a `WKWebView`.
 func isSupportedWebDocumentScheme(_ lowerScheme: String) -> Bool {
     ["http", "https", "file", "about", "data", "blob"].contains(lowerScheme)
+}
+
+/// Validates an explicit URL string saved in session state.
+func parsePersistedWindowURL(_ text: String) -> URL? {
+    guard !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+          let colon = text.firstIndex(of: ":") else {
+        return nil
+    }
+    let scheme = text[..<colon].lowercased()
+    guard ["http", "https", "file", "about"].contains(scheme) else { return nil }
+    return try? validateExplicitURL(text, scheme: scheme).get()
 }
 
 /// Turns an input string into a URL that `WKWebView` can load.

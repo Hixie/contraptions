@@ -8,6 +8,8 @@
     <string>WebWindow</string>
     <key>CFBundleExecutable</key>
     <string>webwindow</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>local.webwindow</string>
     <key>CFBundleInfoDictionaryVersion</key>

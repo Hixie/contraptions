@@ -29,7 +29,8 @@ the dialog.
 - Addresses without a scheme default to `http://` for loopback hosts
   (`localhost`, `127.0.0.1`, `[::1]`) and `https://` for all other hosts.
 - Paths starting with `/`, `./`, `../`, or `~` open as `file:` URLs.
-- Starting the application with no initial URLs shows the **Open URL** dialog.
+- Starting the application with no initial URLs and no saved windows shows the
+  **Open URL** dialog.
 - Closing every window leaves the application running. Pressing **Command-O**
   or clicking the Dock icon opens the dialog again.
 - Pressing **Command-O** while viewing a full-screen window shows the dialog on
@@ -42,10 +43,35 @@ You can also pass one or more URLs on the command line or with `open -a`:
 open -a ./WebWindow.app https://example.com
 ```
 
+Running `webwindow` with URLs while WebWindow is already open sends those URLs
+to the running application and exits. Running `webwindow` with no arguments
+activates the running application.
+
+## Remembering open windows
+
+WebWindow saves its open `http:`, `https:`, `file:`, and `about:` windows to
+`~/Library/Application Support/WebWindow/state` whenever windows open, close,
+move, resize, change URL, zoom, change stacking order, or enter and exit full
+screen. Setting `WEBWINDOW_STATE` in the environment changes the path of that
+state file. Processes using different `WEBWINDOW_STATE` paths run independently
+of one another. `data:` windows, `blob:` windows, and blank popup windows that
+have not navigated to a URL are omitted. Quitting the application (`⌘Q`) flushes pending
+writes to disk before exiting. Launching WebWindow again reopens every saved
+window at its saved position, size, zoom level, full-screen state, and stacking
+order. Each reopened window loads its saved address. URLs passed on the command
+line or with `open -a` open in new windows alongside any restored windows. A
+restored window whose title bar sits above a display's visible area or overlaps
+less than 64 by 20 points of any connected display moves onto the connected
+display with the largest overlap. When no connected display overlaps the saved
+frame, the window moves onto the primary display.
+
 ## Keyboard shortcuts
 
 - `⌘O`: open the **Open URL** dialog.
 - `^⌘F`: enter or exit full screen on the active window.
+- `⌘+` (or `⌘=`): zoom in on the active window's page.
+- `⌘-`: zoom out on the active window's page.
+- `⌘0`: reset the active window's page zoom to actual size.
 - `⌘R`: reload the active window's page, or retry a failed load.
 - `⌘W`: close the active window.
 - `⌘Q`: quit WebWindow.
@@ -55,9 +81,9 @@ web-page form fields and the **Open URL** dialog.
 
 ## Building and testing
 
-Building requires the Xcode command line tools (`swiftc` and `codesign`). There
-is no Xcode project. Running `make` compiles the Swift files directly into
-`WebWindow.app`.
+Building requires the Xcode command line tools (`swiftc`, `iconutil`, and
+`codesign`). There is no Xcode project. Running `make` renders `AppIcon.icns`
+and compiles the Swift files directly into `WebWindow.app`.
 
 ```sh
 make            # builds ./WebWindow.app

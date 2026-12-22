@@ -5,9 +5,10 @@ import AppKit
     @objc(redo:) func redo(_ sender: NSMenuItem?)
 }
 
-/// Builds the application menu bar, including Command-O (`Open URL…`), full
-/// screen (`^⌘F`), window closing (`⌘W`), page reload (`⌘R`), and standard
-/// text-editing commands for both the web view and the Open URL dialog.
+/// Builds the application menu bar.
+/// Includes Command-O (`Open URL…`), full screen (`^⌘F`), window closing
+/// (`⌘W`), page reload (`⌘R`), page zoom (`⌘+`, `⌘=`, `⌘-`, `⌘0`), and text
+/// editing commands for both web pages and the Open URL dialog.
 func makeMainMenu(controller: BrowserController) -> NSMenu {
     let main = NSMenu()
 
@@ -54,6 +55,21 @@ func makeMainMenu(controller: BrowserController) -> NSMenu {
     viewMenu.addItem(withTitle: "Reload Page",
                      action: #selector(BrowserWindow.reloadPage(_:)),
                      keyEquivalent: "r")
+    viewMenu.addItem(.separator())
+    viewMenu.addItem(withTitle: "Actual Size",
+                     action: #selector(BrowserWindow.resetPageZoom(_:)),
+                     keyEquivalent: "0")
+    viewMenu.addItem(withTitle: "Zoom In",
+                     action: #selector(BrowserWindow.zoomPageIn(_:)),
+                     keyEquivalent: "+")
+    let zoomInEquals = viewMenu.addItem(withTitle: "Zoom In",
+                                        action: #selector(BrowserWindow.zoomPageIn(_:)),
+                                        keyEquivalent: "=")
+    zoomInEquals.isHidden = true
+    zoomInEquals.allowsKeyEquivalentWhenHidden = true
+    viewMenu.addItem(withTitle: "Zoom Out",
+                     action: #selector(BrowserWindow.zoomPageOut(_:)),
+                     keyEquivalent: "-")
     viewMenu.addItem(.separator())
     let fullScreenItem = viewMenu.addItem(withTitle: "Enter Full Screen",
                                           action: #selector(NSWindow.toggleFullScreen(_:)),

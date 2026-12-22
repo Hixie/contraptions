@@ -4,18 +4,24 @@ BUNDLE_ID = local.webwindow
 APP_DIR = $(HOME)/Applications
 BIN_DIR = $(HOME)/.local/bin
 
-LIBRARY = url.swift dialog.swift browser.swift menu.swift
+LIBRARY = url.swift state.swift dialog.swift browser.swift menu.swift
+ICON_SOURCE = icon.swift
 SOURCES = main.swift $(LIBRARY)
-TEST_SOURCES = $(LIBRARY) tests/main.swift
+TEST_SOURCES = $(LIBRARY) $(ICON_SOURCE) tests/main.swift
 # Application bundle metadata copied to WebWindow.app/Contents/Info.plist and
 # embedded into the executable's __info_plist section.
 INFO_PLIST = app-info.plist
 
-$(APP): $(SOURCES) $(INFO_PLIST)
+$(APP): $(SOURCES) $(ICON_SOURCE) $(INFO_PLIST)
 	rm -rf $(APP).new
-	mkdir -p $(APP).new/Contents/MacOS
+	mkdir -p $(APP).new/Contents/MacOS $(APP).new/Contents/Resources
 	cp $(INFO_PLIST) $(APP).new/Contents/Info.plist
 	printf 'APPL????' > $(APP).new/Contents/PkgInfo
+	printf 'import Foundation\ntry writeAppIconset(to: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))\n' > $(APP).new/main.swift
+	swiftc -O -o $(APP).new/make-icon $(ICON_SOURCE) $(APP).new/main.swift
+	./$(APP).new/make-icon $(APP).new/AppIcon.iconset
+	iconutil -c icns -o $(APP).new/Contents/Resources/AppIcon.icns $(APP).new/AppIcon.iconset
+	rm -rf $(APP).new/main.swift $(APP).new/make-icon $(APP).new/AppIcon.iconset
 	swiftc -O -Xlinker -sectcreate -Xlinker __TEXT \
 	  -Xlinker __info_plist -Xlinker $(INFO_PLIST) \
 	  -o $(APP).new/Contents/MacOS/$(BINARY) $(SOURCES)
