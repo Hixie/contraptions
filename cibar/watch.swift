@@ -342,7 +342,11 @@ final class Watch {
     /// What runs that jobs failed in said, as saved, or as known when they
     /// were forgotten.
     private var savedRuns: [Int64: WatchState.RunRecord] = [:]
-    /// Goes up whenever something in `state` changes.
+    /// Goes up whenever something in `state` changes that matters: anything
+    /// but a job passing where it had not last failed, a run passing on a
+    /// workflow branch where nothing failed, how busy a default branch has
+    /// been, and when its runs last finished, which are saved with the next
+    /// change that matters, or when cibar quits.
     private(set) var revision = 0
     /// The run whose name each workflow branch is shown by.
     private var namedBy: [WorkflowBranch: Int64] = [:]
@@ -859,10 +863,12 @@ final class Watch {
             // fail.
             guard passes[workflowBranch].map({ $0.order < order }) ?? true else { return }
             touch(workflowBranch, by: run.id)
+            if isRed(workflowBranch) {
+                revision += 1
+            }
             passes[workflowBranch] = (order, run.headSha)
             let kept = verdicts[workflowBranch]?.filter { $0.value.passed || $0.value.order > order }
             verdicts[workflowBranch] = kept?.isEmpty == false ? kept : nil
-            revision += 1
         case false?:
             // A run can fail without a job failing, for example when its
             // workflow file is invalid, or a failure can go undelivered.
@@ -920,13 +926,16 @@ final class Watch {
             return
         }
         // The same delivery made again changes nothing.
-        guard verdicts[workflowBranch]?[job] != verdict else { return }
+        let earlier = verdicts[workflowBranch]?[job]
+        guard earlier != verdict else { return }
         touch(workflowBranch, by: verdict.order.run)
         verdicts[workflowBranch, default: [:]][job] = verdict
         if !verdict.passed {
             recorded.append((workflowBranch, job, verdict))
         }
-        revision += 1
+        if !verdict.passed || earlier?.passed == false {
+            revision += 1
+        }
     }
 
     /// The failure of `job` on a workflow branch, as it was delivered, if

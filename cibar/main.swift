@@ -8,7 +8,9 @@ import SwiftUI
 
 let supportFolder = URL(fileURLWithPath: NSHomeDirectory())
     .appendingPathComponent("Library/Application Support/\(applicationName)", isDirectory: true)
-let stateURL = supportFolder.appendingPathComponent("state.json")
+let stateURL = supportFolder.appendingPathComponent("state.sqlite")
+/// Where earlier versions of cibar saved what it knew.
+let legacyStateURL = supportFolder.appendingPathComponent("state.json")
 /// What cibar did about each job that still fails on a default branch.
 let recordsURL = supportFolder.appendingPathComponent("sessions.json")
 
@@ -113,7 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.configurationURL = configurationURL
         self.bannerOnly = bannerOnly
         UserDefaults.standard.register(defaults: ["startsSessions": true])
-        watch = Watch(restoring: bannerOnly ? WatchState() : readState(from: stateURL))
+        let store = bannerOnly ? nil : StateStore(url: stateURL, legacy: legacyStateURL)
+        watch = Watch(restoring: store?.restored ?? WatchState())
         records = bannerOnly ? [] : readState(from: recordsURL, or: [Readable<SessionRecord>]()).compactMap(\.element)
         savedRevision = watch.revision
         super.init()
@@ -127,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 savedRevision = watch.revision
                 return watch.state
             },
-            write: { write($0, to: stateURL) })
+            write: { store?.write($0) })
         relay.onChange = { [weak self] in
             self?.relayChanged()
         }

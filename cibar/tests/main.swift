@@ -486,6 +486,51 @@ func on(_ workflow: String, _ branch: String = "main") -> WorkflowBranch {
                    branch: branch)
 }
 
+// Which changes call for saving what cibar knows.
+do {
+    let watch = Watch()
+    _ = try watch.turns(event: "workflow_run", body: run(20, status: "in_progress"))
+    var revision = watch.revision
+    _ = try watch.turns(event: "workflow_job", body: job(
+        1, run: 20, name: "a", status: "completed", conclusion: "success"))
+    _ = try watch.turns(event: "workflow_run", body: run(20, status: "completed", conclusion: "success"))
+    expect(watch.revision == revision && Watch(restoring: watch.state).verdicts[on("CI")]?["a"]?.passed == true,
+           "a job and its run passing where nothing failed are kept, to be saved with the next change that matters")
+    _ = try watch.turns(event: "workflow_run", body: run(21, status: "in_progress"))
+    revision = watch.revision
+    _ = try watch.turns(event: "workflow_job", body: job(
+        2, run: 21, name: "a", status: "completed", conclusion: "failure"))
+    expect(watch.revision > revision && watch.isRed(on("CI")), "a job failing is a change that matters")
+    _ = try watch.turns(event: "workflow_run", body: run(22, status: "in_progress"))
+    revision = watch.revision
+    _ = try watch.turns(event: "workflow_job", body: job(
+        3, run: 22, name: "a", status: "completed", conclusion: "success"))
+    expect(watch.revision > revision && !watch.isRed(on("CI")),
+           "a job passing where it last failed is a change that matters")
+    _ = try watch.turns(event: "workflow_run", body: run(23, status: "in_progress"))
+    _ = try watch.turns(event: "workflow_job", body: job(
+        4, run: 23, name: "b", status: "completed", conclusion: "failure"))
+    _ = try watch.turns(event: "workflow_run", body: run(24, status: "in_progress"))
+    revision = watch.revision
+    _ = try watch.turns(event: "workflow_run", body: run(24, status: "completed", conclusion: "success"))
+    expect(watch.revision > revision && !watch.isRed(on("CI")),
+           "a run passing that clears an earlier failure is a change that matters")
+    _ = try watch.turns(event: "workflow_run", body: run(25, status: "in_progress"))
+    _ = try watch.turns(event: "workflow_run", body: run(26, status: "in_progress"))
+    _ = try watch.turns(event: "workflow_job", body: job(
+        5, run: 26, name: "c", status: "completed", conclusion: "failure"))
+    revision = watch.revision
+    _ = try watch.turns(event: "workflow_run", body: run(25, status: "completed", conclusion: "success"))
+    expect(watch.revision > revision && watch.isRed(on("CI")),
+           "a run passing where a later failure stands is a change that matters, since the failure's report tells of it")
+    revision = watch.revision
+    _ = try watch.turns(event: "workflow_job", body: job(
+        6, run: 26, name: "d", status: "completed", conclusion: "success"))
+    expect(watch.revision == revision && watch.isRed(on("CI"))
+           && Watch(restoring: watch.state).verdicts[on("CI")]?["d"]?.passed == true,
+           "a job passing where it had not last failed is saved with the next change that matters, even beside a failure")
+}
+
 do {
     let watch = Watch()
     var turns = try watch.turns(event: "workflow_job", body: job(1, run: 10, name: "a", status: "queued"))
@@ -1071,21 +1116,143 @@ do {
 
 // MARK: - Saving
 
+/// The rows `sql` gives from the database at `url`, each column as text.
+func query(_ url: URL, _ sql: String) -> [[String]] {
+    var database: OpaquePointer?
+    defer { sqlite3_close(database) }
+    var statement: OpaquePointer?
+    guard sqlite3_open(url.path, &database) == SQLITE_OK,
+          sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+    defer { sqlite3_finalize(statement) }
+    var rows: [[String]] = []
+    while sqlite3_step(statement) == SQLITE_ROW {
+        rows.append((0..<sqlite3_column_count(statement)).map {
+            sqlite3_column_text(statement, $0).map { String(cString: $0) } ?? ""
+        })
+    }
+    return rows
+}
+
 do {
     let folder = temporaryFolder()
-    let url = folder.appendingPathComponent("state.json")
-    expect(readState(from: url) == WatchState(), "with nothing saved, nothing is known")
+    let url = folder.appendingPathComponent("state.sqlite")
+    let legacy = folder.appendingPathComponent("state.json")
+    expect(StateStore(url: url, legacy: legacy).restored == WatchState(), "with nothing saved, nothing is known")
     let watch = Watch()
     _ = try? watch.turns(event: "workflow_run", body: run(1, status: "completed", conclusion: "startup_failure"))
-    write(watch.state, to: url)
-    expect(readState(from: url) == watch.state && !watch.state.verdicts.isEmpty, "what is saved is read back exactly")
-    try! Data("{not json".utf8).write(to: url)
+    _ = try? watch.turns(event: "workflow_run", body: run(2, branch: "feature", status: "in_progress"))
+    _ = try? watch.turns(event: "workflow_job", body: job(
+        3, run: 2, name: "test", status: "completed", conclusion: "failure"))
+    _ = try? watch.turns(event: "workflow_run", body: run(4, branch: "other", status: "completed", conclusion: "success"))
+    _ = try? watch.turns(event: "delete", body: json(["ref": "gone", "ref_type": "branch", "repository": repository]))
+    let state = watch.state
+    expect(!state.verdicts.isEmpty && !state.passes.isEmpty && !state.forgotten.isEmpty && !state.failedRuns.isEmpty
+           && !state.defaultBranches.isEmpty && !state.defaultBranchRuns.isEmpty
+           && !state.defaultBranchActivity.isEmpty,
+           "the state saved below holds something of every kind")
+    do {
+        let store = StateStore(url: url, legacy: legacy)
+        expect(store.write(state) ?? 0 > 0, "saving writes what is known")
+        expect(Watch(restoring: StateStore(url: url, legacy: legacy).restored).state == state,
+               "what is saved is read back exactly")
+        expect(store.write(state) == 0, "saving what was saved already writes nothing")
+        _ = try? watch.turns(event: "workflow_run", body: run(5, branch: "feature", status: "in_progress"))
+        _ = try? watch.turns(event: "workflow_job", body: job(
+            6, run: 5, name: "test", status: "completed", conclusion: "success"))
+        expect(store.write(watch.state) == 1, "saving writes only what changed")
+        watch.forget(on("CI", "feature"), at: Date())
+        expect(store.write(watch.state) ?? 0 > 0
+               && Watch(restoring: StateStore(url: url, legacy: legacy).restored).state == watch.state
+               && watch.state.verdicts.allSatisfy { $0.workflowBranch.branch != "feature" },
+               "what is no longer known is no longer saved")
+        _ = query(url, "insert into entries values ('later', 'x', '{}'), ('verdict', 'unreadable', 'not json')")
+        let reopened = StateStore(url: url, legacy: legacy)
+        expect(Watch(restoring: reopened.restored).state == watch.state,
+               "rows that cannot be read, or of a kind not known, are left out")
+        expect(reopened.write(state) ?? 0 > 0
+               && query(url, "select count(*) from entries where kind = 'later' or key = 'unreadable'") == [["2"]],
+               "rows that cannot be read, or of a kind not known, are left as they are when saving")
+    }
+
+    let older = WatchState(defaultBranches: ["octo/repo": "trunk"])
+    write(older, to: legacy)
+    expect(StateStore(url: url, legacy: legacy).restored == older && !FileManager.default.fileExists(atPath: legacy.path),
+           "a JSON file that an earlier version saved, since it ran after this one, is what is known, "
+           + "and goes once it is saved")
+    expect(StateStore(url: url, legacy: legacy).restored == older, "what was taken in from the JSON file is read back")
+    _ = StateStore(url: url, legacy: legacy).write(state)
+    try! Data("{not json".utf8).write(to: legacy)
+    expect(Watch(restoring: StateStore(url: url, legacy: legacy).restored).state == state
+           && FileManager.default.fileExists(atPath: legacy.appendingPathExtension("unreadable").path),
+           "a JSON file that cannot be read is moved aside, and what the database holds is known")
+    let blocked = folder.appendingPathComponent("blocked")
+    try! Data().write(to: blocked)
+    write(state, to: legacy)
     logged = []
-    expect(readState(from: url) == WatchState(), "a file that cannot be read gives nothing")
-    expect(logged.count == 1 && logged[0].hasPrefix("cannot read \(url.path), so it is now state.json.unreadable: "),
+    do {
+        let store = StateStore(url: blocked.appendingPathComponent("state.sqlite"), legacy: legacy)
+        expect(Watch(restoring: store.restored).state == state && store.write(state) == nil
+               && FileManager.default.fileExists(atPath: legacy.path),
+               "with no database to be had, the JSON file is what is known, stays, and saving says it could not")
+        expect(logged.count == 1 && logged[0].hasPrefix("cannot open ") && store.write(state) == nil && logged.count == 1,
+               "with no database to be had, that is logged once, not with each save: \(logged)")
+    }
+    try! FileManager.default.removeItem(at: legacy)
+
+    let none = folder.appendingPathComponent("none.json")
+    try! Data("not a database".utf8).write(to: url)
+    try! Data("its log".utf8).write(to: URL(fileURLWithPath: url.path + "-wal"))
+    logged = []
+    expect(StateStore(url: url, legacy: none).restored == WatchState(), "a database that cannot be read gives nothing")
+    expect(logged.first?.hasPrefix("cannot read \(url.path), so it is now state.sqlite.unreadable: ") == true,
+           "a database that cannot be read is logged, with where it went: \(logged)")
+    let aside = url.appendingPathExtension("unreadable")
+    expect((try? String(contentsOf: aside, encoding: .utf8)) == "not a database",
+           "a database that cannot be read is moved aside, so that saving does not replace it")
+    expect(FileManager.default.fileExists(atPath: aside.path + "-wal"),
+           "a database that cannot be read is moved aside with its log, which stays beside it")
+    expect(StateStore(url: url, legacy: legacy).write(state) ?? 0 > 0
+           && Watch(restoring: StateStore(url: url, legacy: legacy).restored).state == state,
+           "a new database is made in its place")
+
+    let busy = folder.appendingPathComponent("busy.sqlite")
+    var holder: OpaquePointer?
+    sqlite3_open(busy.path, &holder)
+    sqlite3_exec(holder, "create table t (x); begin exclusive; insert into t values (1)", nil, nil, nil)
+    logged = []
+    do {
+        let store = StateStore(url: busy, legacy: none)
+        expect(store.restored == WatchState() && store.write(state) == nil
+               && !FileManager.default.fileExists(atPath: busy.appendingPathExtension("unreadable").path)
+               && logged.first?.hasPrefix("cannot open \(busy.path), so what cibar knows will not be saved: ") == true,
+               "a database in use elsewhere is left where it is, and saving says it could not: \(logged)")
+    }
+    sqlite3_close(holder)
+    expect(query(busy, "select count(*) from t") == [["0"]], "a database in use elsewhere keeps what it holds")
+
+    let odd = folder.appendingPathComponent("odd.sqlite")
+    do {
+        let store = StateStore(url: odd, legacy: none)
+        let saved = WatchState(defaultBranches: ["": "main"],
+                               defaultBranchActivity: ["o/r": Activity(score: 1, at: Date(timeIntervalSince1970: 5))])
+        expect(store.write(saved) == 2 && StateStore(url: odd, legacy: none).restored == saved,
+               "an empty name is saved like any other")
+        logged = []
+        var unencodable = saved
+        unencodable.defaultBranchActivity["o/r"]?.score = .nan
+        expect(store.write(unencodable) == 0 && StateStore(url: odd, legacy: none).restored == saved
+               && logged.first?.hasPrefix("cannot save the defaultBranchActivity o/r: ") == true,
+               "what cannot be encoded is kept as last saved, and logged: \(logged)")
+    }
+
+    let json = folder.appendingPathComponent("unreadable.json")
+    try! Data("{not json".utf8).write(to: json)
+    logged = []
+    expect(readState(from: json) == WatchState(), "a file that cannot be read gives nothing")
+    expect(logged.count == 1 && logged[0].hasPrefix("cannot read \(json.path), so it is now unreadable.json.unreadable: "),
            "a file that cannot be read is logged, with where it went: \(logged)")
-    expect((try? String(contentsOf: url.appendingPathExtension("unreadable"), encoding: .utf8)) == "{not json"
-           && !FileManager.default.fileExists(atPath: url.path),
+    expect((try? String(contentsOf: json.appendingPathExtension("unreadable"), encoding: .utf8)) == "{not json"
+           && !FileManager.default.fileExists(atPath: json.path),
            "a file that cannot be read is moved aside, so that saving does not replace it")
     let sessions = folder.appendingPathComponent("sessions.json")
     let sent = [
@@ -2064,12 +2231,12 @@ do {
 
 do {
     let folder = temporaryFolder()
-    let url = folder.appendingPathComponent("state.json")
+    let url = folder.appendingPathComponent("state.sqlite")
     try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-    expect(readState(from: url) == WatchState()
-           && FileManager.default.fileExists(atPath: url.appendingPathExtension("unreadable").path)
-           && !FileManager.default.fileExists(atPath: url.path),
-           "a state file that exists but cannot be read for any reason is moved aside")
+    let store = StateStore(url: url, legacy: folder.appendingPathComponent("state.json"))
+    expect(store.restored == WatchState() && store.write(WatchState(defaultBranches: ["o/r": "main"])) == nil
+           && !FileManager.default.fileExists(atPath: url.appendingPathExtension("unreadable").path),
+           "something that SQLite cannot open where the database goes is left alone, and nothing is saved")
 }
 
 // MARK: - The plane

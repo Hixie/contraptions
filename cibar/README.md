@@ -664,11 +664,28 @@ described above.
 
 What cibar knows about how jobs last finished, and what the runs that jobs
 last failed in said, is kept, and saved to
-`~/Library/Application Support/cibar/state.json`, so it survives cibar
-quitting. A file there that cannot be read is moved aside, with
-`.unreadable` added to its name, and cibar starts afresh; an entry in it
-that cannot be read, as one a later version of cibar wrote may not be, is
-left out. What cibar did about each job that failed on a default branch,
+`~/Library/Application Support/cibar/state.sqlite`, so it survives cibar
+quitting. It is an SQLite database with a row for each job, workflow,
+branch, repository and run cibar knows about, and each save writes only the
+rows that changed since the last. cibar saves whenever something there
+changes that matters, such as a job failing, a failure being fixed, or a
+branch being forgotten, and when it quits. A job passing where it had not
+last failed, or a run passing on a workflow branch where nothing failed, is
+saved with the next such change, since at a busy organization a job can
+finish every second or so, and each save compares everything cibar knows
+with what it last saved. If cibar stops without quitting, as when it
+crashes, the passes it had not saved are lost, but once it connects again
+it reads from GitHub's API the latest runs of each repository pushed to in
+the last week or with a red workflow, as described above. A file there that
+is not a database SQLite can read is moved aside, with its log, with
+`.unreadable` added to its name, and cibar starts afresh; one that cannot
+be used for now, as when the disk is full, is left as it is, and nothing is
+saved until cibar next starts. A row that cannot be read, as one a later
+version of cibar wrote may not be, is left out, and left as it is. A
+`state.json` beside it, which earlier versions of cibar saved instead, is
+what cibar knows while it is there: cibar takes it in, and removes it once
+saved, and one that cannot be read is moved aside in the same way. What
+cibar did about each job that failed on a default branch,
 and when, which harness and session identifier each session it started has,
 or why it started none, is saved beside it, in `sessions.json`, until the
 job next passes; older Codex-only entries without a harness field decode as
