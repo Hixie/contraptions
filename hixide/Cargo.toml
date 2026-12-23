@@ -42,3 +42,6 @@ webpki-roots = "1.0"
 codegen-units = 1
 lto = true
 strip = true
+
+[patch.crates-io]
+tree-sitter-bash = { path = "vendor/tree-sitter-bash" }

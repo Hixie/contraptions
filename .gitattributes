@@ -2,3 +2,5 @@ touch-gate/server/testdata/** test
 touch-gate/server/src/tests.rs test
 hixide/src/**/tests.rs test
 claude-account-switch/test-* test
+hixide/vendor/** linguist-vendored
+hixide/vendor/tree-sitter-bash/src/parser.c -diff

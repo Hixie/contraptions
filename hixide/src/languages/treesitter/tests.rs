@@ -855,6 +855,67 @@ fn shell_highlighting_structure_and_backtick_short_comments() {
 }
 
 #[test]
+fn shell_glob_patterns_with_quotes_and_extended_globs() {
+    let sh = shell_language();
+    for pattern in [
+        "*.@(c|h)",
+        "x@(c)",
+        "*.tar.+(gz|bz2)",
+        "*.!(c)",
+        "a+(b)",
+        "a!(b)",
+        "*\\)*",
+        "*\\]*",
+        "*\\}*",
+        "*\\|*",
+        "[123456789]*' '[123456789]*",
+        "a*' 'b*",
+        "[' ']*",
+        "+([0-9])' 'x",
+        "@(a|'b c')",
+        "a*'x'b*'y'c*",
+        "a*$'it\\'s'b*",
+        "a*'x\\'b*",
+        "a\\'b*",
+        "a*\\\\'b c'",
+        "[12]*x[12]*",
+    ] {
+        let source = format!("case $a in\n  {pattern})\n    ;;\nesac\n[[ $a == {pattern} ]]\nrun 1\n");
+        let lines = sh.highlight_lines(&source, None, false);
+        assert_eq!(verbatim(&lines), source);
+        assert_eq!(classes_of(&lines, pattern), vec![TokenClass::Regex], "{pattern}");
+        assert_eq!(classes_of(&lines, ";;"), vec![TokenClass::Punctuation], "{pattern}");
+        assert_eq!(classes_of(&lines, "esac"), vec![TokenClass::ControlKeyword], "{pattern}");
+        assert_eq!(classes_of(&lines, "]"), vec![TokenClass::Bracket], "{pattern}");
+        assert_eq!(classes_of(&lines, "run"), vec![TokenClass::CallName], "{pattern}");
+    }
+
+    // Negative: a single-quoted string outside a glob is still a string.
+    let lines = sh.highlight_lines("case $a in\n  'a b') ;;\nesac\necho 'c d'\n", None, false);
+    assert_eq!(classes_of(&lines, "'a b'"), vec![TokenClass::String]);
+    assert_eq!(classes_of(&lines, "'c d'"), vec![TokenClass::String]);
+    assert_eq!(classes_of(&lines, "esac"), vec![TokenClass::ControlKeyword]);
+
+    // Negative: without an extended glob, a pattern such as `*.$ext` is a word
+    // and its variable keeps its own highlighting. An escaped parenthesis does
+    // not start an extended glob, and an escaped `*` is not a glob character.
+    // A `|` after an escaped bracket still separates alternatives.
+    let lines = sh.highlight_lines(
+        "case $a in\n  *\\[x\\]|y|*.$ext|*.c|x.\\(|*.\\(x\\)|a\\*b) ;;\nesac\n[[ $a == *.c ]]\nrun 1\n",
+        None,
+        false,
+    );
+    assert_eq!(classes_of(&lines, "ext"), vec![TokenClass::PropertyName]);
+    assert!(classes_of(&lines, "*.$ext").is_empty());
+    assert_eq!(classes_of(&lines, "*\\[x\\]"), vec![TokenClass::Regex]);
+    for word in ["*.c", "x.\\(", "*.\\(x\\)", "a\\*b"] {
+        assert_eq!(classes_of(&lines, word), vec![TokenClass::Plain], "{word}");
+    }
+    assert_eq!(classes_of(&lines, "esac"), vec![TokenClass::ControlKeyword]);
+    assert_eq!(classes_of(&lines, "run"), vec![TokenClass::CallName]);
+}
+
+#[test]
 fn toml_highlighting_and_structure() {
     let source = [
         "# Cargo manifest",
