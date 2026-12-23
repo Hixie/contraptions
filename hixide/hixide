@@ -36,15 +36,24 @@ target_script="${dir}/$(basename -- "${target}")"
 bin="${dir}/target/release/hixide"
 stamp="${dir}/target/release/.hixide.stamp"
 
-needs_build() {
-  if [ ! -x "${bin}" ] || [ ! -f "${stamp}" ]; then
-    return 0
+# Prints the reasons target/release/hixide needs building, one per line: each
+# source file newer than the build stamp, or a note that the binary or the
+# stamp is missing. With the argument -quit, prints at most one.
+changes() {
+  quit=${1:-}
+  if [ ! -x "${bin}" ]; then
+    echo "there is no binary yet"
+  elif [ ! -f "${stamp}" ]; then
+    echo "there is no record of a previous build"
+  else
+    set -- "${dir}/Cargo.toml" "${dir}/src"
+    for optional in "${dir}/Cargo.lock" "${dir}/vendor"; do
+      if [ -e "${optional}" ]; then
+        set -- "$@" "${optional}"
+      fi
+    done
+    find "$@" -type f ! -name 'tests.rs' ! -name '*_tests.rs' -newer "${stamp}" -print ${quit:+"${quit}"}
   fi
-  lock_or_manifest="${dir}/Cargo.toml"
-  if [ -f "${dir}/Cargo.lock" ]; then
-    lock_or_manifest="${dir}/Cargo.lock"
-  fi
-  [ -n "$(find "${dir}/Cargo.toml" "${lock_or_manifest}" "${dir}/src" -type f ! -name 'tests.rs' ! -name '*_tests.rs' -newer "${stamp}" -print -quit)" ]
 }
 
 find_cargo() {
@@ -67,39 +76,20 @@ find_cargo() {
   exit 1
 }
 
-prepare_locked() {
-  if needs_build; then
-    cargo_bin=$(find_cargo)
-    cargo_dir=$(dirname -- "${cargo_bin}")
-    CARGO_TARGET_DIR="${dir}/target" \
-    PATH="${cargo_dir}${PATH:+:${PATH}}" \
-      "${cargo_bin}" build --release --locked --quiet \
-      --manifest-path "${dir}/Cargo.toml" \
-      --target-dir "${dir}/target" </dev/null >&2
-    touch "${stamp}"
-  fi
-}
-
-if [ "${HIXIDE_PREPARE_ONLY:-}" = "1" ]; then
-  prepare_locked
+# build.pl runs the launcher with HIXIDE_LIST_CHANGES set to its own process
+# ID to ask for the reasons to build.
+if [ "${HIXIDE_LIST_CHANGES:-}" = "${PPID}" ]; then
+  changes
   exit 0
 fi
 
-if needs_build; then
-  mkdir -p "${dir}/target"
-  lock_file="${dir}/target/.hixide-build.lock"
-  if [ "$(uname -s)" != "Darwin" ] && command -v flock >/dev/null 2>&1; then
-    HIXIDE_PREPARE_ONLY=1 flock "${lock_file}" /bin/sh -- "${target_script}" </dev/null >&2
-  elif command -v perl >/dev/null 2>&1; then
-    HIXIDE_PREPARE_ONLY=1 perl -MFcntl=:flock -e '
-      open(my $fh, ">>", shift) or die $!;
-      flock($fh, LOCK_EX) or die $!;
-      my $rc = system(@ARGV);
-      exit($rc == -1 ? 1 : ($rc & 127) ? 128 + ($rc & 127) : ($rc >> 8));
-    ' "${lock_file}" /bin/sh -- "${target_script}" </dev/null >&2
-  else
-    prepare_locked
+if [ -n "$(changes -quit)" ]; then
+  if ! command -v perl >/dev/null 2>&1; then
+    echo "hixide: perl not found on PATH; the launcher needs it to build hixide" >&2
+    exit 1
   fi
+  cargo_bin=$(find_cargo)
+  perl -- "${dir}/build.pl" "${dir}" "${target_script}" "${cargo_bin}" </dev/null >&2
 fi
 
 exec "${bin}" "$@"

@@ -24,11 +24,26 @@ export PAGER="$HOME/dev/contraptions/hixide/hixide"
 
 `hixide` is a single native binary built with a Rust 2024 toolchain (`cargo`
 1.85 or newer and a C compiler for the statically linked Tree-sitter grammars).
-When `target/release/hixide` is absent or older than `Cargo.toml`, `Cargo.lock`,
-or any file under `src/`, the launcher takes an exclusive lock on
-`target/.hixide-build.lock` and builds the release binary with
-`cargo build --release --locked --quiet`. Subsequent runs execute
-`target/release/hixide` directly.
+When `target/release/hixide` is absent, or when `Cargo.toml`, `Cargo.lock`, or a
+file under `src/` or `vendor/` (other than `tests.rs` and `*_tests.rs` files) is
+newer than the last build, the launcher runs `build.pl` with Perl. That helper
+takes an exclusive lock on `target/.hixide-build.lock` and builds the release
+binary with `cargo build --release --locked`. Subsequent runs execute
+`target/release/hixide` directly. A build counts as covering the files saved
+before it started, so a file saved while cargo runs causes another build on the
+next launch.
+
+While it builds, the helper draws one animated line on standard error when that
+is a terminal. The line names the crates compiling or the step it is waiting
+for, and the file whose change caused the build. It also shows a progress bar,
+the elapsed time, and an estimate based on the previous build, which
+`target/.hixide-build.stats` records. A launcher that waits more than a second
+for another launcher's lock shows how long it has waited and the other
+launcher's progress, which the building launcher writes to
+`target/.hixide-build.status`. When standard error is not a terminal, the helper
+prints one plain line per build or wait instead. If the build fails, it prints
+everything cargo printed, warnings included; a successful build prints none of
+it. `NO_COLOR` turns the colors off.
 
 ## Options
 
