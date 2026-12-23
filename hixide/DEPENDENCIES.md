@@ -49,6 +49,11 @@ script and exposes a `LanguageFn` function pointer through
   (`src/languages/treesitter/pascal.rs`).
 - `tree-sitter-dart-orchard` (`0.7.1`): Dart
   (`src/languages/treesitter/dart.rs`).
+- `ts-parser-perl` (`2.1.4`): Perl (`src/languages/treesitter/perl.rs`). This
+  crate publishes the grammar of the `tree-sitter-perl/tree-sitter-perl`
+  repository. The crate named `tree-sitter-perl` holds a different grammar
+  and depends on `tree-sitter` `0.26`, which would compile a second copy of
+  the runtime into the binary.
 
 `src/languages/treesitter/tests.rs` compiles and validates every grammar's
 highlight query against its compiled node kinds. Whenever you update

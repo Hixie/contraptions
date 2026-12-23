@@ -10,46 +10,47 @@ Interactive, syntax-aware pager for source files and diffs.
 
 A less-like viewer for source files, diffs, and Git commit output. Syntax
 highlighting and structure navigation cover TypeScript, JavaScript, Markdown,
-JSON, JSONC, JSON Lines, YAML, Python, Go, Swift, Kotlin, Rust, ObjectPascal,
-Dart, TOML, HCL, Starlark, Bazel rc, Lean, C, C++, CUDA, CSS, HTML, shell,
-makefile, Dockerfile, Java properties, INI, dotenv, Graphviz DOT, ProGuard,
-Git attributes, Git configuration, systemd units, directive configuration,
-authorized keys, ignore files, GNU linker script, XML, Org, CSV, TSV, assembly,
-and SQL files. Go's 'go.mod', 'go.work', 'go.sum', and 'go.work.sum' files,
-Lean's 'lean-toolchain' files, and '.dat' files that hold a numeric table also
-use language metadata.
+JSON, JSONC, JSON Lines, YAML, Python, Perl, Go, Swift, Kotlin, Rust,
+ObjectPascal, Dart, TOML, HCL, Starlark, Bazel rc, Lean, C, C++, CUDA, CSS,
+HTML, shell, makefile, Dockerfile, Java properties, INI, dotenv, Graphviz DOT,
+ProGuard, Git attributes, Git configuration, systemd units, directive
+configuration, authorized keys, ignore files, GNU linker script, XML, Org, CSV,
+TSV, assembly, and SQL files. Go's 'go.mod', 'go.work', 'go.sum', and
+'go.work.sum' files, Lean's 'lean-toolchain' files, and '.dat' files that hold a
+numeric table also use language metadata.
 
 TypeScript and JavaScript are parsed with the oxc Rust parser and resolve
 bindings, import maps, and inferred types directly in process. Installed
 Language Server Protocol servers also provide inferred types and
 go-to-definition in the background for Rust, ObjectPascal, Dart, C, C++, CUDA,
-Swift, Go, Python, Kotlin, TypeScript, and JavaScript.
+Swift, Go, Python, Perl, Kotlin, TypeScript, and JavaScript.
 
 Kotlin covers Gradle's '.gradle.kts' build scripts. ObjectPascal ('pascal')
 covers '.pas', '.pp', '.dpr', and '.lpr' source files. Dart ('dart') covers
-'.dart' source files. HCL covers OpenTofu and Terraform configuration. HTML
-colors its scripts as JavaScript or JSON and its style sheets as CSS. Starlark
-covers Bazel's BUILD, '.bzl', and '.bazel' files, while '.bazelrc' files use
-the Bazel rc language. A '.h' header is colored with the C++ grammar unless
-piped with '--language c'. Shell covers Bash and POSIX shell, makefiles color
-their recipes as shell, and Dockerfiles color the shell form of their commands
-as shell. INI covers Ansible configuration and inventories. Dotenv covers
-environment files such as '.env' and '.env.example'. Git configuration covers
-'.gitmodules' and '.gitconfig'. Linker scripts cover '.ld' and '.lds' files
-and the '.lds.S' and '.ld.S' files that the C preprocessor reads first. XML
-covers Android manifests and resources, SVG, and Apple property lists. SQL
-covers PostgreSQL, SQLite, and MySQL scripts. Directive configuration covers
-nginx, Apache httpd, nftables, Netdata health alerts, and sysusers.d.
+'.dart' source files. Perl covers '.pl', '.pm', '.perl', '.plx', '.psgi',
+'.pod', and '.t' files and 'cpanfile'. HCL covers OpenTofu and Terraform
+configuration. HTML colors its scripts as JavaScript or JSON and its style
+sheets as CSS. Starlark covers Bazel's BUILD, '.bzl', and '.bazel' files, while
+'.bazelrc' files use the Bazel rc language. A '.h' header is colored with the
+C++ grammar unless piped with '--language c'. Shell covers Bash and POSIX shell,
+makefiles color their recipes as shell, and Dockerfiles color the shell form of
+their commands as shell. INI covers Ansible configuration and inventories.
+Dotenv covers environment files such as '.env' and '.env.example'. Git
+configuration covers '.gitmodules' and '.gitconfig'. Linker scripts cover '.ld'
+and '.lds' files and the '.lds.S' and '.ld.S' files that the C preprocessor
+reads first. XML covers Android manifests and resources, SVG, and Apple property
+lists. SQL covers PostgreSQL, SQLite, and MySQL scripts. Directive configuration
+covers nginx, Apache httpd, nftables, Netdata health alerts, and sysusers.d.
 
 Python interpreter shebangs select Python. 'swift' and 'xcrun swift' shebangs
 select Swift. 'kotlin' shebangs select Kotlin, and 'dart' shebangs select Dart.
-'sh', 'bash', 'dash', and 'ash' shebangs select shell. 'make' and 'gmake'
-shebangs select the makefile language. Node, Deno, and Bun shebangs select the
-TypeScript and JavaScript language family. For a name no language claims,
-source that starts with an XML declaration ('<?xml'), after any byte order
-mark, selects XML. A Jinja ('.j2', '.jinja', '.jinja2') or Terraform ('.tftpl')
-template is colored as the language the rest of its name selects, with the
-template's own syntax colored inside it.
+'perl' shebangs, with or without a version, select Perl. 'sh', 'bash', 'dash',
+and 'ash' shebangs select shell. 'make' and 'gmake' shebangs select the makefile
+language. Node, Deno, and Bun shebangs select the TypeScript and JavaScript
+language family. For a name no language claims, source that starts with an XML
+declaration ('<?xml'), after any byte order mark, selects XML. A Jinja ('.j2',
+'.jinja', '.jinja2') or Terraform ('.tftpl') template is colored as the language
+the rest of its name selects, with the template's own syntax colored inside it.
 
 Known binary filenames, NUL-containing input, and invalid UTF-8 select the
 binary language. Its rendered view is a read-only hex dump with control
@@ -340,6 +341,7 @@ mod tests {
         assert!(text.contains("'.lpr'"));
         assert!(text.contains("Dart ('dart')"));
         assert!(text.contains("'.dart'"));
+        assert!(text.contains("Perl covers '.pl'"));
         assert!(text.contains(TEMPLATE_LANGUAGE_NAMES));
         for line in DESCRIPTION.lines() {
             assert!(

@@ -718,11 +718,22 @@ pub fn highlight_lines(grammar: &TreeSitterGrammar, text: &str) -> Vec<Line> {
 
 /// Parse `text` into colored lines, structure tree, flattened structure, and definitions.
 pub fn parse_document(grammar: &TreeSitterGrammar, text: &str) -> Document {
+    parse_document_with(grammar, text, |_, _, _| {})
+}
+
+/// Parse `text` like `parse_document`, with `adjust` rearranging the structure tree
+/// that the syntax tree's root describes before it is flattened.
+pub fn parse_document_with(
+    grammar: &TreeSitterGrammar,
+    text: &str,
+    adjust: impl FnOnce(SyntaxNode<'_>, &mut Vec<StructureNode>, &mut StructureSource),
+) -> Document {
     let compiled = grammar.compiled();
     let mut parser = grammar.new_parser(compiled);
     let parse = parse_source(grammar, &mut parser, text, None);
     let mut source = StructureSource::new(text);
-    let structure = structure_nodes(grammar, parse.tree.root_node(), text, &mut source);
+    let mut structure = structure_nodes(grammar, parse.tree.root_node(), text, &mut source);
+    adjust(parse.tree.root_node(), &mut structure, &mut source);
     let flat_structure = flatten_structure(&structure);
     let lines = color_lines(grammar, compiled, &parse, text, None, None);
     Document {

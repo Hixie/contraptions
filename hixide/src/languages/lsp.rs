@@ -73,6 +73,7 @@ pub fn server_candidates_for_language(
             LspServerCommand::new("pylsp", &[], "python"),
         ],
         "kotlin" => vec![LspServerCommand::new("kotlin-language-server", &[], "kotlin")],
+        "perl" => vec![LspServerCommand::new("perlnavigator", &["--stdio"], "perl")],
         "typescript" | "ts" | "javascript" | "js" => {
             let lsp_lang = match lower_ext.as_deref() {
                 Some("tsx") => "typescriptreact",
@@ -151,6 +152,7 @@ fn default_virtual_filename(language_id: &str) -> &'static str {
         "go" => "__hixide_virtual__.go",
         "python" => "__hixide_virtual__.py",
         "kotlin" => "__hixide_virtual__.kt",
+        "perl" => "__hixide_virtual__.pl",
         "javascript" | "js" => "__hixide_virtual__.jsx",
         _ => "__hixide_virtual__.tsx",
     }
@@ -166,6 +168,10 @@ const PROJECT_MARKERS: &[&str] = &[
     "go.mod",
     "pyproject.toml",
     "pubspec.yaml",
+    "cpanfile",
+    "Makefile.PL",
+    "Build.PL",
+    "dist.ini",
 ];
 
 /// Walk upward from `cwd` to locate the enclosing `.git` root, falling back to the nearest
@@ -1794,6 +1800,10 @@ mod tests {
             server_candidates_for_language("kotlin", None)[0].program,
             "kotlin-language-server"
         );
+        assert_eq!(
+            server_candidates_for_language("perl", None)[0].program,
+            "perlnavigator"
+        );
         let ts_servers = server_candidates_for_language("typescript", Some("app.tsx"));
         assert_eq!(ts_servers[0].program, "tsgo");
         assert_eq!(ts_servers[0].lsp_language_id, "typescriptreact");
@@ -2029,6 +2039,16 @@ while True:
         assert_eq!(
             discover_workspace_root(standalone_src.to_str().unwrap()),
             standalone
+        );
+
+        // An unpacked Perl distribution without `.git` resolves the directory holding `Makefile.PL`.
+        let distribution = tmp.path.join("Geometry-1.0");
+        let distribution_lib = distribution.join("lib/Geometry");
+        fs::create_dir_all(&distribution_lib).unwrap();
+        fs::write(distribution.join("Makefile.PL"), "use ExtUtils::MakeMaker;\n").unwrap();
+        assert_eq!(
+            discover_workspace_root(distribution_lib.to_str().unwrap()),
+            distribution
         );
 
         // Markerless directory inside `std::env::temp_dir()` returns `cwd` without climbing past `temp_dir()`.

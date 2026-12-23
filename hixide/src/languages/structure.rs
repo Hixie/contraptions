@@ -24,14 +24,13 @@ impl StructureSource {
         }
     }
 
+    fn end_line_of(&self, start_offset: usize, end_offset: usize) -> usize {
+        line_index_of(&self.line_starts, end_offset.saturating_sub(1).max(start_offset))
+    }
+
     pub fn place_entry(&mut self, entry: LocatedEntry, depth: usize) -> StructureNode {
         let start_line = line_index_of(&self.line_starts, entry.start_offset);
-        let end_probe = if entry.end_offset > entry.start_offset {
-            entry.end_offset - 1
-        } else {
-            entry.start_offset
-        };
-        let end_line = line_index_of(&self.line_starts, end_probe);
+        let end_line = self.end_line_of(entry.start_offset, entry.end_offset);
         if let Some(ref name) = entry.name {
             self.definitions
                 .entry(name.clone())
@@ -61,6 +60,25 @@ impl StructureSource {
             meta: entry.meta,
             ast_kinds: vec![entry.ast_kind],
         }
+    }
+
+    /// Move the end of `node`, and of the definition placed with it, to `end_offset`.
+    pub fn extend_entry(&mut self, node: &mut StructureNode, end_offset: usize) {
+        let end_line = self.end_line_of(node.start_offset, end_offset);
+        if let Some(name) = &node.name
+            && let Some(definitions) = self.definitions.get_mut(name)
+        {
+            for definition in definitions.iter_mut().filter(|definition| {
+                (definition.start_offset, definition.end_offset)
+                    == (node.start_offset, node.end_offset)
+            }) {
+                definition.end_line = end_line;
+                definition.end_offset = end_offset;
+            }
+        }
+        node.end_line = end_line;
+        node.end_col = self.columns.column_of(end_line, end_offset);
+        node.end_offset = end_offset;
     }
 }
 

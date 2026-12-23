@@ -63,8 +63,8 @@ it. `NO_COLOR` turns the colors off.
 
 - Syntax highlighting and structure navigation (`w`/`s`/`a`/`d`, `Tab`,
   `Shift-Tab`) across TypeScript, JavaScript, Markdown, JSON, JSONC, JSON Lines,
-  YAML, Python, Go, Swift, Kotlin, Rust, ObjectPascal, Dart, TOML, HCL,
-  Starlark, Bazel rc, Lean, C, C++, CUDA, CSS, HTML, shell, makefiles,
+  YAML, Python, Perl, Go, Swift, Kotlin, Rust, ObjectPascal, Dart, TOML,
+  HCL, Starlark, Bazel rc, Lean, C, C++, CUDA, CSS, HTML, shell, makefiles,
   Dockerfiles, INI, dotenv, Java properties, Graphviz DOT, ProGuard, Git config,
   Git attributes, systemd units, directive configuration, authorized keys,
   ignore files, GNU linker scripts, XML, Org mode, CSV/TSV/tables, assembly,
@@ -76,9 +76,9 @@ it. `NO_COLOR` turns the colors off.
   either program is installed on `PATH`. Rust (`rust-analyzer`), ObjectPascal
   (`pasls`), Dart (`dart language-server --protocol=lsp`), C, C++, and CUDA
   (`clangd`), Swift (`sourcekit-lsp`), Go (`gopls`), Python
-  (`pyright-langserver` or `pylsp`), and Kotlin (`kotlin-language-server`) start
-  their Language Server Protocol server over standard input and output in the
-  background when installed on `PATH`.
+  (`pyright-langserver` or `pylsp`), Perl (`perlnavigator`), and Kotlin
+  (`kotlin-language-server`) start their Language Server Protocol server over
+  standard input and output in the background when installed on `PATH`.
 - In-place editing (`e`) for files and diffs, including amending the commit
   message and changed files of `git show` output (`F3` or `Ctrl-X Ctrl-S`),
   reverting hunks or files (`Ctrl-R`), expanding hunk context (`Ctrl-L`), and

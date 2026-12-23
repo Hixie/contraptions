@@ -7,6 +7,7 @@ pub mod hcl;
 pub mod html;
 pub mod kotlin;
 pub mod pascal;
+pub mod perl;
 pub mod python;
 pub mod rust_lang;
 pub mod shell;
@@ -26,6 +27,7 @@ pub use hcl::hcl_language;
 pub use html::html_language;
 pub use kotlin::kotlin_language;
 pub use pascal::pascal_language;
+pub use perl::perl_language;
 pub use python::python_language;
 pub use rust_lang::rust_language;
 pub use shell::shell_language;
@@ -33,7 +35,7 @@ pub use starlark::starlark_language;
 pub use swift::swift_language;
 pub use toml_lang::toml_language;
 
-/// All 17 Tree-sitter-backed language implementations.
+/// All 18 Tree-sitter-backed language implementations.
 pub fn all_treesitter_languages() -> Vec<Arc<dyn Language>> {
     vec![
         python_language(),
@@ -53,6 +55,7 @@ pub fn all_treesitter_languages() -> Vec<Arc<dyn Language>> {
         html_language(),
         pascal_language(),
         dart_language(),
+        perl_language(),
     ]
 }
 

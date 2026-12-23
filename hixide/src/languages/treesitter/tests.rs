@@ -11,8 +11,8 @@ use crate::languages::treesitter::adapter::{
 use crate::languages::treesitter::{
     all_treesitter_languages, c_family, c_family_header_language, c_language, cpp_language,
     css_language, cuda_language, dart_language, go_language, hcl_language, html, html_language,
-    kotlin_language, pascal_language, python, python_language, rust_language, shell_language,
-    starlark_language, swift_language, toml_language,
+    kotlin_language, pascal_language, perl_language, python, python_language, rust_language,
+    shell_language, starlark_language, swift_language, toml_language,
 };
 use crate::languages::registry::shebang_command;
 use crate::languages::{
@@ -68,9 +68,9 @@ fn matches_shebang(lang: &dyn Language, shebang: &str) -> bool {
 }
 
 #[test]
-fn all_seventeen_languages_compile_queries_and_expose_distinct_ids() {
+fn all_eighteen_languages_compile_queries_and_expose_distinct_ids() {
     let langs = all_treesitter_languages();
-    assert_eq!(langs.len(), 17);
+    assert_eq!(langs.len(), 18);
 
     let expected_ids = [
         "python",
@@ -90,12 +90,13 @@ fn all_seventeen_languages_compile_queries_and_expose_distinct_ids() {
         "html",
         "pascal",
         "dart",
+        "perl",
     ];
     let actual_ids: Vec<&str> = langs.iter().map(|l| l.id()).collect();
     assert_eq!(actual_ids, expected_ids);
 
     let unique: HashSet<&str> = actual_ids.iter().copied().collect();
-    assert_eq!(unique.len(), 17);
+    assert_eq!(unique.len(), 18);
 
     // Force compilation of every grammar (including fragment grammars).
     python::PYTHON_GRAMMAR.validate();
@@ -171,6 +172,19 @@ fn language_metadata_positive_and_negative_matching() {
     assert!(metadata_names_filename(dart.metadata(), Some("main.dart")));
     assert!(matches_shebang(dart.as_ref(), "#!/usr/bin/env dart\n"));
     assert!(!matches_shebang(dart.as_ref(), "#!/usr/bin/env dart2js\n"));
+
+    let perl = perl_language();
+    assert!(perl.comment_lines_are_inert());
+    for name in [
+        "script.pl", "Geometry.PM", "t/basic.t", "Manual.pod", "app.psgi", "tool.perl", "run.plx",
+        "cpanfile",
+    ] {
+        assert!(metadata_names_filename(perl.metadata(), Some(name)), "{name}");
+    }
+    assert!(!metadata_names_filename(perl.metadata(), Some("script.py")));
+    assert!(matches_shebang(perl.as_ref(), "#!/usr/bin/perl -w\n"));
+    assert!(matches_shebang(perl.as_ref(), "#!/usr/bin/env perl5.36\n"));
+    assert!(!matches_shebang(perl.as_ref(), "#!/usr/bin/env perldoc\n"));
 }
 
 #[test]
@@ -1738,6 +1752,227 @@ fn dart_highlighting_and_structure() {
     assert!(doc.definitions.contains_key("origin"));
     assert!(doc.definitions.contains_key("distanceFromOrigin"));
     assert!(!doc.definitions.contains_key("localSum"));
+}
+
+#[test]
+fn perl_highlighting_and_structure() {
+    let source = [
+        "#!/usr/bin/env perl",
+        "use strict;",
+        "use List::Util qw(sum max);",
+        "",
+        "=head1 NAME",
+        "",
+        "Geometry - points and circles",
+        "",
+        "=cut",
+        "",
+        "package Geometry::Point;",
+        "",
+        "# Make a point.",
+        "sub new {",
+        "    my ($class, %args) = @_;",
+        "    my $self = { x => $args{x} // 0 };",
+        "    return bless $self, $class;",
+        "}",
+        "",
+        "sub describe ($self, $prefix) {",
+        "    my $label = \"at $self->{x}\";",
+        "    $label =~ s/at/near/g if $label =~ m/^at/i;",
+        "    print STDERR <<\"END\";",
+        "Point $label",
+        "END",
+        "    return length($label) + 0x1F;",
+        "}",
+        "",
+        "package Geometry::Circle {",
+        "    sub area { my $self = shift; return 3.14 * $self->{r} ** 2 }",
+        "}",
+        "sub after_block { 1 }",
+        "",
+        "Geometry::Point->new(x => 1)->describe('p');",
+        "__DATA__",
+        "my $not_code = 1;",
+    ]
+    .join("\n");
+
+    let perl = perl_language();
+    let doc = perl.parse_document(&source, Some("Geometry.pm"), false);
+    assert_eq!(verbatim(&doc.lines), source);
+    assert_eq!(
+        classes_of(&doc.lines, "#!/usr/bin/env perl"),
+        vec![TokenClass::Comment]
+    );
+    assert_eq!(
+        classes_of(&doc.lines, "# Make a point."),
+        vec![TokenClass::Comment]
+    );
+    assert_eq!(classes_of(&doc.lines, "=head1 NAME"), vec![TokenClass::DocComment]);
+    assert_eq!(classes_of(&doc.lines, "use"), vec![TokenClass::Keyword]);
+    assert_eq!(classes_of(&doc.lines, "List::Util"), vec![TokenClass::TypeName]);
+    assert_eq!(classes_of(&doc.lines, "qw(sum max)"), vec![TokenClass::String]);
+    assert_eq!(
+        classes_of(&doc.lines, "Geometry::Circle"),
+        vec![TokenClass::InterfaceName]
+    );
+    assert_eq!(classes_of(&doc.lines, "sub"), vec![TokenClass::StorageKeyword]);
+    assert_eq!(classes_of(&doc.lines, "my"), vec![TokenClass::StorageKeyword]);
+    assert_eq!(classes_of(&doc.lines, "return"), vec![TokenClass::ControlKeyword]);
+    assert_eq!(classes_of(&doc.lines, "describe"), vec![
+        TokenClass::FunctionName,
+        TokenClass::CallName,
+    ]);
+    assert_eq!(classes_of(&doc.lines, "bless"), vec![TokenClass::CallName]);
+    assert_eq!(classes_of(&doc.lines, "length"), vec![TokenClass::CallName]);
+    assert_eq!(classes_of(&doc.lines, "class"), vec![TokenClass::Binding, TokenClass::Identifier]);
+    assert_eq!(classes_of(&doc.lines, "prefix"), vec![TokenClass::Parameter]);
+    assert_eq!(classes_of(&doc.lines, "label"), vec![
+        TokenClass::Binding,
+        TokenClass::Identifier,
+    ]);
+    assert_eq!(classes_of(&doc.lines, "$"), vec![TokenClass::Punctuation]);
+    assert_eq!(classes_of(&doc.lines, "x"), vec![TokenClass::PropertyName]);
+    // Variables inside a string keep their own color, and the text around them is string.
+    assert_eq!(classes_of(&doc.lines, "\"at "), vec![TokenClass::String]);
+    assert_eq!(classes_of(&doc.lines, "Point "), vec![TokenClass::String]);
+    assert_eq!(classes_of(&doc.lines, "s/at/"), vec![TokenClass::Regex]);
+    assert_eq!(classes_of(&doc.lines, "near"), vec![TokenClass::String]);
+    assert_eq!(classes_of(&doc.lines, "m/^at/i"), vec![TokenClass::Regex]);
+    assert_eq!(classes_of(&doc.lines, "=~"), vec![TokenClass::Operator]);
+    assert_eq!(classes_of(&doc.lines, "*"), vec![TokenClass::Operator]);
+    assert_eq!(classes_of(&doc.lines, "%"), vec![TokenClass::Punctuation]);
+    assert_eq!(classes_of(&doc.lines, "0x1F"), vec![TokenClass::Number]);
+    assert_eq!(classes_of(&doc.lines, "__DATA__"), vec![TokenClass::Keyword]);
+    // Text after `__DATA__` is data the program can read, not a comment.
+    assert_eq!(
+        classes_of(&doc.lines, "my $not_code = 1;"),
+        vec![TokenClass::String]
+    );
+
+    assert_eq!(
+        outline(&doc),
+        vec![
+            (StructureKind::Class, "package Geometry::Point".to_owned(), 0, 10),
+            (StructureKind::Function, "sub new".to_owned(), 1, 13),
+            (StructureKind::Function, "sub describe".to_owned(), 1, 19),
+            (StructureKind::Class, "package Geometry::Circle".to_owned(), 1, 28),
+            (StructureKind::Function, "sub area".to_owned(), 2, 29),
+            (StructureKind::Function, "sub after_block".to_owned(), 1, 31),
+        ]
+    );
+    // `package NAME;` holds the code after it, including the code after a
+    // `package NAME { ... }` block, which returns to the earlier package.
+    assert_eq!(doc.structure.len(), 1);
+    let point = &doc.structure[0];
+    assert_eq!((point.start_line, point.end_line, point.end_col), (10, 33, 44));
+    assert_eq!(point.children.len(), 4);
+    let definition = &doc.definitions["Geometry::Point"][0];
+    assert_eq!((definition.end_offset, definition.end_line), (point.end_offset, 33));
+    assert_eq!(point.children[2].end_line, 30);
+    assert!(doc.definitions.contains_key("describe"));
+    assert!(doc.definitions.contains_key("Geometry::Circle"));
+    // Negative: lexical variables are not declarations in the structure.
+    assert!(!doc.definitions.contains_key("label"));
+}
+
+#[test]
+fn perl_bindings_calls_and_evaluated_replacements() {
+    let source = [
+        "for my ($key, $value) (%pairs) { try { die } catch ($error) { warn $error } }",
+        "for state $kept (1, 2) { }",
+        "for my \\$alias (@refs) { }",
+        "my $here = __PACKAGE__ . &helper(1);",
+        "sub with_prototype($$) { }",
+        "sub with_default ($count = 1) { }",
+        "$text =~ s{(\\d+)}{ $1 + offset() }ge;",
+        "$text =~ s{(\\d+)}{ $1 + offset() }g;",
+    ]
+    .join("\n");
+    let doc = perl_language().parse_document(&source, Some("bindings.pl"), false);
+    assert_eq!(verbatim(&doc.lines), source);
+    for name in ["key", "value", "kept", "alias", "here"] {
+        assert_eq!(classes_of(&doc.lines, name), vec![TokenClass::Binding], "{name}");
+    }
+    assert_eq!(
+        classes_of(&doc.lines, "error"),
+        vec![TokenClass::Binding, TokenClass::Identifier]
+    );
+    assert_eq!(classes_of(&doc.lines, "pairs"), vec![TokenClass::Identifier]);
+    assert_eq!(classes_of(&doc.lines, "__PACKAGE__"), vec![TokenClass::Keyword]);
+    assert_eq!(classes_of(&doc.lines, "helper"), vec![TokenClass::CallName]);
+    assert_eq!(classes_of(&doc.lines, "($$)"), vec![TokenClass::Punctuation]);
+    assert_eq!(classes_of(&doc.lines, "="), vec![TokenClass::Operator]);
+    assert_eq!(classes_of(&doc.lines, "count"), vec![TokenClass::Parameter]);
+
+    // With `e`, the replacement is code; without it, the replacement is a string.
+    let evaluated = &doc.lines[6];
+    let plain = &doc.lines[7];
+    assert_eq!(classes_of(std::slice::from_ref(evaluated), "offset"), vec![TokenClass::CallName]);
+    assert_eq!(classes_of(std::slice::from_ref(evaluated), "+"), vec![TokenClass::Operator]);
+    assert_eq!(
+        classes_of(std::slice::from_ref(plain), " + offset() "),
+        vec![TokenClass::String]
+    );
+
+    // The incremental highlighter colors evaluated replacements the same way.
+    let mut hl = perl_language().create_highlighter("", None);
+    assert_eq!(hl.update(&source), doc.lines.as_slice());
+}
+
+#[test]
+fn perl_package_statements_hold_code_to_the_end_of_their_scope() {
+    let source = [
+        "{",
+        "    package Inside;",
+        "    sub held { 1 }",
+        "}",
+        "sub outside { 2 }",
+        "package Outer {",
+        "    package Inner;",
+        "    sub nested { 3 }",
+        "}",
+        "class Shape;",
+        "method area { 0 }",
+        "# Drawing follows.",
+        "role Drawable;",
+        "method draw { 1 }",
+    ]
+    .join("\n");
+    let doc = perl_language().parse_document(&source, Some("scopes.pm"), false);
+    assert_eq!(
+        outline(&doc),
+        vec![
+            (StructureKind::Class, "package Inside".to_owned(), 0, 1),
+            (StructureKind::Function, "sub held".to_owned(), 1, 2),
+            (StructureKind::Function, "sub outside".to_owned(), 0, 4),
+            (StructureKind::Class, "package Outer".to_owned(), 0, 5),
+            (StructureKind::Class, "package Inner".to_owned(), 1, 6),
+            (StructureKind::Function, "sub nested".to_owned(), 2, 7),
+            (StructureKind::Class, "class Shape".to_owned(), 0, 9),
+            (StructureKind::Method, "method area".to_owned(), 1, 10),
+            (StructureKind::Interface, "role Drawable".to_owned(), 0, 12),
+            (StructureKind::Method, "method draw".to_owned(), 1, 13),
+        ]
+    );
+    let ends: Vec<usize> = doc.structure.iter().map(|node| node.end_line).collect();
+    assert_eq!(ends, vec![2, 4, 8, 10, 13]);
+}
+
+#[test]
+fn deep_nesting_three_thousand_perl_evaluated_replacements_is_stack_safe() {
+    let handle = std::thread::Builder::new()
+        .name("deep-perl-replacements".to_owned())
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mut source = "1".to_owned();
+            for _ in 0..3_000 {
+                source = format!("s{{x}}{{{source}}}e");
+            }
+            let lines = perl_language().highlight_lines(&source, None, false);
+            assert_eq!(verbatim(&lines), source);
+        })
+        .expect("spawn thread");
+    handle.join().expect("3,000 nested s///e replacements must not overflow stack");
 }
 
 #[test]

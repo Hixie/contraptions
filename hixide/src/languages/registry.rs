@@ -24,8 +24,9 @@ use crate::languages::terraform_template::{
 };
 use crate::languages::treesitter::{
     c_family_header_language, c_language, cpp_language, css_language, cuda_language, dart_language,
-    go_language, hcl_language, html_language, kotlin_language, pascal_language, python_language,
-    rust_language, shell_language, starlark_language, swift_language, toml_language,
+    go_language, hcl_language, html_language, kotlin_language, pascal_language, perl_language,
+    python_language, rust_language, shell_language, starlark_language, swift_language,
+    toml_language,
 };
 use crate::languages::typescript::type_script_language;
 use crate::languages::yaml::yaml_language;
@@ -63,6 +64,7 @@ pub fn all_languages() -> &'static [Arc<dyn Language>] {
             rust_language(),
             pascal_language(),
             dart_language(),
+            perl_language(),
             toml_language(),
             hcl_language(),
             lean_language(),
@@ -853,6 +855,8 @@ mod tests {
         assert_eq!(language_for_file(Some("src/session.ts")).id(), "typescript");
         assert_eq!(language_for_file(Some("engine.pas")).id(), "pascal");
         assert_eq!(language_for_file(Some("widget.dart")).id(), "dart");
+        assert_eq!(language_for_file(Some("lib/Geometry.pm")).id(), "perl");
+        assert_eq!(language_for_source(None, "#!/usr/bin/perl -w\nprint 1;\n").id(), "perl");
         assert_eq!(language_for_file(Some("deploy.sh.j2")).id(), "jinja-shell");
         assert_eq!(
             language_for_name("jinja-shell").unwrap().id(),

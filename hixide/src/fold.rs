@@ -396,6 +396,8 @@ pub fn is_markdown_path(path: &str) -> bool {
 const TEST_SEGMENTS: &[&str] = &[
     "test",
     "tests",
+    "t",
+    "xt",
     "__tests__",
     "testdata",
     "fixtures",
@@ -475,6 +477,7 @@ pub fn is_test_path(path: &str) -> bool {
         || base_helper_re().is_match(&base)
         || base == "conftest.py"
         || base.ends_with(".golden")
+        || base.ends_with(".t")
 }
 
 #[cfg(test)]
@@ -710,6 +713,10 @@ index 3333333..4444444 100644
             "Sources/JSONTests.swift",
             "Sources/HTTPTests/Client.swift",
             "types/ParserTests.d.ts",
+            "t/basic.t",
+            "dist/xt/author/pod.t",
+            "t/lib/Helper.pm",
+            "lib/strict.t",
         ] {
             assert!(is_test_path(p), "expected test path: {p}");
         }
@@ -740,6 +747,9 @@ index 3333333..4444444 100644
             "src/experiments/ABTest.kt",
             "scripts/runTests.ts",
             "lib/isTest.ts",
+            "lib/Geometry.pm",
+            "script/tidy.pl",
+            "src/fmt.txt",
         ] {
             assert!(!is_test_path(p), "expected non-test path: {p}");
         }
