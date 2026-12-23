@@ -8,10 +8,14 @@
 # it.  The steps list its sections and their settings, for Claude to compare
 # with what the app's sidebar tools report and to set with those tools.
 # Settings those tools cannot make are listed for Claude to ask the user to
-# make.  The steps list every section of the first account, even one in which
-# the sidebar shows nothing, and have Claude delete the custom sections the
-# first account does not have, create those it lacks, and file the sessions,
-# all before it messages any session.
+# make.  The steps list every section the copy holds, even one in which the
+# sidebar shows nothing, and have Claude create the custom sections that are
+# missing and file the sessions, all before it messages any session.
+#
+# The copy can leave out a custom section that is empty, so a section it does
+# not hold may still exist in the first account.  The steps have Claude keep
+# each such section and name it to the user.  They delete only a section that
+# repeats the name of an earlier one the steps list.
 #
 #   sidebar-steps.py <support-dir> <from account/org> <to account/org> [<name of from>]
 
@@ -143,20 +147,23 @@ def main():
     print('written <id of "NAME">, is the id of the first section of kind "manual"')
     print("named NAME that list_sections reports.")
     print()
-    print("These are the sections the sidebar should have, in sidebar order, with")
-    print("their settings as list_sections reports them:")
+    print("These are the sections recorded for the other account, in sidebar order,")
+    print("with their settings as list_sections reports them:")
     print()
     width = max(len(r) for r, _ in rows) if rows else 0
     for r, settings in rows:
         print("  %-*s  %s" % (width, r, quote(settings)))
     steps = [["Call list_sections."]]
     steps.append(["For each section of kind \"manual\" that list_sections reports, call",
-                  "   delete_section with its id, unless its name is written in quotes",
-                  "   above and no section of kind \"manual\" that list_sections reports",
-                  "   before it has the same name.",
+                  "   delete_section with its id if its name is written in quotes above",
+                  "   and a section of kind \"manual\" that list_sections reports before it",
+                  "   has the same name.",
                   "   Delete these even if they hold sessions: their sessions go back to",
                   "   the sessions section, and the steps below file each one the other",
-                  "   account filed."])
+                  "   account filed.",
+                  "   Delete no other section, even one whose name is not written above:",
+                  "   the other account may have it too, because the record these steps",
+                  "   are made from can leave out a section that is empty."])
     steps.append(["For each section above written in quotes that list_sections does not",
                   "   report, in the order above, call create_section with its name."])
     if moves:
@@ -182,7 +189,11 @@ def main():
                   "   - Make collapsed and shown what they are above, for each section",
                   "     where list_sections reports a different value."] +
                  ["   - " + line for line in by_hand])
-    steps.append(["Tell the user what changed, and what is left for them to do."])
+    steps.append(["Tell the user what changed, and what is left for them to do.  Name",
+                  "   any section of kind \"manual\" whose name is not written above, and",
+                  "   say that you kept it and that the user can delete it if it is not",
+                  "   wanted.  Say too that an empty section of the other account may be",
+                  "   missing from the list above, and so from this sidebar."])
     for i, step in enumerate(steps, 1):
         print()
         print("%d. %s" % (i, step[0]))

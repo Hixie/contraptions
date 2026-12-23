@@ -123,10 +123,13 @@ def main():
         check(step(out, 1), ["Call list_sections."], "starts by listing the sections")
         check(" ".join(step(out, 2)).startswith(
                   'For each section of kind "manual" that list_sections reports, call '
-                  "delete_section with its id, unless its name is written in quotes above and "
-                  'no section of kind "manual" that list_sections reports before it has the '
-                  "same name."), True,
-              "then deletes the sections the other account does not have, and duplicates")
+                  "delete_section with its id if its name is written in quotes above and a "
+                  'section of kind "manual" that list_sections reports before it has the same '
+                  "name."), True,
+              "then deletes the duplicates of sections it lists")
+        check("Delete no other section, even one whose name is not written above:"
+              in step(out, 2), True,
+              "and keeps the sections the other account's record does not hold")
         check(step(out, 3)[0].startswith("For each section above written in quotes"), True,
               "then creates the sections that are missing")
         check(step(out, 4)[2:], [
@@ -169,10 +172,15 @@ def main():
               '- File this in the section "Later": chat item  [c5]',
               "asks the user for only what the tools cannot do, including filing an item where "
               "it already is in case that section is a duplicate the steps delete")
-        check(step(out, 7), ["Tell the user what changed, and what is left for them to do."],
-              "ends by reporting to the user")
+        check(" ".join(step(out, 7)), "Tell the user what changed, and what is left for them to "
+              'do.  Name any section of kind "manual" whose name is not written above, and say '
+              "that you kept it and that the user can delete it if it is not wanted.  Say too "
+              "that an empty section of the other account may be missing from the list above, "
+              "and so from this sidebar.",
+              "ends by reporting to the user, including the sections it kept and those the "
+              "list may lack")
         check('"Mine"' in dict(rows(out)), False,
-              "lists no section that only the signed-in account has, so that step 2 deletes it")
+              "lists no section that only the signed-in account has, so that step 7 names it")
         check(("local_s2" in out, "local_s5" in out, "local_gone" in out), (False, False, False),
               "files no archived session nor one that no longer exists")
 
